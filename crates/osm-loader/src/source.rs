@@ -5,10 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify, futures::OwnedNotified};
 
-use crate::{FileTileCache, TileError, TileId};
+use crate::{FileTileCache, TileError, TileFormat, TileId};
 
 const TILE_USER_AGENT: &str = "osm-tile-engine/0.1";
-const TILE_ACCEPT_HEADER: &str = "image/webp,image/png,image/jpeg,*/*;q=0.8";
 const TILE_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const TILE_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -21,10 +20,22 @@ pub trait TileSource: Send + Sync {
 pub struct HttpTileSource {
     url_template: String,
     client: reqwest::Client,
+    // Accept header sent per request; chosen by tile format (raster image/* vs
+    // vector application/x-protobuf).
+    accept: &'static str,
 }
 
 impl HttpTileSource {
+    /// Creates a raster tile source (raster is the default format).
     pub fn new(url_template: impl Into<String>) -> Result<Self, TileError> {
+        Self::with_format(url_template, TileFormat::Raster)
+    }
+
+    /// Creates a tile source whose `Accept` header matches the given format.
+    pub fn with_format(
+        url_template: impl Into<String>,
+        format: TileFormat,
+    ) -> Result<Self, TileError> {
         let url_template = url_template.into();
 
         if !url_template.contains("{z}")
@@ -41,6 +52,7 @@ impl HttpTileSource {
                 .connect_timeout(TILE_HTTP_CONNECT_TIMEOUT)
                 .timeout(TILE_HTTP_REQUEST_TIMEOUT)
                 .build()?,
+            accept: format.accept_header(),
         })
     }
 
@@ -63,7 +75,7 @@ impl TileSource for HttpTileSource {
         let response = self
             .client
             .get(self.tile_url(id))
-            .header(ACCEPT, HeaderValue::from_static(TILE_ACCEPT_HEADER))
+            .header(ACCEPT, HeaderValue::from_static(self.accept))
             .send()
             .await?;
         let status = response.status();

@@ -42,7 +42,9 @@ fn native_create_renderer(
         return 0;
     };
 
-    match AndroidMapRenderer::new(tile_url_template, cache_dir) {
+    // The current Android entry point serves raster tiles; vector mode is
+    // selected in-process (desktop harness) until a dedicated JNI entry exists.
+    match AndroidMapRenderer::new(tile_url_template, cache_dir, TileFormat::Raster) {
         Ok(renderer) => Box::into_raw(Box::new(renderer)) as jlong,
         Err(_) => 0,
     }
@@ -66,7 +68,9 @@ fn native_surface_created(env: JNIEnv<'_>, ptr: jlong, surface: JObject<'_>) {
     };
 
     if let Some(renderer) = renderer_from_ptr(ptr) {
-        renderer.send(RenderCommand::SurfaceCreated { window });
+        renderer.send(RenderCommand::SurfaceCreated {
+            window: SurfaceSource::Android(window),
+        });
     }
 }
 
