@@ -29,8 +29,9 @@ use osm_tile_engine::android_renderer::{
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 // Default local raster tile server (overridable via the TILE_URL env var).
@@ -54,6 +55,14 @@ const HUD_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const AUTO_PAN_STEP_DEG: f64 = 0.15;
 // Default zoom used by "Reset view" (matches the initial camera in `new`).
 const DEFAULT_ZOOM: f64 = 2.0;
+// Degrees of bearing per pixel of horizontal drag when rotating (Shift/Ctrl + drag).
+const ROTATE_SENSITIVITY_DEG: f64 = 0.3;
+// Bearing step (degrees) for the HUD rotate-left / rotate-right buttons.
+const ROTATE_BUTTON_STEP_DEG: f64 = 15.0;
+// HUD right-panel width in logical points (egui works in points). The physical
+// width is this times the surface density; it drives both the panel size and the
+// content inset so the map centers/rotates in the area left of the panel.
+const HUD_PANEL_WIDTH_LOGICAL: f64 = 320.0;
 // Ring-buffer length for the FPS / frame-time sparklines (~2 s at 60 fps).
 const HISTORY_CAP: usize = 120;
 // Cache-usage ProgressBar denominators. These MIRROR the engine's private
@@ -207,9 +216,13 @@ struct DesktopMap {
     center_lat: f64,
     center_lon: f64,
     zoom: f64,
+    // Map rotation away from north, in degrees, normalized to [0, 360).
+    bearing: f64,
     // Pointer state for drag-to-pan (physical pixels).
     cursor: PhysicalPosition<f64>,
     dragging: bool,
+    // Latest keyboard modifier state; Shift/Ctrl + drag rotates instead of pans.
+    modifiers: ModifiersState,
     // Tile source format, shown in the HUD.
     format: TileFormat,
     // egui main-thread state.
@@ -233,8 +246,10 @@ impl DesktopMap {
             center_lat: 0.0,
             center_lon: 0.0,
             zoom: 2.0,
+            bearing: 0.0,
             cursor: PhysicalPosition::new(0.0, 0.0),
             dragging: false,
+            modifiers: ModifiersState::empty(),
             format: TileFormat::Raster,
             egui_ctx: None,
             egui_state: None,
@@ -247,7 +262,7 @@ impl DesktopMap {
         }
     }
 
-    // Push the current camera state to the renderer (bearing/pitch fixed at 0;
+    // Push the current camera state to the renderer (pitch fixed at 0;
     // set_camera coalesces on the worker so per-move sends are cheap).
     fn send_camera(&self) {
         let Some(renderer) = self.renderer.as_ref() else {
@@ -257,7 +272,7 @@ impl DesktopMap {
             center_lat: self.center_lat,
             center_lon: self.center_lon,
             zoom: self.zoom,
-            bearing: 0.0,
+            bearing: self.bearing,
             pitch: 0.0,
         });
     }
@@ -336,7 +351,7 @@ impl DesktopMap {
 
         egui::Panel::right("debug_hud")
             .resizable(false)
-            .default_size(320.0)
+            .default_size(HUD_PANEL_WIDTH_LOGICAL as f32)
             .show(root_ui, |ui| {
                 ui.heading("Debug HUD");
                 // Scroll so the grouped sections still fit smaller windows.
@@ -442,6 +457,31 @@ impl DesktopMap {
                     "center: {:.4}, {:.4}",
                     self.center_lat, self.center_lon
                 ));
+                ui.label(format!("Bearing: {:.0}°", self.bearing));
+
+                ui.label("Rotation");
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("⟲ -15°").clicked() {
+                        self.bearing =
+                            (self.bearing - ROTATE_BUTTON_STEP_DEG).rem_euclid(360.0);
+                        self.send_camera();
+                    }
+                    if ui.button("⟳ +15°").clicked() {
+                        self.bearing =
+                            (self.bearing + ROTATE_BUTTON_STEP_DEG).rem_euclid(360.0);
+                        self.send_camera();
+                    }
+                    if ui.button("North ⭯").clicked() {
+                        self.bearing = 0.0;
+                        self.send_camera();
+                    }
+                });
+                if ui
+                    .add(egui::Slider::new(&mut self.bearing, 0.0..=360.0).text("bearing"))
+                    .changed()
+                {
+                    self.send_camera();
+                }
 
                 if ui
                     .add(egui::Slider::new(&mut self.zoom, MIN_ZOOM..=MAX_ZOOM).text("zoom"))
@@ -469,12 +509,14 @@ impl DesktopMap {
                     }
                 });
 
-                if ui.button("Reset view").clicked() {
-                    self.center_lat = 0.0;
-                    self.center_lon = 0.0;
-                    self.zoom = DEFAULT_ZOOM;
-                    self.send_camera();
-                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Reset view").clicked() {
+                        self.center_lat = 0.0;
+                        self.center_lon = 0.0;
+                        self.zoom = DEFAULT_ZOOM;
+                        self.send_camera();
+                    }
+                });
             });
     }
 
@@ -641,6 +683,17 @@ fn world_y_to_lat(world_y: f64, zoom: f64) -> f64 {
     n.sinh().atan().to_degrees()
 }
 
+/// Converts an on-screen (displayed-space) drag delta back into the north-up
+/// world delta the lon/lat math expects. This MUST be the inverse of the GPU
+/// display rotation (`ViewRotation` in osm-tile-engine): the display applies
+/// `R(β)`, so undoing it is `R(β)⁻¹ = R(−β)`, which expands to the formula
+/// below. The two are coupled — if the display rotation sign is ever flipped,
+/// this must flip too.
+fn pan_world_delta(dx: f64, dy: f64, bearing_rad: f64) -> (f64, f64) {
+    let (sin, cos) = bearing_rad.sin_cos();
+    (dx * cos - dy * sin, dx * sin + dy * cos)
+}
+
 impl ApplicationHandler for DesktopMap {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         // Desktop resumes once; guard against re-entry recreating everything.
@@ -696,6 +749,9 @@ impl ApplicationHandler for DesktopMap {
         // Drive sequence mirrors jni_bridge: surface -> resize -> camera.
         renderer.surface_created(Box::new(window.clone()));
         renderer.resize(size.width, size.height, density);
+        // Inset the visible region by the HUD panel's physical width so the map
+        // centers/rotates in the area left of the panel, not the surface center.
+        renderer.set_content_insets(0.0, 0.0, HUD_PANEL_WIDTH_LOGICAL * density, 0.0);
 
         // egui main-thread setup + overlay wiring. The overlay carries only the
         // channel receiver (Send); its wgpu Renderer is built later on the worker.
@@ -747,6 +803,15 @@ impl ApplicationHandler for DesktopMap {
                     .unwrap_or(1.0);
                 if let Some(renderer) = self.renderer.as_ref() {
                     renderer.resize(size.width, size.height, density);
+                    // Insets are physical px, so they scale with density; re-send
+                    // after each resize (the worker rebuilds the viewport with the
+                    // stored insets, but the panel's physical width changes here).
+                    renderer.set_content_insets(
+                        0.0,
+                        0.0,
+                        HUD_PANEL_WIDTH_LOGICAL * density,
+                        0.0,
+                    );
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -757,21 +822,52 @@ impl ApplicationHandler for DesktopMap {
                 if self.dragging && !consumed {
                     let dx = position.x - self.cursor.x;
                     let dy = position.y - self.cursor.y;
-                    let world = world_size_px(self.zoom);
-                    // Drag right -> reveal area to the west -> center moves west.
-                    self.center_lon -= dx / world * 360.0;
-                    if self.center_lon > 180.0 {
-                        self.center_lon -= 360.0;
-                    } else if self.center_lon < -180.0 {
-                        self.center_lon += 360.0;
+                    let rotate = self.modifiers.shift_key() || self.modifiers.control_key();
+                    if rotate {
+                        // Shift/Ctrl + drag rotates the map about its center; drag
+                        // right increases the bearing.
+                        self.bearing =
+                            (self.bearing + dx * ROTATE_SENSITIVITY_DEG).rem_euclid(360.0);
+                        self.send_camera();
+                    } else {
+                        // Pan. The view is rotated by `bearing`, so a screen-space
+                        // drag must be rotated back into north-up world space before
+                        // converting to lon/lat, otherwise dragging feels off-axis
+                        // while rotated.
+                        let (world_dx, world_dy) =
+                            pan_world_delta(dx, dy, self.bearing.to_radians());
+                        let world = world_size_px(self.zoom);
+                        // Drag right -> reveal area to the west -> center moves west.
+                        self.center_lon -= world_dx / world * 360.0;
+                        if self.center_lon > 180.0 {
+                            self.center_lon -= 360.0;
+                        } else if self.center_lon < -180.0 {
+                            self.center_lon += 360.0;
+                        }
+                        // Drag down -> reveal area to the north -> center moves north.
+                        let world_y = lat_to_world_y(self.center_lat, self.zoom) - world_dy;
+                        self.center_lat = world_y_to_lat(world_y, self.zoom)
+                            .clamp(-MAX_MERCATOR_LAT, MAX_MERCATOR_LAT);
+                        self.send_camera();
                     }
-                    // Drag down -> reveal area to the north -> center moves north.
-                    let world_y = lat_to_world_y(self.center_lat, self.zoom) - dy;
-                    self.center_lat =
-                        world_y_to_lat(world_y, self.zoom).clamp(-MAX_MERCATOR_LAT, MAX_MERCATOR_LAT);
-                    self.send_camera();
                 }
                 self.cursor = position;
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(KeyCode::KeyN),
+                        state: ElementState::Pressed,
+                        ..
+                    },
+                ..
+            } if !consumed => {
+                // Reset rotation to north.
+                self.bearing = 0.0;
+                self.send_camera();
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if button == MouseButton::Left {
@@ -826,5 +922,26 @@ fn main() {
     let mut app = DesktopMap::new();
     if let Err(error) = event_loop.run_app(&mut app) {
         log::error!("event loop terminated with error: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pan_world_delta_is_identity_at_bearing_zero() {
+        let (world_dx, world_dy) = pan_world_delta(7.0, -3.0, 0.0);
+        assert_eq!(world_dx, 7.0);
+        assert_eq!(world_dy, -3.0);
+    }
+
+    #[test]
+    fn pan_world_delta_inverts_display_rotation_at_ninety_degrees() {
+        // At bearing 90° the display rotates north-up world by R(π/2); undoing it
+        // must map an on-screen drag of (10, 0) back to (0, 10) in world space.
+        let (world_dx, world_dy) = pan_world_delta(10.0, 0.0, std::f64::consts::FRAC_PI_2);
+        assert!((world_dx - 0.0).abs() < 1e-9, "world_dx = {world_dx}");
+        assert!((world_dy - 10.0).abs() < 1e-9, "world_dy = {world_dy}");
     }
 }

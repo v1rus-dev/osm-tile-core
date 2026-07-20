@@ -45,6 +45,19 @@ pub enum RenderError {
         density: f64,
     },
 
+    #[error(
+        "invalid content insets: left={left}, top={top}, right={right}, bottom={bottom} \
+         for viewport {width_px}x{height_px}"
+    )]
+    InvalidContentInsets {
+        left: f64,
+        top: f64,
+        right: f64,
+        bottom: f64,
+        width_px: u32,
+        height_px: u32,
+    },
+
     #[error("render viewport is not set")]
     MissingRenderViewport,
 

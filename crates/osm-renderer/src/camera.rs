@@ -60,6 +60,16 @@ impl MapCamera {
     pub fn tile_zoom(self) -> u32 {
         self.lower_tile_zoom()
     }
+
+    /// Bearing normalized into `[0, 360)` degrees.
+    fn normalized_bearing(self) -> f64 {
+        self.bearing.rem_euclid(360.0)
+    }
+
+    /// Rotation applied to tile geometry, in radians, normalized to `[0, 2π)`.
+    pub fn bearing_radians(self) -> f64 {
+        self.normalized_bearing().to_radians()
+    }
 }
 
 impl Default for MapCamera {
@@ -79,6 +89,15 @@ pub struct RenderViewport {
     pub width_px: u32,
     pub height_px: u32,
     pub density: f64,
+    /// Content insets (physical px) carving the *visible* region out of the full
+    /// surface — e.g. an opaque HUD panel overlapping the surface. Rendering still
+    /// covers the whole surface, but the camera centers and rotates about the
+    /// visible region (see `focal_px`). Default 0 on every side, so a viewport
+    /// built with `new` is byte-for-byte the historical full-surface viewport.
+    pub pad_left: f64,
+    pub pad_top: f64,
+    pub pad_right: f64,
+    pub pad_bottom: f64,
 }
 
 impl RenderViewport {
@@ -87,8 +106,41 @@ impl RenderViewport {
             width_px,
             height_px,
             density,
+            pad_left: 0.0,
+            pad_top: 0.0,
+            pad_right: 0.0,
+            pad_bottom: 0.0,
         }
         .validate()
+    }
+
+    /// Returns a copy with the given content insets (physical px). Insets must be
+    /// finite, non-negative, and leave a non-degenerate visible region
+    /// (`left + right < width`, `top + bottom < height`).
+    pub fn with_content_insets(
+        self,
+        left: f64,
+        top: f64,
+        right: f64,
+        bottom: f64,
+    ) -> Result<Self, RenderError> {
+        Self {
+            pad_left: left,
+            pad_top: top,
+            pad_right: right,
+            pad_bottom: bottom,
+            ..self
+        }
+        .validate()
+    }
+
+    /// Center of the visible region (the surface minus content insets), in
+    /// physical px. At zero insets this is exactly the surface center
+    /// `(width/2, height/2)`, preserving the historical anchor.
+    pub fn focal_px(self) -> (f64, f64) {
+        let focal_x = (self.pad_left + (self.width_px as f64 - self.pad_right)) / 2.0;
+        let focal_y = (self.pad_top + (self.height_px as f64 - self.pad_bottom)) / 2.0;
+        (focal_x, focal_y)
     }
 
     pub fn validate(self) -> Result<Self, RenderError> {
@@ -104,6 +156,21 @@ impl RenderViewport {
             });
         }
 
+        let insets = [self.pad_left, self.pad_top, self.pad_right, self.pad_bottom];
+        let insets_valid = insets.iter().all(|value| value.is_finite() && *value >= 0.0)
+            && self.pad_left + self.pad_right < self.width_px as f64
+            && self.pad_top + self.pad_bottom < self.height_px as f64;
+        if !insets_valid {
+            return Err(RenderError::InvalidContentInsets {
+                left: self.pad_left,
+                top: self.pad_top,
+                right: self.pad_right,
+                bottom: self.pad_bottom,
+                width_px: self.width_px,
+                height_px: self.height_px,
+            });
+        }
+
         Ok(self)
     }
 }
@@ -116,6 +183,17 @@ pub struct VisibleTile {
     pub size_px: f32,
 }
 
+/// World-space coverage math: rotates `(x, y)` about the origin by `angle_rad`
+/// (counter-clockwise in a y-up frame). This is NOT the marker/anchor transform
+/// — that is `ViewRotation` in osm-tile-engine (aspect-corrected, about the
+/// screen center). Kept as the sign-convention reference mirrored by the
+/// inlined rotation in `visible_tiles`, and pinned by the `rotate_*` tests.
+#[cfg(test)]
+fn rotate(x: f64, y: f64, angle_rad: f64) -> (f64, f64) {
+    let (sin, cos) = angle_rad.sin_cos();
+    (x * cos - y * sin, x * sin + y * cos)
+}
+
 pub fn visible_tiles(
     camera: MapCamera,
     viewport: RenderViewport,
@@ -126,17 +204,64 @@ pub fn visible_tiles(
     let scale = 2_f64.powf(camera.zoom - zoom as f64);
     let center = GeoPoint::new(camera.center_lat, camera.center_lon)?;
     let (center_x, center_y) = MapProjection::WebMercator.project_to_world_pixels(center, zoom)?;
-    let half_width_world_px = viewport.width_px as f64 / (2.0 * scale);
-    let half_height_world_px = viewport.height_px as f64 / (2.0 * scale);
+    let (focal_x, focal_y) = viewport.focal_px();
+    let width_px = viewport.width_px as f64;
+    let height_px = viewport.height_px as f64;
 
-    let min_tile_x = ((center_x - half_width_world_px) / TILE_SIZE_PX).floor() as i64;
-    let max_tile_x = ((center_x + half_width_world_px) / TILE_SIZE_PX).floor() as i64;
-    let min_tile_y = ((center_y - half_height_world_px) / TILE_SIZE_PX).floor() as i64;
-    let max_tile_y = ((center_y + half_height_world_px) / TILE_SIZE_PX).floor() as i64;
+    // Coverage must span the WHOLE surface (0..width, 0..height), measured as
+    // offsets from the (possibly off-center) focal point in world px. The four
+    // surface corners are (0,0),(width,0),(width,height),(0,height); each maps to
+    // `((corner - focal) / scale)`. At zero insets these are exactly the ±half
+    // extents of before.
+    let corner_offsets = [
+        ((0.0 - focal_x) / scale, (0.0 - focal_y) / scale),
+        ((width_px - focal_x) / scale, (0.0 - focal_y) / scale),
+        ((width_px - focal_x) / scale, (height_px - focal_y) / scale),
+        ((0.0 - focal_x) / scale, (height_px - focal_y) / scale),
+    ];
+
+    // Expand the world bbox to the rotated surface footprint: rotate each corner
+    // offset by `bearing` (same sign convention as before — do not re-negate) and
+    // take min/max. At bearing 0 the fast path skips the trig and takes the
+    // axis-aligned min/max of the corner offsets directly. At zero insets +
+    // bearing 0 this reduces exactly to the historical ±half-extent bbox.
+    let angle = camera.bearing_radians();
+    let (min_dx, max_dx, min_dy, max_dy) = if angle == 0.0 {
+        // Fast path: no trig, axis-aligned bbox of the corner offsets.
+        let mut min_dx = f64::INFINITY;
+        let mut max_dx = f64::NEG_INFINITY;
+        let mut min_dy = f64::INFINITY;
+        let mut max_dy = f64::NEG_INFINITY;
+        for (dx, dy) in corner_offsets {
+            min_dx = min_dx.min(dx);
+            max_dx = max_dx.max(dx);
+            min_dy = min_dy.min(dy);
+            max_dy = max_dy.max(dy);
+        }
+        (min_dx, max_dx, min_dy, max_dy)
+    } else {
+        let (sin, cos) = angle.sin_cos();
+        let mut min_dx = f64::INFINITY;
+        let mut max_dx = f64::NEG_INFINITY;
+        let mut min_dy = f64::INFINITY;
+        let mut max_dy = f64::NEG_INFINITY;
+        for (corner_x, corner_y) in corner_offsets {
+            let rotated_x = corner_x * cos - corner_y * sin;
+            let rotated_y = corner_x * sin + corner_y * cos;
+            min_dx = min_dx.min(rotated_x);
+            max_dx = max_dx.max(rotated_x);
+            min_dy = min_dy.min(rotated_y);
+            max_dy = max_dy.max(rotated_y);
+        }
+        (min_dx, max_dx, min_dy, max_dy)
+    };
+
+    let min_tile_x = ((center_x + min_dx) / TILE_SIZE_PX).floor() as i64;
+    let max_tile_x = ((center_x + max_dx) / TILE_SIZE_PX).floor() as i64;
+    let min_tile_y = ((center_y + min_dy) / TILE_SIZE_PX).floor() as i64;
+    let max_tile_y = ((center_y + max_dy) / TILE_SIZE_PX).floor() as i64;
     let limit = i64::from(tile_count_per_axis(zoom)?);
     let mut tiles = Vec::new();
-    let half_width_screen_px = viewport.width_px as f64 / 2.0;
-    let half_height_screen_px = viewport.height_px as f64 / 2.0;
     let tile_size_screen_px = (TILE_SIZE_PX * scale) as f32;
 
     for y in min_tile_y..=max_tile_y {
@@ -149,10 +274,8 @@ pub fn visible_tiles(
             let id = TileId::new(zoom, wrapped_x as u32, y as u32)?;
             let tile_world_left_px = x as f64 * TILE_SIZE_PX;
             let tile_world_top_px = y as f64 * TILE_SIZE_PX;
-            let screen_x_px =
-                ((tile_world_left_px - center_x) * scale + half_width_screen_px) as f32;
-            let screen_y_px =
-                ((tile_world_top_px - center_y) * scale + half_height_screen_px) as f32;
+            let screen_x_px = ((tile_world_left_px - center_x) * scale + focal_x) as f32;
+            let screen_y_px = ((tile_world_top_px - center_y) * scale + focal_y) as f32;
             tiles.push(VisibleTile {
                 id,
                 screen_x_px,
@@ -195,13 +318,12 @@ pub fn position_tile(
         .unwrap_or(base_x);
     let tile_world_left_px = wrapped_x as f64 * TILE_SIZE_PX;
     let tile_world_top_px = tile_id.y as f64 * TILE_SIZE_PX;
-    let half_width_screen_px = viewport.width_px as f64 / 2.0;
-    let half_height_screen_px = viewport.height_px as f64 / 2.0;
+    let (focal_x, focal_y) = viewport.focal_px();
 
     Ok(VisibleTile {
         id: tile_id,
-        screen_x_px: ((tile_world_left_px - center_x) * scale + half_width_screen_px) as f32,
-        screen_y_px: ((tile_world_top_px - center_y) * scale + half_height_screen_px) as f32,
+        screen_x_px: ((tile_world_left_px - center_x) * scale + focal_x) as f32,
+        screen_y_px: ((tile_world_top_px - center_y) * scale + focal_y) as f32,
         size_px: (TILE_SIZE_PX * scale) as f32,
     })
 }
@@ -225,6 +347,79 @@ mod tests {
         assert!(tiles.contains(&TileId::new(1, 1, 0).unwrap()));
         assert!(tiles.contains(&TileId::new(1, 0, 1).unwrap()));
         assert!(tiles.contains(&TileId::new(1, 1, 1).unwrap()));
+    }
+
+    #[test]
+    fn visible_tiles_bearing_zero_matches_axis_aligned() {
+        // Bearing 0 must reduce exactly to the historical axis-aligned selection.
+        let camera = MapCamera::new(0.0, 0.0, 1.0).unwrap();
+        let viewport = RenderViewport::new(256, 256, 1.0).unwrap();
+        let ids = visible_tiles(camera, viewport)
+            .unwrap()
+            .into_iter()
+            .map(|tile| tile.id)
+            .collect::<std::collections::HashSet<_>>();
+
+        let expected = [
+            TileId::new(1, 0, 0).unwrap(),
+            TileId::new(1, 1, 0).unwrap(),
+            TileId::new(1, 0, 1).unwrap(),
+            TileId::new(1, 1, 1).unwrap(),
+        ]
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>();
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn visible_tiles_rotated_is_strict_superset_of_north_up() {
+        // Camera centered on the tile (4,4) center at z3 (lon 22.5 puts center_x
+        // exactly on a tile boundary midpoint). A 45° bearing rotates the square
+        // viewport's footprint so its AABB grows on every axis, pulling in the
+        // corner tiles — a strict superset of the north-up selection.
+        let viewport = RenderViewport::new(256, 256, 1.0).unwrap();
+        let north_up = MapCamera::new(-21.943_046, 22.5, 3.0).unwrap();
+        let rotated = MapCamera {
+            bearing: 45.0,
+            ..north_up
+        };
+
+        let north_ids = visible_tiles(north_up, viewport)
+            .unwrap()
+            .into_iter()
+            .map(|tile| tile.id)
+            .collect::<std::collections::HashSet<_>>();
+        let rotated_ids = visible_tiles(rotated, viewport)
+            .unwrap()
+            .into_iter()
+            .map(|tile| tile.id)
+            .collect::<std::collections::HashSet<_>>();
+
+        assert!(
+            north_ids.is_subset(&rotated_ids),
+            "north-up tiles must remain selected when rotated"
+        );
+        assert!(
+            rotated_ids.len() > north_ids.len(),
+            "rotation must pull in extra corner tiles (north={}, rotated={})",
+            north_ids.len(),
+            rotated_ids.len()
+        );
+    }
+
+    #[test]
+    fn rotate_pins_sign_convention() {
+        // Direction pin: the coverage `rotate` helper is counter-clockwise in a
+        // y-up frame, so +90° sends +x to +y and −90° sends +x to −y. This
+        // guards against a silent sign flip that the symmetric-AABB coverage
+        // tests cannot detect.
+        let (x_pos, y_pos) = rotate(1.0, 0.0, std::f64::consts::FRAC_PI_2);
+        assert!((x_pos - 0.0).abs() < 1e-9, "x_pos = {x_pos}");
+        assert!((y_pos - 1.0).abs() < 1e-9, "y_pos = {y_pos}");
+
+        let (x_neg, y_neg) = rotate(1.0, 0.0, -std::f64::consts::FRAC_PI_2);
+        assert!((x_neg - 0.0).abs() < 1e-9, "x_neg = {x_neg}");
+        assert!((y_neg - (-1.0)).abs() < 1e-9, "y_neg = {y_neg}");
     }
 
     #[test]
@@ -278,6 +473,86 @@ mod tests {
 
         assert_eq!(tile.id, TileId::new(2, 2, 2).unwrap());
         assert!(tile.size_px > 256.0);
+    }
+
+    #[test]
+    fn focal_px_defaults_to_surface_center() {
+        let viewport = RenderViewport::new(400, 300, 1.0).unwrap();
+        assert_eq!(viewport.focal_px(), (200.0, 150.0));
+    }
+
+    #[test]
+    fn content_inset_shifts_focal_anchor() {
+        // Right inset 160 on a 400-wide surface puts the visible-region center at
+        // focal x = (0 + (400 - 160)) / 2 = 120 (vs 200 with no inset). The camera
+        // center anchors at the focal point, so a projected tile shifts left by
+        // exactly 200 - 120 = 80 px relative to the zero-inset viewport.
+        let camera = MapCamera::new(0.0, 0.0, 1.0).unwrap();
+        let baseline = RenderViewport::new(400, 400, 1.0).unwrap();
+        let inset = baseline.with_content_insets(0.0, 0.0, 160.0, 0.0).unwrap();
+        assert_eq!(inset.focal_px().0, 120.0);
+
+        let tile = TileId::new(1, 0, 0).unwrap();
+        let base_pos = position_tile(camera, baseline, tile).unwrap();
+        let inset_pos = position_tile(camera, inset, tile).unwrap();
+
+        assert!(
+            (inset_pos.screen_x_px - (base_pos.screen_x_px - 80.0)).abs() < 1e-3,
+            "expected inset anchor shifted left by 80 px: base={}, inset={}",
+            base_pos.screen_x_px,
+            inset_pos.screen_x_px
+        );
+        // The vertical inset is zero, so the y anchor is unchanged.
+        assert!((inset_pos.screen_y_px - base_pos.screen_y_px).abs() < 1e-3);
+    }
+
+    #[test]
+    fn content_inset_coverage_still_spans_full_surface() {
+        // Even with a large right inset, the selected tiles must cover the WHOLE
+        // surface (0..width, 0..height) — rendering fills the panel-covered region
+        // too, only the anchor/focal shifts.
+        let camera = MapCamera::new(0.0, 0.0, 3.0).unwrap();
+        let viewport = RenderViewport::new(400, 400, 1.0)
+            .unwrap()
+            .with_content_insets(0.0, 0.0, 160.0, 0.0)
+            .unwrap();
+        let tiles = visible_tiles(camera, viewport).unwrap();
+        assert!(!tiles.is_empty());
+
+        let min_x = tiles
+            .iter()
+            .map(|tile| tile.screen_x_px)
+            .fold(f32::INFINITY, f32::min);
+        let max_x = tiles
+            .iter()
+            .map(|tile| tile.screen_x_px + tile.size_px)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let min_y = tiles
+            .iter()
+            .map(|tile| tile.screen_y_px)
+            .fold(f32::INFINITY, f32::min);
+        let max_y = tiles
+            .iter()
+            .map(|tile| tile.screen_y_px + tile.size_px)
+            .fold(f32::NEG_INFINITY, f32::max);
+
+        assert!(min_x <= 0.0 && max_x >= 400.0, "x coverage {min_x}..{max_x}");
+        assert!(min_y <= 0.0 && max_y >= 400.0, "y coverage {min_y}..{max_y}");
+    }
+
+    #[test]
+    fn rejects_degenerate_content_insets() {
+        let viewport = RenderViewport::new(400, 400, 1.0).unwrap();
+        // left + right must stay below the width.
+        assert!(matches!(
+            viewport.with_content_insets(200.0, 0.0, 200.0, 0.0),
+            Err(RenderError::InvalidContentInsets { .. })
+        ));
+        // Negative insets are rejected.
+        assert!(matches!(
+            viewport.with_content_insets(0.0, 0.0, -1.0, 0.0),
+            Err(RenderError::InvalidContentInsets { .. })
+        ));
     }
 
     #[test]

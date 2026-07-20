@@ -96,8 +96,12 @@ const TEXTURED_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
 // (normalized tile-local -> clip space) supplied as a dynamic-offset uniform.
 #[cfg(feature = "vector")]
 const VECTOR_SHADER: &str = r#"
+// `matrix` packs the column-major 2x2 as a vec4 (m00, m10, m01, m11). A vec4 has
+// an unambiguous 16-byte layout across every backend's uniform rules, unlike a
+// `mat2x2<f32>` whose column stride differs between std140 and WGSL/scalar
+// layouts — so we reconstruct the multiply by hand.
 struct TileTransform {
-    scale: vec2<f32>,
+    matrix: vec4<f32>,
     offset: vec2<f32>,
 }
 
@@ -115,7 +119,12 @@ fn vs_main(
     @location(1) color: vec4<f32>,
 ) -> VertexOutput {
     var out: VertexOutput;
-    out.position = vec4<f32>(position * tile_transform.scale + tile_transform.offset, 0.0, 1.0);
+    let m = tile_transform.matrix;
+    let rotated = vec2<f32>(
+        m.x * position.x + m.z * position.y,
+        m.y * position.x + m.w * position.y,
+    );
+    out.position = vec4<f32>(rotated + tile_transform.offset, 0.0, 1.0);
     out.color = color;
     return out;
 }
@@ -128,9 +137,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 #[cfg(feature = "vector")]
 const VECTOR_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
     wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4];
-// Size of one `TileTransform` uniform (two vec2<f32>); std140-friendly at 16 B.
+// Size of one `TileTransform` uniform: a `vec4<f32>` matrix (16 B) followed by a
+// `vec2<f32>` offset at byte 16, padded to the struct's 16-byte alignment (32 B).
+// Verified against naga's uniform layout for the shader's `TileTransform`.
 #[cfg(feature = "vector")]
-const TILE_TRANSFORM_SIZE: u64 = 16;
+const TILE_TRANSFORM_SIZE: u64 = 32;
 
 const MB: usize = 1024 * 1024;
 const DEFAULT_RAM_TILE_CACHE_LIMIT_BYTES: usize = 96 * MB;
@@ -776,6 +787,19 @@ impl AndroidMapRenderer {
         self.send(RenderCommand::SetCamera(camera));
     }
 
+    /// Set content insets (physical px) carving the visible region out of the full
+    /// surface — e.g. an opaque HUD panel overlapping the surface. The map centers
+    /// and rotates about the visible region; rendering still covers the whole
+    /// surface. Persisted across resizes until changed.
+    pub fn set_content_insets(&self, left: f64, top: f64, right: f64, bottom: f64) {
+        self.send(RenderCommand::SetContentInsets {
+            left,
+            top,
+            right,
+            bottom,
+        });
+    }
+
     /// Latest per-frame telemetry snapshot (cloned out of the shared mutex).
     pub fn latest_stats(&self) -> TelemetrySnapshot {
         self.stats
@@ -874,6 +898,16 @@ enum RenderCommand {
     ClearCache,
     #[cfg(not(target_os = "android"))]
     SetPrefetchEnabled(bool),
+    // Desktop-only: content insets (physical px) carving the visible region out of
+    // the full surface (e.g. a HUD panel). Never emitted on Android, so the
+    // Android viewport keeps zero insets.
+    #[cfg(not(target_os = "android"))]
+    SetContentInsets {
+        left: f64,
+        top: f64,
+        right: f64,
+        bottom: f64,
+    },
     Shutdown,
 }
 
@@ -958,6 +992,19 @@ impl std::fmt::Debug for RenderCommand {
             RenderCommand::SetPrefetchEnabled(enabled) => {
                 f.debug_tuple("SetPrefetchEnabled").field(enabled).finish()
             }
+            #[cfg(not(target_os = "android"))]
+            RenderCommand::SetContentInsets {
+                left,
+                top,
+                right,
+                bottom,
+            } => f
+                .debug_struct("SetContentInsets")
+                .field("left", left)
+                .field("top", top)
+                .field("right", right)
+                .field("bottom", bottom)
+                .finish(),
             RenderCommand::Shutdown => f.write_str("Shutdown"),
         }
     }
@@ -1088,13 +1135,26 @@ struct UploadedVectorTile {
 }
 
 /// Per-tile vertex transform written into the dynamic-offset uniform buffer.
+///
+/// Laid out to match the WGSL `struct { matrix: vec4<f32>, offset: vec2<f32> }`
+/// uniform: the column-major 2x2 is packed into a single `vec4` as
+/// `(m00, m10, m01, m11)` at offset 0 (16 B), the `vec2` offset sits at byte 16,
+/// and the struct is padded to its 16-byte alignment (32 B total). A `vec4`
+/// carries the same 16-byte layout under every backend's uniform rules, so this
+/// sidesteps the `mat2x2` column-stride ambiguity. All fields are `f32` with
+/// zero-filled padding, so `bytes_of` is sound.
 #[cfg(feature = "vector")]
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct TileTransform {
-    scale: [f32; 2],
+    matrix: [f32; 4],
     offset: [f32; 2],
+    _pad: [f32; 2],
 }
+
+// The CPU struct must match the uniform slot size the shader reads.
+#[cfg(feature = "vector")]
+const _: () = assert!(std::mem::size_of::<TileTransform>() as u64 == TILE_TRANSFORM_SIZE);
 
 /// Builds the dynamic-offset bind group for the vector transform uniform buffer.
 /// Recreated whenever the buffer is recreated (grown).
@@ -1149,6 +1209,13 @@ struct RendererWorker {
     state: RenderState,
     surface_width_px: u32,
     surface_height_px: u32,
+    // Latest surface density, retained so content insets can rebuild the viewport
+    // without another resize (desktop HUD). Defaults to 1.0.
+    surface_density: f64,
+    // Content insets (physical px: left, top, right, bottom) applied when building
+    // the render viewport. Zero on Android (never set), so the viewport is the
+    // full surface there.
+    content_insets: (f64, f64, f64, f64),
     loaded_tiles: SizedLruCache<CpuTile>,
     format: TileFormat,
     pending_tile_loads: HashSet<TileId>,
@@ -1273,6 +1340,8 @@ impl RendererWorker {
             state,
             surface_width_px: 0,
             surface_height_px: 0,
+            surface_density: 1.0,
+            content_insets: (0.0, 0.0, 0.0, 0.0),
             loaded_tiles: SizedLruCache::new(TileCacheLimits::default().ram_bytes),
             format,
             pending_tile_loads: HashSet::new(),
@@ -1348,20 +1417,21 @@ impl RendererWorker {
                         ));
                         self.surface_width_px = width_px;
                         self.surface_height_px = height_px;
+                        self.surface_density = density;
                         if let Some(gpu) = self.gpu.as_mut() {
                             gpu.configure(width_px, height_px);
                         }
-                        match RenderViewport::new(width_px, height_px, density) {
-                            Ok(viewport) => match self.state.set_viewport(viewport) {
-                                Ok(()) => self.mark_needs_render(),
-                                Err(error) => {
-                                    log_warn(format!("failed to set render viewport: {error}"))
-                                }
-                            },
-                            Err(error) => {
-                                log_warn(format!("invalid render viewport from surface: {error}"))
-                            }
-                        }
+                        self.apply_viewport();
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    RenderCommand::SetContentInsets {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    } => {
+                        self.content_insets = (left, top, right, bottom);
+                        self.apply_viewport();
                     }
                     RenderCommand::SetCamera(camera) => {
                         self.telemetry.camera_updates_received += 1;
@@ -1616,6 +1686,41 @@ impl RendererWorker {
         self.gpu = Some(gpu);
     }
 
+    /// (Re)builds the render viewport from the current surface dims/density plus
+    /// the stored content insets, then installs it. Falls back to the full-surface
+    /// viewport when the insets don't fit (e.g. a window narrower than the HUD
+    /// panel). No-op until a surface size is known. On Android the insets are
+    /// always zero, so this yields the plain full-surface viewport.
+    fn apply_viewport(&mut self) {
+        if self.surface_width_px == 0 || self.surface_height_px == 0 {
+            return;
+        }
+        let base = match RenderViewport::new(
+            self.surface_width_px,
+            self.surface_height_px,
+            self.surface_density,
+        ) {
+            Ok(viewport) => viewport,
+            Err(error) => {
+                log_warn(format!("invalid render viewport from surface: {error}"));
+                return;
+            }
+        };
+        let (left, top, right, bottom) = self.content_insets;
+        let viewport = base
+            .with_content_insets(left, top, right, bottom)
+            .unwrap_or_else(|error| {
+                log_warn(format!(
+                    "content insets don't fit the surface, using full surface: {error}"
+                ));
+                base
+            });
+        match self.state.set_viewport(viewport) {
+            Ok(()) => self.mark_needs_render(),
+            Err(error) => log_warn(format!("failed to set render viewport: {error}")),
+        }
+    }
+
     fn render_frame(&mut self) {
         let render_started = Instant::now();
         // Previous frame instant (before overwrite) drives the instantaneous fps.
@@ -1657,8 +1762,25 @@ impl RendererWorker {
             })
             .unwrap_or_default();
         let mode = self.format;
+        let bearing_rad = self.state.camera().bearing_radians();
+        // Focal point in NDC = center of the visible region (surface minus content
+        // insets). Rotation pivots here so the map centers/rotates about the
+        // visible area, not the full-surface center. `(0, 0)` (surface center) at
+        // zero insets, matching the historical behavior.
+        let focal_ndc = self
+            .state
+            .viewport()
+            .map(|viewport| {
+                let (focal_x, focal_y) = viewport.focal_px();
+                (
+                    (focal_x / viewport.width_px as f64 * 2.0 - 1.0) as f32,
+                    (1.0 - focal_y / viewport.height_px as f64 * 2.0) as f32,
+                )
+            })
+            .unwrap_or((0.0, 0.0));
         if let Some(gpu) = self.gpu.as_mut()
-            && let Some(render_stats) = gpu.render(visible_tiles.as_deref(), &stale_tiles, mode)
+            && let Some(render_stats) =
+                gpu.render(visible_tiles.as_deref(), &stale_tiles, mode, bearing_rad, focal_ndc)
         {
             stats = render_stats;
         }
@@ -2251,11 +2373,12 @@ impl RendererWorker {
             return Vec::new();
         };
         let camera = self.state.camera();
+        let rotation = viewport_rotation_trig(camera.bearing_radians());
         self.last_stable_tile_ids
             .iter()
             .filter(|tile_id| !visible_tile_ids.contains(tile_id))
             .filter_map(|tile_id| position_tile(camera, viewport, *tile_id).ok())
-            .filter(|tile| tile_intersects_viewport(tile, viewport))
+            .filter(|tile| tile_intersects_viewport(tile, viewport, rotation))
             .take(RECENT_TILE_HISTORY_LIMIT)
             .collect()
     }
@@ -2307,8 +2430,9 @@ impl RendererWorker {
             return false;
         }
 
+        let rotation = viewport_rotation_trig(camera.bearing_radians());
         position_tile(camera, viewport, tile_id)
-            .map(|tile| tile_intersects_viewport(&tile, viewport))
+            .map(|tile| tile_intersects_viewport(&tile, viewport, rotation))
             .unwrap_or(false)
     }
 }
@@ -3294,8 +3418,27 @@ impl GpuSurface {
         visible_tiles: Option<&[osm_renderer::VisibleTile]>,
         stale_tiles: &[osm_renderer::VisibleTile],
         mode: TileFormat,
+        bearing_rad: f64,
+        focal_ndc: (f32, f32),
     ) -> Option<RenderStats> {
         self.config.as_ref()?;
+
+        // Aspect-corrected rotation about the focal point (NDC), computed once and
+        // shared by both draw paths so raster and vector stay aligned. Identity at
+        // bearing 0; focal `(0, 0)` = surface center when there are no insets.
+        let rotation = {
+            let config = self
+                .config
+                .as_ref()
+                .expect("surface configuration should exist");
+            ViewRotation::new(
+                bearing_rad,
+                config.width as f32,
+                config.height as f32,
+                focal_ndc.0,
+                focal_ndc.1,
+            )
+        };
 
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
@@ -3379,6 +3522,7 @@ impl GpuSurface {
                 self.config
                     .as_ref()
                     .expect("surface configuration should exist"),
+                rotation,
             );
             batch_vertices.extend_from_slice(&vertices);
             batch_draws.push((vertex_start, tile_draw.bind_group));
@@ -3405,6 +3549,7 @@ impl GpuSurface {
                         self.config
                             .as_ref()
                             .expect("surface configuration should exist"),
+                        rotation,
                     );
                     batch_vertices.extend_from_slice(&vertices);
                     batch_draws.push((vertex_start, tile_draw.bind_group));
@@ -3439,6 +3584,7 @@ impl GpuSurface {
                         self.config
                             .as_ref()
                             .expect("surface configuration should exist"),
+                        rotation,
                     );
                     batch_vertices.extend_from_slice(&vertices);
                     batch_draws.push((vertex_start, tile_draw.bind_group));
@@ -3484,7 +3630,14 @@ impl GpuSurface {
             // only the clear pass above runs.
             TileFormat::Vector => {
                 #[cfg(feature = "vector")]
-                self.render_vector(&view, &mut encoder, visible_tiles, stale_tiles, &mut stats);
+                self.render_vector(
+                    &view,
+                    &mut encoder,
+                    visible_tiles,
+                    stale_tiles,
+                    rotation,
+                    &mut stats,
+                );
             }
         }
 
@@ -3534,6 +3687,7 @@ impl GpuSurface {
         encoder: &mut wgpu::CommandEncoder,
         visible_tiles: Option<&[osm_renderer::VisibleTile]>,
         stale_tiles: &[osm_renderer::VisibleTile],
+        rotation: ViewRotation,
         stats: &mut RenderStats,
     ) {
         let Some(config) = self.config.as_ref() else {
@@ -3554,12 +3708,30 @@ impl GpuSurface {
         // the LRU as we go. `visible` marks the ones that count as drawn.
         let mut draws: Vec<(TileId, TileTransform, bool)> = Vec::new();
         let push_tile = |tile: &osm_renderer::VisibleTile, visible: bool| {
+            // North-up per-tile scale/offset (unchanged), then folded through the
+            // aspect-corrected rotation about the focal point. The displayed
+            // position is R·(north_up_ndc - pivot) + pivot, and north_up_ndc =
+            // diag(scaleX, scaleY)·p + offset_unrot, so:
+            //   matrix = R_aspect·diag(scaleX, scaleY)  (pure linear part)
+            //   offset = R_aspect·(offset_unrot - pivot) + pivot
+            // This is the SAME formula the raster path applies to its NDC corners
+            // (`rotation.apply` on a point), so raster and vector pivot about the
+            // identical focal NDC. At bearing 0 R_aspect is identity and the pivot
+            // is irrelevant, reproducing the previous axis-aligned transform.
+            let scale_x = tile.size_px / width * 2.0;
+            let scale_y = -(tile.size_px / height * 2.0);
+            let offset_x = tile.screen_x_px / width * 2.0 - 1.0;
+            let offset_y = 1.0 - tile.screen_y_px / height * 2.0;
+            // Columns of R_aspect·diag(scaleX, scaleY), packed as (m00, m10, m01,
+            // m11). Linear-only (no pivot) — the pivot translation lives in offset.
+            let (col0_x, col0_y) = rotation.apply_linear(scale_x, 0.0);
+            let (col1_x, col1_y) = rotation.apply_linear(0.0, scale_y);
+            // Offset is a point, so it rotates about the focal pivot.
+            let (offset_rot_x, offset_rot_y) = rotation.apply(offset_x, offset_y);
             let transform = TileTransform {
-                scale: [tile.size_px / width * 2.0, -(tile.size_px / height * 2.0)],
-                offset: [
-                    tile.screen_x_px / width * 2.0 - 1.0,
-                    1.0 - tile.screen_y_px / height * 2.0,
-                ],
+                matrix: [col0_x, col0_y, col1_x, col1_y],
+                offset: [offset_rot_x, offset_rot_y],
+                _pad: [0.0, 0.0],
             };
             (tile.id, transform, visible)
         };
@@ -3754,14 +3926,152 @@ impl GpuSurface {
     }
 }
 
-fn tile_intersects_viewport(tile: &osm_renderer::VisibleTile, viewport: RenderViewport) -> bool {
-    tile.screen_x_px + tile.size_px > 0.0
-        && tile.screen_x_px < viewport.width_px as f32
-        && tile.screen_y_px + tile.size_px > 0.0
-        && tile.screen_y_px < viewport.height_px as f32
+/// Aspect-corrected screen-center rotation, precomputed once per frame from
+/// `camera.bearing` and the surface dimensions and shared by the raster and
+/// vector draw paths so they stay aligned. Applied to an NDC vec2 about the
+/// focal point (`pivot`): `R_aspect·(p - pivot) + pivot` where
+/// `R_aspect = S⁻¹·R(θ)·S` with `S = diag(halfW_px, halfH_px)` is a true visual
+/// rotation once the aspect ratio is undone. The pivot is the visible region's
+/// center in NDC — `(0, 0)` (surface center) when there are no content insets,
+/// so the historical origin-pivot behavior is preserved. Identity at bearing 0
+/// (pivot then irrelevant).
+///
+/// Marker contract: map rotation lives **only** in this tile-geometry stage and
+/// is applied about the focal point. The CPU projection (osm-renderer) stays
+/// north-up, so a future marker/overlay layer computes its anchor with the
+/// north-up projection, then reuses **this** transform to rotate the anchor
+/// **point only** — the marker sprite itself is drawn upright and never inherits
+/// the tile rotation.
+#[derive(Clone, Copy)]
+struct ViewRotation {
+    // NDC linear part (row form): x' = a*x + b*y, y' = d*x + e*y.
+    a: f32,
+    b: f32,
+    d: f32,
+    e: f32,
+    // Rotation pivot in NDC (the focal point). The affine `apply` rotates about
+    // it; `apply_linear` ignores it.
+    pivot_x: f32,
+    pivot_y: f32,
 }
 
-fn tile_vertices(quad: TileQuad, config: &wgpu::SurfaceConfiguration) -> [TexturedVertex; 6] {
+impl ViewRotation {
+    fn identity() -> Self {
+        Self {
+            a: 1.0,
+            b: 0.0,
+            d: 0.0,
+            e: 1.0,
+            pivot_x: 0.0,
+            pivot_y: 0.0,
+        }
+    }
+
+    fn new(bearing_rad: f64, width: f32, height: f32, pivot_x: f32, pivot_y: f32) -> Self {
+        if bearing_rad == 0.0 {
+            return Self::identity();
+        }
+        let (sin, cos) = bearing_rad.sin_cos();
+        let (sin, cos) = (sin as f32, cos as f32);
+        // hh/hw = height/width, hw/hh = width/height (the S⁻¹·R·S aspect terms).
+        // The aspect uses the full surface dims; only the pivot shifts with the
+        // content insets.
+        Self {
+            a: cos,
+            b: -sin * (height / width),
+            d: sin * (width / height),
+            e: cos,
+            pivot_x,
+            pivot_y,
+        }
+    }
+
+    /// Pure linear part `R_aspect·p` (no pivot translation). Used for the vector
+    /// path's matrix columns, where the pivot's translation is folded into the
+    /// separate `offset` term instead.
+    #[inline]
+    fn apply_linear(self, x: f32, y: f32) -> (f32, f32) {
+        (self.a * x + self.b * y, self.d * x + self.e * y)
+    }
+
+    /// Affine rotation about the pivot: `R_aspect·(p - pivot) + pivot`. Used for
+    /// points (raster NDC corners, vector offset). Identity at bearing 0.
+    #[inline]
+    fn apply(self, x: f32, y: f32) -> (f32, f32) {
+        let px = x - self.pivot_x;
+        let py = y - self.pivot_y;
+        (
+            self.a * px + self.b * py + self.pivot_x,
+            self.d * px + self.e * py + self.pivot_y,
+        )
+    }
+}
+
+/// Precompute the bearing's `(sin, cos)` for `tile_intersects_viewport`, hoisted
+/// out of per-tile loops. `None` at bearing 0 selects the axis-aligned fast path.
+fn viewport_rotation_trig(bearing_rad: f64) -> Option<(f32, f32)> {
+    if bearing_rad == 0.0 {
+        return None;
+    }
+    let (sin, cos) = bearing_rad.sin_cos();
+    Some((sin as f32, cos as f32))
+}
+
+/// Tests whether a tile's screen rect overlaps the viewport. `rotation` carries
+/// the precomputed `(sin, cos)` of the bearing so callers iterating over many
+/// tiles compute the trig once; `None` means bearing 0 and takes the cheap
+/// axis-aligned fast path.
+fn tile_intersects_viewport(
+    tile: &osm_renderer::VisibleTile,
+    viewport: RenderViewport,
+    rotation: Option<(f32, f32)>,
+) -> bool {
+    let width = viewport.width_px as f32;
+    let height = viewport.height_px as f32;
+    let Some((sin, cos)) = rotation else {
+        return tile.screen_x_px + tile.size_px > 0.0
+            && tile.screen_x_px < width
+            && tile.screen_y_px + tile.size_px > 0.0
+            && tile.screen_y_px < height;
+    };
+
+    // Rotate the tile's screen-rect corners about the focal point, then test the
+    // rotated AABB against the viewport, so tiles that swing into view under
+    // rotation are not culled. In pixel space the aspect-corrected GPU rotation
+    // is a pure rotation about the focal point (the S⁻¹·R·S aspect scaling
+    // cancels when mapping pixel -> NDC -> pixel), so we rotate raw pixel offsets
+    // here. The focal point is the surface center at zero insets.
+    let (focal_x, focal_y) = viewport.focal_px();
+    let center_x = focal_x as f32;
+    let center_y = focal_y as f32;
+    let corners = [
+        (tile.screen_x_px, tile.screen_y_px),
+        (tile.screen_x_px + tile.size_px, tile.screen_y_px),
+        (tile.screen_x_px + tile.size_px, tile.screen_y_px + tile.size_px),
+        (tile.screen_x_px, tile.screen_y_px + tile.size_px),
+    ];
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (px, py) in corners {
+        let dx = px - center_x;
+        let dy = py - center_y;
+        let rotated_x = cos * dx + sin * dy + center_x;
+        let rotated_y = -sin * dx + cos * dy + center_y;
+        min_x = min_x.min(rotated_x);
+        max_x = max_x.max(rotated_x);
+        min_y = min_y.min(rotated_y);
+        max_y = max_y.max(rotated_y);
+    }
+    max_x > 0.0 && min_x < width && max_y > 0.0 && min_y < height
+}
+
+fn tile_vertices(
+    quad: TileQuad,
+    config: &wgpu::SurfaceConfiguration,
+    rotation: ViewRotation,
+) -> [TexturedVertex; 6] {
     let width = config.width as f32;
     let height = config.height as f32;
     let left = quad.screen_x_px / width * 2.0 - 1.0;
@@ -3769,29 +4079,37 @@ fn tile_vertices(quad: TileQuad, config: &wgpu::SurfaceConfiguration) -> [Textur
     let top = 1.0 - quad.screen_y_px / height * 2.0;
     let bottom = 1.0 - (quad.screen_y_px + quad.size_px) / height * 2.0;
 
+    // Rotate the axis-aligned NDC corners about the screen center (the NDC
+    // origin) with the aspect-corrected per-frame rotation. Identity at
+    // bearing 0, so the corners stay put.
+    let (bl_x, bl_y) = rotation.apply(left, bottom);
+    let (br_x, br_y) = rotation.apply(right, bottom);
+    let (tr_x, tr_y) = rotation.apply(right, top);
+    let (tl_x, tl_y) = rotation.apply(left, top);
+
     [
         TexturedVertex {
-            position: [left, bottom],
+            position: [bl_x, bl_y],
             uv: [quad.uv_left, quad.uv_bottom],
         },
         TexturedVertex {
-            position: [right, bottom],
+            position: [br_x, br_y],
             uv: [quad.uv_right, quad.uv_bottom],
         },
         TexturedVertex {
-            position: [right, top],
+            position: [tr_x, tr_y],
             uv: [quad.uv_right, quad.uv_top],
         },
         TexturedVertex {
-            position: [left, bottom],
+            position: [bl_x, bl_y],
             uv: [quad.uv_left, quad.uv_bottom],
         },
         TexturedVertex {
-            position: [right, top],
+            position: [tr_x, tr_y],
             uv: [quad.uv_right, quad.uv_top],
         },
         TexturedVertex {
-            position: [left, top],
+            position: [tl_x, tl_y],
             uv: [quad.uv_left, quad.uv_top],
         },
     ]
