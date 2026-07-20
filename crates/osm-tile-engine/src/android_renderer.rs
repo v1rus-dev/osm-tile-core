@@ -1,29 +1,59 @@
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+// Android FFI-only C types (log write + ANativeWindow); unused off-Android.
+#[cfg(target_os = "android")]
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::path::PathBuf;
+#[cfg(target_os = "android")]
 use std::ptr::NonNull;
-#[cfg(feature = "mobile")]
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "mobile")]
 use crate::mobile::OsmTileEngine;
-use image::GenericImageView;
+use crate::tile_request_queue::{
+    TileLoadRequest, TileRequestLane, TileRequestMetadata, TileRequestScheduler,
+    pending_metadata_matches,
+};
+use crate::tile_retention::should_evict_for_zoom;
+// JNI bindings are Android-only; the GPU core compiles without them off-Android.
+#[cfg(target_os = "android")]
 use jni::JNIEnv;
+#[cfg(target_os = "android")]
 use jni::objects::{JClass, JObject, JString};
+#[cfg(target_os = "android")]
 use jni::sys::{jboolean, jdouble, jfloat, jint, jlong};
-use osm_core::TileId;
-use osm_loader::{CachedTileSource, FileTileCache, HttpTileSource, TileSource};
-use osm_renderer::{LayerId, MapCamera, MapLayer, RenderState, RenderViewport, TileLayer};
+// Off-Android the desktop surface is built from any raw-window-handle provider.
+#[cfg(not(target_os = "android"))]
+use wgpu::rwh::{HasDisplayHandle, HasWindowHandle};
+// Re-exported so the out-of-crate desktop harness can name tile ids in the HUD
+// pipeline event log without depending on `osm-core` directly.
+pub use osm_core::TileId;
+use osm_loader::content::{RasterDecoder, RasterTile};
+use osm_loader::{
+    CachedTileSource, FileTileCache, HttpTileSource, TileContent, TileDecoder, TileSource,
+};
+// Re-exported so the desktop harness / JNI can name the format on the public
+// constructor without depending on `osm-loader` directly.
+pub use osm_loader::TileFormat;
+use osm_renderer::{
+    LayerId, MapCamera, MapLayer, RenderState, RenderViewport, TileLayer, TileLoadPlan,
+    TilePlanOptions, TilePlanPriority, plan_tile_loads, position_tile,
+};
 
 const DEFAULT_TILE_LAYER_ID: &str = "base";
+// Android logcat tag + priority levels — only referenced by the Android log sink.
+#[cfg(target_os = "android")]
 const LOG_TAG: &str = "OsmTileEngine";
+#[cfg(target_os = "android")]
 const ANDROID_LOG_DEBUG: c_int = 3;
+#[cfg(target_os = "android")]
 const ANDROID_LOG_INFO: c_int = 4;
+#[cfg(target_os = "android")]
 const ANDROID_LOG_WARN: c_int = 5;
+#[cfg(target_os = "android")]
 const ANDROID_LOG_ERROR: c_int = 6;
 const CLEAR_COLOR: wgpu::Color = wgpu::Color {
     r: 0.02,
@@ -62,6 +92,46 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 const TEXTURED_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
     wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2];
 
+// Vector render path: draws tessellated geometry with a per-tile transform
+// (normalized tile-local -> clip space) supplied as a dynamic-offset uniform.
+#[cfg(feature = "vector")]
+const VECTOR_SHADER: &str = r#"
+struct TileTransform {
+    scale: vec2<f32>,
+    offset: vec2<f32>,
+}
+
+@group(0) @binding(0)
+var<uniform> tile_transform: TileTransform;
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) color: vec4<f32>,
+}
+
+@vertex
+fn vs_main(
+    @location(0) position: vec2<f32>,
+    @location(1) color: vec4<f32>,
+) -> VertexOutput {
+    var out: VertexOutput;
+    out.position = vec4<f32>(position * tile_transform.scale + tile_transform.offset, 0.0, 1.0);
+    out.color = color;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    return in.color;
+}
+"#;
+#[cfg(feature = "vector")]
+const VECTOR_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
+    wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4];
+// Size of one `TileTransform` uniform (two vec2<f32>); std140-friendly at 16 B.
+#[cfg(feature = "vector")]
+const TILE_TRANSFORM_SIZE: u64 = 16;
+
 const MB: usize = 1024 * 1024;
 const DEFAULT_RAM_TILE_CACHE_LIMIT_BYTES: usize = 96 * MB;
 const DEFAULT_GPU_TILE_CACHE_LIMIT_BYTES: usize = 128 * MB;
@@ -71,6 +141,8 @@ const CAMERA_IDLE_PREFETCH_DELAY: Duration = Duration::from_millis(250);
 const TELEMETRY_LOG_INTERVAL: Duration = Duration::from_secs(1);
 const MOVING_UPLOADS_PER_FRAME: usize = 1;
 const IDLE_UPLOADS_PER_FRAME: usize = 2;
+const URGENT_UPLOADS_PER_FRAME: usize = 4;
+const RECENT_TILE_HISTORY_LIMIT: usize = 32;
 
 #[derive(Debug, Clone, Copy)]
 struct TileCacheLimits {
@@ -94,6 +166,10 @@ struct TileTelemetry {
     decoded_hit: u64,
     decoded_miss: u64,
     decoded_evictions: u64,
+    // Tiles evicted from the RAM cache while still in the protected plan (the
+    // `evict_one` protected fallback fired). Canary for the fetch→evict
+    // treadmill: must stay 0 in steady state now that the plan is capped.
+    protected_evictions: u64,
     gpu_hit: u64,
     gpu_miss: u64,
     gpu_evictions: u64,
@@ -113,6 +189,10 @@ struct TileTelemetry {
     camera_updates_applied: u64,
     camera_updates_coalesced: u64,
     tile_requests_enqueued: u64,
+    tile_requests_started: u64,
+    queued_pruned: u64,
+    queued_stale_skipped: u64,
+    queued_active_deferred: u64,
     last_log: Option<Instant>,
 }
 
@@ -168,21 +248,178 @@ fn avg_ms(total_ns: u128, count: u64) -> f64 {
     }
 }
 
+/// Cap for the loader's recent-tile-event ring buffer (see [`PipelineTelemetry`])
+/// and the copy carried in each [`TelemetrySnapshot`].
+const TILE_EVENT_RING_CAP: usize = 64;
+
+/// Stage a tile occupies as it moves through the loader pipeline. Surfaced in
+/// [`TelemetrySnapshot::recent_tile_events`] for the HUD event log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TilePipelineStage {
+    Queued,
+    Fetching,
+    Decoding,
+    Loaded,
+    Cancelled,
+    Failed,
+}
+
+/// A single tile pipeline stage-transition, recorded by the loader thread and
+/// sampled into each [`TelemetrySnapshot`] for the HUD event log. `latency_ms` is
+/// the elapsed time for the stage just entered where meaningful (fetch/decode
+/// duration), else 0. `generation` is the plan generation the tile belongs to.
+#[derive(Debug, Clone, Copy)]
+pub struct TileEvent {
+    pub id: TileId,
+    pub stage: TilePipelineStage,
+    pub latency_ms: u32,
+    /// Internal plan-generation order token (debug/telemetry only); its
+    /// semantics are not a stable public guarantee.
+    pub generation: u64,
+}
+
+/// Cross-thread pipeline telemetry: live per-stage counts plus a bounded ring of
+/// recent stage-transition events. Written by the tile-loader thread (and the
+/// decode pool for `decode_queue`), sampled by the renderer worker into each
+/// `TelemetrySnapshot`. Mirrors the `latency_ms` `Arc<Atomic*>` sharing pattern —
+/// cheap atomics for the loop's hot path, a short mutex-guarded ring for events.
+#[derive(Clone)]
+struct PipelineTelemetry {
+    queued: Arc<AtomicUsize>,
+    fetching: Arc<AtomicUsize>,
+    decode_queue: Arc<AtomicUsize>,
+    events: Arc<Mutex<VecDeque<TileEvent>>>,
+}
+
+impl PipelineTelemetry {
+    fn new() -> Self {
+        Self {
+            queued: Arc::new(AtomicUsize::new(0)),
+            fetching: Arc::new(AtomicUsize::new(0)),
+            decode_queue: Arc::new(AtomicUsize::new(0)),
+            events: Arc::new(Mutex::new(VecDeque::with_capacity(TILE_EVENT_RING_CAP))),
+        }
+    }
+
+    /// Mark one item entering the decode channel (queue-depth +1). Paired with
+    /// [`mark_decode_dequeued`](Self::mark_decode_dequeued); the raw gauge
+    /// arithmetic lives in these two methods so the inc/dec sites cannot drift.
+    fn mark_decode_enqueued(&self) {
+        self.decode_queue.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Mark one item leaving the decode channel (queue-depth -1), saturating at 0
+    /// so a stray decrement can never underflow the unsigned gauge.
+    fn mark_decode_dequeued(&self) {
+        let _ = self.decode_queue.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |current| Some(current.saturating_sub(1)),
+        );
+    }
+
+    /// Record a stage transition; drops the oldest event past the ring cap.
+    /// Called only from the loader thread, so the lock is never contended long.
+    fn push_event(&self, id: TileId, stage: TilePipelineStage, latency_ms: u32, generation: u64) {
+        if let Ok(mut events) = self.events.lock() {
+            if events.len() == TILE_EVENT_RING_CAP {
+                events.pop_front();
+            }
+            events.push_back(TileEvent {
+                id,
+                stage,
+                latency_ms,
+                generation,
+            });
+        }
+    }
+
+    /// Copy the ring into an owned `Vec` (newest last) so the render/main thread
+    /// reads a plain value without holding the loader's lock.
+    fn snapshot_events(&self) -> Vec<TileEvent> {
+        self.events
+            .lock()
+            .map(|events| events.iter().copied().collect())
+            .unwrap_or_default()
+    }
+}
+
+/// Immutable, cheap-to-clone snapshot of the renderer's per-frame telemetry,
+/// published once per frame into a shared `Arc<Mutex<..>>` for an out-of-crate
+/// HUD/overlay to read (see [`AndroidMapRenderer::latest_stats`]). Kept free of
+/// `wgpu`/egui types so it is a plain data carrier; the plumbing is harmless on
+/// Android and therefore not gated by `target_os`.
+#[derive(Debug, Clone, Default)]
+pub struct TelemetrySnapshot {
+    /// Instantaneous frames-per-second from the last frame-to-frame delta.
+    pub fps: f32,
+    /// Last frame-to-frame interval in milliseconds.
+    pub avg_frame_ms: f32,
+    pub avg_render_ms: f32,
+    pub avg_fetch_ms: f32,
+    pub avg_decode_ms: f32,
+    pub avg_upload_ms: f32,
+    /// Cumulative tiles enqueued for loading over the worker's lifetime.
+    pub tiles_queued: u64,
+    /// Tiles currently outstanding (requested by the worker, not yet returned).
+    pub tiles_in_flight: u64,
+    /// Cumulative GPU uploads performed.
+    pub uploads_completed: u64,
+    /// Cumulative GPU uploads skipped past the per-frame upload budget.
+    pub uploads_deferred: u64,
+    pub visible_tiles: usize,
+    pub drawn_tiles: usize,
+    pub missing_tiles: usize,
+    pub ram_cache_bytes: usize,
+    pub ram_cache_entries: usize,
+    pub gpu_cache_bytes: usize,
+    pub gpu_cache_entries: usize,
+    /// Current camera zoom (fractional) and the integer tile-zoom the plan
+    /// fetches at, read from the live camera by the renderer worker.
+    pub zoom: f32,
+    pub zoom_level: u32,
+    /// Live per-pipeline-stage counts. `queued`/`fetching`/`decode_queue` are
+    /// sampled from the tile-loader thread; `loaded` is the RAM-LRU entry count.
+    pub queued: usize,
+    pub fetching: usize,
+    pub decode_queue: usize,
+    pub loaded: usize,
+    /// Size of the tile plan built this frame and the cap it was truncated to.
+    /// `plan_size` should sit below `plan_cap`; when they touch, prefetch tiers
+    /// are being dropped to keep the plan within the RAM cache.
+    pub plan_size: usize,
+    pub plan_cap: usize,
+    /// Cumulative count of protected-plan tiles evicted from the RAM cache — the
+    /// treadmill canary (see `TileTelemetry::protected_evictions`). Steady-state 0.
+    pub protected_evictions: u64,
+    /// Owned copy of the loader's recent tile stage-transition events (newest
+    /// last, capped at `TILE_EVENT_RING_CAP`), cloned out of the shared ring so
+    /// the HUD never holds the loader's lock.
+    pub recent_tile_events: Vec<TileEvent>,
+}
+
 #[derive(Debug)]
 struct SizedLruCache<T> {
-    entries: HashMap<TileId, (T, usize)>,
-    order: VecDeque<TileId>,
+    entries: HashMap<TileId, CacheEntry<T>>,
     current_size_bytes: usize,
     size_limit_bytes: usize,
+    access_tick: u64,
+}
+
+#[derive(Debug)]
+struct CacheEntry<T> {
+    value: T,
+    size_bytes: usize,
+    last_used_tick: u64,
 }
 
 impl<T> SizedLruCache<T> {
     fn new(size_limit_bytes: usize) -> Self {
         Self {
             entries: HashMap::new(),
-            order: VecDeque::new(),
             current_size_bytes: 0,
             size_limit_bytes,
+            access_tick: 0,
         }
     }
 
@@ -190,76 +427,82 @@ impl<T> SizedLruCache<T> {
         self.entries.contains_key(key)
     }
 
-    fn touch(&mut self, key: TileId) {
-        if let Some(pos) = self.order.iter().position(|candidate| *candidate == key) {
-            self.order.remove(pos);
-        }
-        self.order.push_back(key);
-    }
-
     fn insert(&mut self, key: TileId, value: T, size_bytes: usize) {
-        if let Some((_, (_, previous_size))) = self.entries.remove_entry(&key) {
-            self.current_size_bytes = self.current_size_bytes.saturating_sub(previous_size);
-            if let Some(pos) = self.order.iter().position(|candidate| *candidate == key) {
-                self.order.remove(pos);
-            }
+        let tick = self.next_access_tick();
+        if let Some(previous) = self.entries.insert(
+            key,
+            CacheEntry {
+                value,
+                size_bytes,
+                last_used_tick: tick,
+            },
+        ) {
+            self.current_size_bytes = self.current_size_bytes.saturating_sub(previous.size_bytes);
         }
         self.current_size_bytes = self.current_size_bytes.saturating_add(size_bytes);
-        self.order.push_back(key);
-        self.entries.insert(key, (value, size_bytes));
     }
 
-    fn get_cloned(&mut self, key: &TileId) -> Option<T>
-    where
-        T: Clone,
-    {
-        let value = self.entries.get(key).map(|(value, _)| value).cloned();
-        if value.is_some() {
-            self.touch(*key);
-        }
-        value
+    fn get_ref_touch(&mut self, key: &TileId) -> Option<&T> {
+        let tick = self.next_access_tick();
+        self.entries.get_mut(key).map(|entry| {
+            entry.last_used_tick = tick;
+            &entry.value
+        })
     }
 
-    fn peek(&self, key: &TileId) -> Option<&T> {
-        self.entries.get(key).map(|(value, _)| value)
+    fn with_ref_touch<R>(&mut self, key: &TileId, f: impl FnOnce(&T) -> R) -> Option<R> {
+        let tick = self.next_access_tick();
+        self.entries.get_mut(key).map(|entry| {
+            entry.last_used_tick = tick;
+            f(&entry.value)
+        })
     }
 
     fn remove(&mut self, key: &TileId) -> Option<T> {
-        let (value, size_bytes) = self.entries.remove(key)?;
-        self.current_size_bytes = self.current_size_bytes.saturating_sub(size_bytes);
-        if let Some(pos) = self.order.iter().position(|candidate| candidate == key) {
-            self.order.remove(pos);
-        }
-        Some(value)
+        let entry = self.entries.remove(key)?;
+        self.current_size_bytes = self.current_size_bytes.saturating_sub(entry.size_bytes);
+        Some(entry.value)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.current_size_bytes = 0;
     }
 
     fn evict_one(&mut self, visible_tiles: &HashSet<TileId>) -> Option<TileId> {
-        let mut fallback = None;
-        for (idx, candidate) in self.order.iter().enumerate() {
-            if fallback.is_none() {
-                fallback = Some((idx, *candidate));
-            }
-            if !visible_tiles.contains(candidate) {
-                return Some(self.evict_at(idx));
-            }
-        }
-        fallback.map(|(idx, _)| self.evict_at(idx))
+        let candidate = self
+            .entries
+            .iter()
+            .filter(|(tile_id, _)| !visible_tiles.contains(tile_id))
+            .min_by_key(|(_, entry)| entry.last_used_tick)
+            .map(|(tile_id, _)| *tile_id)
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used_tick)
+                    .map(|(tile_id, _)| *tile_id)
+            })?;
+
+        self.remove(&candidate)?;
+        Some(candidate)
     }
 
-    fn evict_at(&mut self, idx: usize) -> TileId {
-        let key = self
-            .order
-            .remove(idx)
-            .expect("cache order index should exist");
-        if let Some((_, size_bytes)) = self.entries.remove(&key) {
-            self.current_size_bytes = self.current_size_bytes.saturating_sub(size_bytes);
-        }
-        key
+    fn next_access_tick(&mut self) -> u64 {
+        self.access_tick = self.access_tick.saturating_add(1);
+        self.access_tick
     }
 }
 
+// ---------------------------------------------------------------------------
+// Android FFI — only compiled when targeting Android. The `#[link]` blocks
+// reference libandroid/liblog, which do not exist on desktop, so they must be
+// gated by `target_os` (not by feature): a Linux smoke build of
+// `--features android-renderer` excludes them and links the GPU core alone.
+// ---------------------------------------------------------------------------
+#[cfg(target_os = "android")]
 type ANativeWindow = c_void;
 
+#[cfg(target_os = "android")]
 #[link(name = "android")]
 unsafe extern "C" {
     fn ANativeWindow_fromSurface(
@@ -269,11 +512,13 @@ unsafe extern "C" {
     fn ANativeWindow_release(window: *mut ANativeWindow);
 }
 
+#[cfg(target_os = "android")]
 #[link(name = "log")]
 unsafe extern "C" {
     fn __android_log_write(prio: c_int, tag: *const c_char, text: *const c_char) -> c_int;
 }
 
+#[cfg(target_os = "android")]
 fn log_android(priority: c_int, message: impl AsRef<str>) {
     let Ok(tag) = CString::new(LOG_TAG) else {
         return;
@@ -288,29 +533,46 @@ fn log_android(priority: c_int, message: impl AsRef<str>) {
     }
 }
 
+// Logging shim: on Android these route to logcat via `__android_log_write`
+// (original behavior); off-Android they route to the `log` crate facade.
 fn log_debug(message: impl AsRef<str>) {
+    #[cfg(target_os = "android")]
     log_android(ANDROID_LOG_DEBUG, message);
+    #[cfg(not(target_os = "android"))]
+    log::debug!("{}", message.as_ref());
 }
 
 fn log_info(message: impl AsRef<str>) {
+    #[cfg(target_os = "android")]
     log_android(ANDROID_LOG_INFO, message);
+    #[cfg(not(target_os = "android"))]
+    log::info!("{}", message.as_ref());
 }
 
 fn log_warn(message: impl AsRef<str>) {
+    #[cfg(target_os = "android")]
     log_android(ANDROID_LOG_WARN, message);
+    #[cfg(not(target_os = "android"))]
+    log::warn!("{}", message.as_ref());
 }
 
 fn log_error(message: impl AsRef<str>) {
+    #[cfg(target_os = "android")]
     log_android(ANDROID_LOG_ERROR, message);
+    #[cfg(not(target_os = "android"))]
+    log::error!("{}", message.as_ref());
 }
 
+#[cfg(target_os = "android")]
 #[derive(Debug)]
 struct NativeWindow {
     ptr: NonNull<ANativeWindow>,
 }
 
+#[cfg(target_os = "android")]
 unsafe impl Send for NativeWindow {}
 
+#[cfg(target_os = "android")]
 impl NativeWindow {
     fn from_surface(env: &JNIEnv<'_>, surface: &JObject<'_>) -> Option<Self> {
         let ptr =
@@ -323,9 +585,40 @@ impl NativeWindow {
     }
 }
 
+#[cfg(target_os = "android")]
 impl Drop for NativeWindow {
     fn drop(&mut self) {
         unsafe { ANativeWindow_release(self.ptr.as_ptr()) };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Window-handle seam: the wgpu surface is created from a platform-specific
+// source. On Android that is the `NativeWindow` built from the JNI Surface; off
+// Android it is any raw-window-handle provider (a winit `Window` is plugged in
+// by the desktop harness in T-2 — no desktop constructor exists yet).
+// ---------------------------------------------------------------------------
+#[cfg(not(target_os = "android"))]
+pub trait DesktopWindowHandle: HasWindowHandle + HasDisplayHandle + Send {}
+
+#[cfg(not(target_os = "android"))]
+impl<T> DesktopWindowHandle for T where T: HasWindowHandle + HasDisplayHandle + Send {}
+
+enum SurfaceSource {
+    #[cfg(target_os = "android")]
+    Android(NativeWindow),
+    #[cfg(not(target_os = "android"))]
+    Desktop(Box<dyn DesktopWindowHandle>),
+}
+
+impl std::fmt::Debug for SurfaceSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            #[cfg(target_os = "android")]
+            SurfaceSource::Android(window) => f.debug_tuple("Android").field(window).finish(),
+            #[cfg(not(target_os = "android"))]
+            SurfaceSource::Desktop(_) => f.debug_tuple("Desktop").finish(),
+        }
     }
 }
 
@@ -334,28 +627,39 @@ pub struct AndroidMapRenderer {
     tile_requests: Sender<TileLoaderRequest>,
     worker: Option<JoinHandle<()>>,
     tile_loader: Option<JoinHandle<()>>,
+    // Telemetry + simulated-latency plumbing. Harmless on Android (the facade
+    // that reads/writes them is desktop-only), so left unconditional.
+    stats: Arc<Mutex<TelemetrySnapshot>>,
+    latency_ms: Arc<AtomicU64>,
 }
 
 impl AndroidMapRenderer {
-    fn new(tile_url_template: String, cache_dir: String) -> Result<Self, String> {
+    pub fn new(
+        tile_url_template: String,
+        cache_dir: String,
+        format: TileFormat,
+    ) -> Result<Self, String> {
         log_info(format!(
-            "creating Android renderer url_template={} cache_dir={}",
-            tile_url_template, cache_dir
+            "creating Android renderer url_template={} cache_dir={} format={:?}",
+            tile_url_template, cache_dir, format
         ));
-        let http_source = HttpTileSource::new(tile_url_template.clone()).map_err(|error| {
-            let message = error.to_string();
-            log_error(format!("failed to create HTTP tile source: {message}"));
-            message
-        })?;
+        let http_source =
+            HttpTileSource::with_format(tile_url_template.clone(), format).map_err(|error| {
+                let message = error.to_string();
+                log_error(format!("failed to create HTTP tile source: {message}"));
+                message
+            })?;
         let cache = FileTileCache::new(PathBuf::from(cache_dir));
         let source = CachedTileSource::new(http_source, cache);
-        Self::with_source(source, tile_url_template)
+        Self::with_source(source, tile_url_template, format)
     }
 
     fn with_source(
         source: CachedTileSource<HttpTileSource>,
         tile_url_template: String,
+        format: TileFormat,
     ) -> Result<Self, String> {
+        let decoder = build_decoder(format)?;
         let mut state = RenderState::new();
         state
             .layers_mut()
@@ -368,8 +672,15 @@ impl AndroidMapRenderer {
 
         let (commands, receiver) = mpsc::channel();
         let (tile_requests, tile_request_receiver) = mpsc::channel();
+        let stats = Arc::new(Mutex::new(TelemetrySnapshot::default()));
+        let latency_ms = Arc::new(AtomicU64::new(0));
+        // Shared pipeline telemetry: loader writes stage counts + events, worker
+        // samples them into each snapshot (same Arc-sharing model as latency_ms).
+        let pipeline_telemetry = PipelineTelemetry::new();
         let tile_loader_commands = commands.clone();
         let tile_loader_source = source.clone();
+        let tile_loader_latency = latency_ms.clone();
+        let tile_loader_pipeline = pipeline_telemetry.clone();
         let tile_loader = thread::Builder::new()
             .name("osm-map-tile-loader".to_owned())
             .spawn(move || {
@@ -378,6 +689,9 @@ impl AndroidMapRenderer {
                     tile_loader_source,
                     tile_loader_commands,
                     tile_request_receiver,
+                    decoder,
+                    tile_loader_latency,
+                    tile_loader_pipeline,
                 )
             })
             .map_err(|error| {
@@ -386,11 +700,20 @@ impl AndroidMapRenderer {
                 message
             })?;
         let worker_tile_requests = tile_requests.clone();
+        let worker_stats = stats.clone();
+        let worker_pipeline = pipeline_telemetry.clone();
         let worker = thread::Builder::new()
             .name("osm-map-renderer".to_owned())
             .spawn(move || {
                 log_info("renderer worker thread started");
-                RendererWorker::new(state, worker_tile_requests).run(receiver)
+                RendererWorker::new(
+                    state,
+                    worker_tile_requests,
+                    format,
+                    worker_stats,
+                    worker_pipeline,
+                )
+                .run(receiver)
             })
             .map_err(|error| {
                 let message = error.to_string();
@@ -403,18 +726,84 @@ impl AndroidMapRenderer {
             tile_requests,
             worker: Some(worker),
             tile_loader: Some(tile_loader),
+            stats,
+            latency_ms,
         })
     }
 
     #[cfg(feature = "mobile")]
     fn from_engine(engine: Arc<OsmTileEngine>) -> Result<Self, String> {
-        Self::with_source(engine.shared_source(), engine.tile_url_template())
+        // The mobile OsmTileEngine is raster-only (raw-bytes tile source), so the
+        // renderer built from it runs the raster path.
+        Self::with_source(
+            engine.shared_source(),
+            engine.tile_url_template(),
+            TileFormat::Raster,
+        )
     }
 
     fn send(&self, command: RenderCommand) {
         if self.commands.send(command).is_err() {
             log_warn("failed to send renderer command: renderer worker is gone");
         }
+    }
+}
+
+// Public desktop facade: thin typed wrappers over the internal command channel so
+// an out-of-crate harness (the winit `desktop` example) can drive the renderer
+// without touching the internal `RenderCommand`/`SurfaceSource` types. Off-Android
+// only — the Android path drives the same channel through `jni_bridge`.
+#[cfg(not(target_os = "android"))]
+impl AndroidMapRenderer {
+    /// Attach a desktop window/display handle as the render surface.
+    pub fn surface_created(&self, window: Box<dyn DesktopWindowHandle>) {
+        self.send(RenderCommand::SurfaceCreated {
+            window: SurfaceSource::Desktop(window),
+        });
+    }
+
+    /// Update the surface size (physical pixels) and display density.
+    pub fn resize(&self, width_px: u32, height_px: u32, density: f64) {
+        self.send(RenderCommand::Resize {
+            width_px,
+            height_px,
+            density,
+        });
+    }
+
+    /// Update the map camera (center, zoom, bearing, pitch).
+    pub fn set_camera(&self, camera: MapCamera) {
+        self.send(RenderCommand::SetCamera(camera));
+    }
+
+    /// Latest per-frame telemetry snapshot (cloned out of the shared mutex).
+    pub fn latest_stats(&self) -> TelemetrySnapshot {
+        self.stats
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Install a frame overlay composited into every map frame (single submit).
+    pub fn set_overlay(&self, overlay: Box<dyn FrameOverlay>) {
+        self.send(RenderCommand::SetOverlay(overlay));
+    }
+
+    /// Drop all RAM/GPU tile caches and purge the on-disk tile cache.
+    pub fn clear_cache(&self) {
+        self.send(RenderCommand::ClearCache);
+    }
+
+    /// Enable/disable tile prefetch. When disabled, only tiles in the current
+    /// visible set are requested and uploaded (no periphery/look-ahead/child).
+    pub fn set_prefetch_enabled(&self, enabled: bool) {
+        self.send(RenderCommand::SetPrefetchEnabled(enabled));
+    }
+
+    /// Inject an artificial per-tile network delay (milliseconds; 0 disables it)
+    /// applied on the tile-loader thread before each fetch. Debug/testing aid.
+    pub fn set_simulated_latency_ms(&self, ms: u64) {
+        self.latency_ms.store(ms, Ordering::Relaxed);
     }
 }
 
@@ -432,10 +821,14 @@ impl Drop for AndroidMapRenderer {
     }
 }
 
-#[derive(Debug)]
+// Several variants (layer + surface-lifecycle commands) are constructed only by
+// the Android JNI bridge (target_os = "android"); they are dead on desktop.
+// `Debug` is provided manually below rather than derived: the desktop-only
+// `SetOverlay` variant carries a `Box<dyn FrameOverlay>`, which is not `Debug`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 enum RenderCommand {
     SurfaceCreated {
-        window: NativeWindow,
+        window: SurfaceSource,
     },
     SurfaceDestroyed,
     Resize {
@@ -461,16 +854,126 @@ enum RenderCommand {
     },
     TileLoaded {
         id: TileId,
-        tile: Option<LoadedTile>,
+        metadata: TileRequestMetadata,
+        tile: Option<CpuTile>,
         error: Option<String>,
         fetch_elapsed: Duration,
         decode_elapsed: Duration,
     },
+    TileQueueStats {
+        queued_pruned: u64,
+        queued_stale_skipped: u64,
+        queued_active_deferred: u64,
+        tile_requests_started: u64,
+    },
+    // Desktop debug-overlay controls. Never constructed on Android (the facade
+    // methods that emit them are `cfg(not(target_os = "android"))`).
+    #[cfg(not(target_os = "android"))]
+    SetOverlay(Box<dyn FrameOverlay>),
+    #[cfg(not(target_os = "android"))]
+    ClearCache,
+    #[cfg(not(target_os = "android"))]
+    SetPrefetchEnabled(bool),
     Shutdown,
+}
+
+impl std::fmt::Debug for RenderCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RenderCommand::SurfaceCreated { window } => {
+                f.debug_struct("SurfaceCreated").field("window", window).finish()
+            }
+            RenderCommand::SurfaceDestroyed => f.write_str("SurfaceDestroyed"),
+            RenderCommand::Resize {
+                width_px,
+                height_px,
+                density,
+            } => f
+                .debug_struct("Resize")
+                .field("width_px", width_px)
+                .field("height_px", height_px)
+                .field("density", density)
+                .finish(),
+            RenderCommand::SetCamera(camera) => {
+                f.debug_tuple("SetCamera").field(camera).finish()
+            }
+            RenderCommand::AddTileLayer {
+                id,
+                url_template,
+                z_index,
+                opacity,
+            } => f
+                .debug_struct("AddTileLayer")
+                .field("id", id)
+                .field("url_template", url_template)
+                .field("z_index", z_index)
+                .field("opacity", opacity)
+                .finish(),
+            RenderCommand::RemoveLayer(id) => {
+                f.debug_tuple("RemoveLayer").field(id).finish()
+            }
+            RenderCommand::SetLayerVisible { id, visible } => f
+                .debug_struct("SetLayerVisible")
+                .field("id", id)
+                .field("visible", visible)
+                .finish(),
+            RenderCommand::SetLayerOpacity { id, opacity } => f
+                .debug_struct("SetLayerOpacity")
+                .field("id", id)
+                .field("opacity", opacity)
+                .finish(),
+            RenderCommand::TileLoaded {
+                id,
+                metadata,
+                tile,
+                error,
+                fetch_elapsed,
+                decode_elapsed,
+            } => f
+                .debug_struct("TileLoaded")
+                .field("id", id)
+                .field("metadata", metadata)
+                .field("tile", tile)
+                .field("error", error)
+                .field("fetch_elapsed", fetch_elapsed)
+                .field("decode_elapsed", decode_elapsed)
+                .finish(),
+            RenderCommand::TileQueueStats {
+                queued_pruned,
+                queued_stale_skipped,
+                queued_active_deferred,
+                tile_requests_started,
+            } => f
+                .debug_struct("TileQueueStats")
+                .field("queued_pruned", queued_pruned)
+                .field("queued_stale_skipped", queued_stale_skipped)
+                .field("queued_active_deferred", queued_active_deferred)
+                .field("tile_requests_started", tile_requests_started)
+                .finish(),
+            #[cfg(not(target_os = "android"))]
+            RenderCommand::SetOverlay(_) => f.write_str("SetOverlay(..)"),
+            #[cfg(not(target_os = "android"))]
+            RenderCommand::ClearCache => f.write_str("ClearCache"),
+            #[cfg(not(target_os = "android"))]
+            RenderCommand::SetPrefetchEnabled(enabled) => {
+                f.debug_tuple("SetPrefetchEnabled").field(enabled).finish()
+            }
+            RenderCommand::Shutdown => f.write_str("Shutdown"),
+        }
+    }
 }
 
 enum TileLoaderRequest {
     Load(TileLoadRequest),
+    RetainPlan {
+        generation: u64,
+        current_zoom: u32,
+        tile_ids: HashSet<TileId>,
+    },
+    // Desktop-only: purge the on-disk tile cache from the loader thread (which
+    // owns the `CachedTileSource`). Forwarded by the worker on `ClearCache`.
+    #[cfg(not(target_os = "android"))]
+    ClearDiskCache,
     Shutdown,
 }
 
@@ -484,29 +987,11 @@ struct FetchedTile {
 #[derive(Debug)]
 struct DecodedTileResult {
     id: TileId,
-    tile: Option<LoadedTile>,
+    metadata: TileRequestMetadata,
+    tile: Option<CpuTile>,
     error: Option<String>,
     fetch_elapsed: Duration,
     decode_elapsed: Duration,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct TileRequestMetadata {
-    generation: u64,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct TileLoadRequest {
-    id: TileId,
-    metadata: TileRequestMetadata,
-    priority: f32,
-}
-
-#[derive(Debug, Clone)]
-struct LoadedTile {
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
 }
 
 #[derive(Clone, Copy)]
@@ -516,96 +1001,162 @@ struct TexturedVertex {
     uv: [f32; 2],
 }
 
-const RAW_RGBA_CACHE_MAGIC: &[u8; 8] = b"OSMRGBA1";
+/// Upload-ready CPU tile artifact, one variant per tile format. Raster keeps the
+/// decoded RGBA pixels; vector keeps the tessellated mesh (built on the decode
+/// pool, see [`cpu_tile_from_content`]) rather than the raw geometry.
+#[derive(Debug)]
+enum CpuTile {
+    Raster(RasterTile),
+    // Only constructed under the `vector` feature (raster-only builds still need
+    // the variant for the `cpu_tile_from_content` match arm and the cache type).
+    #[cfg_attr(not(feature = "vector"), allow(dead_code))]
+    Vector(crate::vector_mesh::TileMesh),
+}
 
-fn decode_tile_bytes(bytes: Vec<u8>) -> Result<LoadedTile, String> {
-    if bytes.len() > 16 && &bytes[..8] == RAW_RGBA_CACHE_MAGIC {
-        let width = u32::from_le_bytes(
-            bytes[8..12]
-                .try_into()
-                .map_err(|_| "raw RGBA tile width header is invalid".to_owned())?,
-        );
-        let height = u32::from_le_bytes(
-            bytes[12..16]
-                .try_into()
-                .map_err(|_| "raw RGBA tile height header is invalid".to_owned())?,
-        );
-        let rgba = bytes[16..].to_vec();
-        let expected = width
-            .checked_mul(height)
-            .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or_else(|| "raw RGBA tile dimensions overflow".to_owned())?
-            as usize;
-        if rgba.len() == expected {
-            return Ok(LoadedTile {
-                width,
-                height,
-                rgba,
-            });
+impl CpuTile {
+    /// Approximate in-memory size in bytes, used for RAM-cache budgeting.
+    fn size_bytes(&self) -> usize {
+        match self {
+            CpuTile::Raster(raster) => raster.rgba.len(),
+            CpuTile::Vector(mesh) => mesh.size_bytes(),
         }
-        return Err(format!(
-            "raw RGBA tile has {} bytes, expected {} for {}x{}",
-            rgba.len(),
-            expected,
-            width,
-            height
-        ));
     }
-
-    let image = image::load_from_memory(&bytes).map_err(|error| {
-        format!(
-            "failed to decode tile bytes: {error}; len={} first_bytes={}",
-            bytes.len(),
-            first_bytes_hex(&bytes)
-        )
-    })?;
-    let (width, height) = image.dimensions();
-    Ok(LoadedTile {
-        width,
-        height,
-        rgba: image.to_rgba8().into_raw(),
-    })
 }
 
-fn first_bytes_hex(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .take(16)
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<Vec<_>>()
-        .join(" ")
+/// Converts decoded tile content into the upload-ready [`CpuTile`]. For vector
+/// tiles this tessellates on the calling thread — invoked on the decode-worker
+/// pool so meshing never runs on the render thread. The raw `VectorTile`
+/// geometry is dropped after tessellation (V-4 will re-decode from the on-disk
+/// tile cache when re-tessellating on a style change).
+fn cpu_tile_from_content(content: TileContent) -> CpuTile {
+    match content {
+        TileContent::Raster(raster) => CpuTile::Raster(raster),
+        TileContent::Vector(vector_tile) => {
+            #[cfg(feature = "vector")]
+            {
+                CpuTile::Vector(crate::vector_mesh::tessellate(&vector_tile))
+            }
+            #[cfg(not(feature = "vector"))]
+            {
+                // `build_decoder` refuses the vector format without this feature,
+                // so a Vector content can never reach here.
+                let _ = vector_tile;
+                unreachable!("vector decode requires the `vector` feature")
+            }
+        }
+    }
 }
+
+/// Builds the decoder for the configured tile format. Raster decoding is always
+/// available (this module only compiles with `desktop`/`android-renderer`, both
+/// of which enable `osm-loader/raster-decode`); vector decoding needs the
+/// engine's `vector` feature.
+fn build_decoder(format: TileFormat) -> Result<Arc<dyn TileDecoder>, String> {
+    match format {
+        TileFormat::Raster => Ok(Arc::new(RasterDecoder::new())),
+        TileFormat::Vector => {
+            #[cfg(feature = "vector")]
+            {
+                Ok(Arc::new(osm_loader::content::MvtDecoder::new()))
+            }
+            #[cfg(not(feature = "vector"))]
+            {
+                Err("vector tile format requires the `vector` feature".to_owned())
+            }
+        }
+    }
+}
+
 struct UploadedTile {
     _texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
 }
 
-struct TileDrawRef<'a> {
-    bind_group: &'a wgpu::BindGroup,
+/// GPU buffers for one tessellated mesh chunk (triangle-list, u16 indices).
+#[cfg(feature = "vector")]
+struct GpuMeshChunk {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    index_count: u32,
+}
+
+/// A vector tile uploaded to the GPU: its mesh chunks. Byte size is tracked by
+/// the enclosing `SizedLruCache`, so it is not duplicated here.
+#[cfg(feature = "vector")]
+struct UploadedVectorTile {
+    chunks: Vec<GpuMeshChunk>,
+}
+
+/// Per-tile vertex transform written into the dynamic-offset uniform buffer.
+#[cfg(feature = "vector")]
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct TileTransform {
+    scale: [f32; 2],
+    offset: [f32; 2],
+}
+
+/// Builds the dynamic-offset bind group for the vector transform uniform buffer.
+/// Recreated whenever the buffer is recreated (grown).
+#[cfg(feature = "vector")]
+fn create_vector_transform_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    buffer: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("osm-map-renderer-vector-transform-bind-group"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer,
+                offset: 0,
+                size: std::num::NonZeroU64::new(TILE_TRANSFORM_SIZE),
+            }),
+        }],
+    })
+}
+
+struct TileDraw {
+    bind_group: wgpu::BindGroup,
     uv_left: f32,
     uv_right: f32,
     uv_top: f32,
     uv_bottom: f32,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
+struct TileQuad {
+    screen_x_px: f32,
+    screen_y_px: f32,
+    size_px: f32,
+    uv_left: f32,
+    uv_right: f32,
+    uv_top: f32,
+    uv_bottom: f32,
+}
+
+#[derive(Debug, Default, Clone)]
 struct RenderStats {
     visible_tiles: usize,
     drawn_tiles: usize,
     missing_tiles: usize,
+    drawn_visible_tile_ids: Vec<TileId>,
 }
 
 struct RendererWorker {
     state: RenderState,
     surface_width_px: u32,
     surface_height_px: u32,
-    loaded_tiles: SizedLruCache<LoadedTile>,
+    loaded_tiles: SizedLruCache<CpuTile>,
+    format: TileFormat,
     pending_tile_loads: HashSet<TileId>,
     pending_metadata: HashMap<TileId, TileRequestMetadata>,
     request_generation: u64,
     last_camera_center: Option<(f64, f64)>,
     camera_velocity_hint: (f32, f32),
-    pending_tile_priorities: HashMap<TileId, TilePriority>,
+    pending_tile_priorities: HashMap<TileId, TilePlanPriority>,
     tile_requests: Sender<TileLoaderRequest>,
     gpu: Option<GpuSurface>,
     camera_motion: CameraMotion,
@@ -613,16 +1164,27 @@ struct RendererWorker {
     telemetry: TileTelemetry,
     cache_limits: TileCacheLimits,
     last_visible_zoom: Option<u32>,
+    // Plan size / cap from the most recent `build_tile_request_plan`, published
+    // into each telemetry snapshot for the HUD.
+    last_plan_size: usize,
+    last_plan_cap: usize,
+    protected_tile_ids: HashSet<TileId>,
+    last_stable_tile_ids: Vec<TileId>,
     pending_camera: Option<MapCamera>,
     needs_render: bool,
     render_in_flight: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum TilePriority {
-    P0Visible = 0,
-    P1LookAhead = 1,
-    P2Periphery = 2,
+    // Shared, last-writer-wins telemetry snapshot published once per frame.
+    stats: Arc<Mutex<TelemetrySnapshot>>,
+    // Cross-thread pipeline telemetry written by the tile-loader thread; sampled
+    // into each `TelemetrySnapshot` in `write_stats_snapshot`.
+    pipeline: PipelineTelemetry,
+    // Prefetch gate; when false only current-visible tiles are requested/uploaded.
+    // Never toggled on Android (default stays `true` → identical behavior).
+    prefetch_enabled: bool,
+    // Overlay awaiting a GpuSurface: `SetOverlay` may arrive before the surface
+    // exists, so it is stashed here and moved into the surface once created.
+    #[cfg(not(target_os = "android"))]
+    pending_overlay: Option<Box<dyn FrameOverlay>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -638,6 +1200,23 @@ struct FrameTiming {
     frame_interval: Duration,
 }
 
+/// A per-frame overlay composited on top of the map content. Implemented by the
+/// out-of-crate desktop harness (e.g. an egui HUD); the engine only exposes the
+/// plain `wgpu` seam and never depends on egui. Invoked inside `GpuSurface::render`
+/// after the map passes and before the single `queue.submit(..)` + `present()`,
+/// so it draws into the same swapchain frame using the same encoder.
+#[cfg(not(target_os = "android"))]
+pub trait FrameOverlay: Send {
+    fn paint(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        config: &wgpu::SurfaceConfiguration,
+    );
+}
+
 struct GpuSurface {
     surface: wgpu::Surface<'static>,
     _instance: wgpu::Instance,
@@ -650,17 +1229,52 @@ struct GpuSurface {
     tile_vertex_buffer: wgpu::Buffer,
     tile_vertex_buffer_capacity_bytes: u64,
     uploaded_tiles: SizedLruCache<UploadedTile>,
+    #[cfg(feature = "vector")]
+    vector_pipeline: wgpu::RenderPipeline,
+    #[cfg(feature = "vector")]
+    vector_transform_layout: wgpu::BindGroupLayout,
+    // Persistent per-tile transform uniform buffer + its dynamic-offset bind
+    // group, grown (recreated) only when the drawn-tile count outgrows capacity
+    // — mirrors the raster `tile_vertex_buffer` to avoid per-frame allocation.
+    #[cfg(feature = "vector")]
+    vector_transform_buffer: wgpu::Buffer,
+    #[cfg(feature = "vector")]
+    vector_transform_buffer_capacity_bytes: u64,
+    #[cfg(feature = "vector")]
+    vector_transform_bind_group: wgpu::BindGroup,
+    #[cfg(feature = "vector")]
+    uploaded_vector_tiles: SizedLruCache<UploadedVectorTile>,
     config: Option<wgpu::SurfaceConfiguration>,
-    _native_window: NativeWindow,
+    // Optional per-frame overlay composited into the map frame (desktop HUD).
+    #[cfg(not(target_os = "android"))]
+    overlay: Option<Box<dyn FrameOverlay>>,
+    // Keeps the window/display source alive for as long as the surface exists
+    // (create_surface_unsafe borrows it; Drop releases NativeWindow on Android).
+    _surface_source: SurfaceSource,
 }
 
+// Representative size of a decoded-RGBA 256px raster tile (256*256*4 bytes).
+// Used as the per-tile estimate for RAM-cache capacity before the cache is warm.
+const RASTER_TILE_APPROX_BYTES: usize = 256 * 256 * 4;
+
+// Minimum plan cap: guarantees room for visible tiles + parent fallbacks even if
+// the estimated cache capacity is tiny (e.g. a very small cache or cold start).
+const PLAN_TILE_FLOOR: usize = 64;
+
 impl RendererWorker {
-    fn new(state: RenderState, tile_requests: Sender<TileLoaderRequest>) -> Self {
+    fn new(
+        state: RenderState,
+        tile_requests: Sender<TileLoaderRequest>,
+        format: TileFormat,
+        stats: Arc<Mutex<TelemetrySnapshot>>,
+        pipeline: PipelineTelemetry,
+    ) -> Self {
         Self {
             state,
             surface_width_px: 0,
             surface_height_px: 0,
             loaded_tiles: SizedLruCache::new(TileCacheLimits::default().ram_bytes),
+            format,
             pending_tile_loads: HashSet::new(),
             pending_metadata: HashMap::new(),
             request_generation: 0,
@@ -681,9 +1295,18 @@ impl RendererWorker {
             telemetry: TileTelemetry::default(),
             cache_limits: TileCacheLimits::default(),
             last_visible_zoom: None,
+            last_plan_size: 0,
+            last_plan_cap: 0,
+            protected_tile_ids: HashSet::new(),
+            last_stable_tile_ids: Vec::new(),
             pending_camera: None,
             needs_render: false,
             render_in_flight: false,
+            stats,
+            pipeline,
+            prefetch_enabled: true,
+            #[cfg(not(target_os = "android"))]
+            pending_overlay: None,
         }
     }
 
@@ -799,17 +1422,23 @@ impl RendererWorker {
                     }
                     RenderCommand::TileLoaded {
                         id,
+                        metadata,
                         tile,
                         error,
                         fetch_elapsed,
                         decode_elapsed,
                     } => {
-                        let still_relevant = self.pending_metadata.contains_key(&id);
-                        self.pending_tile_loads.remove(&id);
+                        let matches_pending =
+                            pending_metadata_matches(&self.pending_metadata, id, metadata);
+                        let still_relevant = matches_pending || self.should_keep_late_tile(id);
+                        if matches_pending {
+                            self.pending_metadata.remove(&id);
+                            self.pending_tile_loads.remove(&id);
+                            self.pending_tile_priorities.remove(&id);
+                        }
                         if still_relevant {
                             self.telemetry.record_fetch(fetch_elapsed);
                             self.telemetry.record_decode(decode_elapsed);
-                            self.pending_metadata.remove(&id);
                             if let Some(error) = error {
                                 log_warn(format!(
                                     "tile z={} x={} y={} failed: {}",
@@ -817,7 +1446,7 @@ impl RendererWorker {
                                 ));
                             }
                             if let Some(tile) = tile {
-                                let size_bytes = tile.rgba.len();
+                                let size_bytes = tile.size_bytes();
                                 self.loaded_tiles.insert(id, tile, size_bytes);
                                 self.telemetry.decoded_hit += 1;
                             } else {
@@ -825,6 +1454,52 @@ impl RendererWorker {
                             }
                             self.mark_needs_render();
                         }
+                    }
+                    RenderCommand::TileQueueStats {
+                        queued_pruned,
+                        queued_stale_skipped,
+                        queued_active_deferred,
+                        tile_requests_started,
+                    } => {
+                        self.telemetry.queued_pruned += queued_pruned;
+                        self.telemetry.queued_stale_skipped += queued_stale_skipped;
+                        self.telemetry.queued_active_deferred += queued_active_deferred;
+                        self.telemetry.tile_requests_started += tile_requests_started;
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    RenderCommand::SetOverlay(overlay) => {
+                        if let Some(gpu) = self.gpu.as_mut() {
+                            gpu.overlay = Some(overlay);
+                        } else {
+                            self.pending_overlay = Some(overlay);
+                        }
+                        self.mark_needs_render();
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    RenderCommand::ClearCache => {
+                        log_info("clearing tile caches");
+                        self.loaded_tiles.clear();
+                        if let Some(gpu) = self.gpu.as_mut() {
+                            gpu.uploaded_tiles.clear();
+                            #[cfg(feature = "vector")]
+                            gpu.uploaded_vector_tiles.clear();
+                        }
+                        self.pending_tile_loads.clear();
+                        self.pending_metadata.clear();
+                        self.pending_tile_priorities.clear();
+                        if self
+                            .tile_requests
+                            .send(TileLoaderRequest::ClearDiskCache)
+                            .is_err()
+                        {
+                            log_warn("failed to request disk cache clear: tile loader is gone");
+                        }
+                        self.mark_needs_render();
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    RenderCommand::SetPrefetchEnabled(enabled) => {
+                        self.prefetch_enabled = enabled;
+                        self.mark_needs_render();
                     }
                     RenderCommand::Shutdown => {
                         log_info("renderer worker shutting down");
@@ -882,6 +1557,20 @@ impl RendererWorker {
             return;
         };
 
+        // The HUD re-sends the camera every frame (~60Hz) even when the view is
+        // stationary. A redundant, unchanged camera must not force a new request
+        // generation: each bump re-plans and re-emits still-pending prefetch tile
+        // loads (see should_refresh_pending_tile), so applying identical cameras
+        // would keep the fetch pipeline churning forever with the map at rest.
+        // Skip all planning/motion side effects when nothing changed — the
+        // per-frame HUD render still runs (render_if_due calls render_frame after
+        // this, and the SetCamera command already marked the frame as due), so
+        // telemetry keeps refreshing while idle. Velocity/motion hints are updated
+        // only past this guard so a redundant send never registers as movement.
+        if camera == self.state.camera() {
+            return;
+        }
+
         self.update_camera_velocity_hint(camera);
         match self.state.set_camera(camera) {
             Ok(()) => {
@@ -893,7 +1582,16 @@ impl RendererWorker {
         }
     }
 
-    fn create_gpu_surface(&mut self, window: NativeWindow, runtime: &tokio::runtime::Runtime) {
+    fn create_gpu_surface(&mut self, window: SurfaceSource, runtime: &tokio::runtime::Runtime) {
+        // Salvage any overlay off the old surface before dropping it, so a second
+        // `surface_created` (surface recreation) doesn't silently lose the HUD —
+        // the block below reattaches `pending_overlay` to the new GpuSurface.
+        #[cfg(not(target_os = "android"))]
+        if let Some(mut old) = self.gpu.take()
+            && let Some(overlay) = old.overlay.take()
+        {
+            self.pending_overlay = Some(overlay);
+        }
         self.gpu = None;
 
         let mut gpu = match GpuSurface::new(window, runtime) {
@@ -909,11 +1607,19 @@ impl RendererWorker {
             gpu.configure(self.surface_width_px, self.surface_height_px);
         }
 
+        // Adopt any overlay that arrived before the surface existed.
+        #[cfg(not(target_os = "android"))]
+        if let Some(overlay) = self.pending_overlay.take() {
+            gpu.overlay = Some(overlay);
+        }
+
         self.gpu = Some(gpu);
     }
 
     fn render_frame(&mut self) {
         let render_started = Instant::now();
+        // Previous frame instant (before overwrite) drives the instantaneous fps.
+        let previous_frame = self.frame_timing.last_frame;
         self.frame_timing.last_frame = Some(render_started);
         let visible_tiles = if self.has_visible_tile_layer() {
             match self.state.visible_tiles() {
@@ -928,11 +1634,20 @@ impl RendererWorker {
             None
         };
 
+        let visible_tile_ids = visible_tiles
+            .as_ref()
+            .map(|tiles| tiles.iter().map(|tile| tile.id).collect::<HashSet<_>>())
+            .unwrap_or_default();
         if let Some(visible_tiles) = visible_tiles.as_ref() {
+            let request_plan = self.build_tile_request_plan(visible_tiles);
+            self.protected_tile_ids = request_plan.tiles().iter().map(|tile| tile.id).collect();
             self.evict_far_zoom_layers(visible_tiles);
-            self.ensure_visible_tiles(visible_tiles);
+            self.ensure_planned_tiles(visible_tiles, &request_plan);
             self.enforce_cache_limits(visible_tiles);
+        } else {
+            self.protected_tile_ids.clear();
         }
+        let stale_tiles = self.stale_tiles_for_current_camera(&visible_tile_ids);
 
         let mut stats = visible_tiles
             .as_ref()
@@ -941,39 +1656,149 @@ impl RendererWorker {
                 ..Default::default()
             })
             .unwrap_or_default();
-        if let Some(gpu) = self.gpu.as_mut() {
-            if let Some(render_stats) = gpu.render(visible_tiles.as_deref()) {
-                stats = render_stats;
-            }
+        let mode = self.format;
+        if let Some(gpu) = self.gpu.as_mut()
+            && let Some(render_stats) = gpu.render(visible_tiles.as_deref(), &stale_tiles, mode)
+        {
+            stats = render_stats;
         }
+        self.remember_drawn_tiles(&stats.drawn_visible_tile_ids);
+        let render_counts = (stats.visible_tiles, stats.drawn_tiles, stats.missing_tiles);
         self.telemetry
             .record_render(render_started.elapsed(), stats);
+        self.write_stats_snapshot(previous_frame, render_started, render_counts);
         self.log_telemetry_if_due();
     }
 
-    fn ensure_visible_tiles(&mut self, visible_tiles: &[osm_renderer::VisibleTile]) {
-        let request_plan = self.build_tile_request_plan(visible_tiles);
+    /// Publishes the current telemetry into the shared snapshot (last-writer-wins,
+    /// once per frame). `fps` / `avg_frame_ms` come from the real frame-to-frame
+    /// delta; the averages reflect the frame just recorded.
+    fn write_stats_snapshot(
+        &self,
+        previous_frame: Option<Instant>,
+        frame_at: Instant,
+        render_counts: (usize, usize, usize),
+    ) {
+        let frame_ms = previous_frame
+            .map(|prev| frame_at.saturating_duration_since(prev).as_secs_f32() * 1000.0)
+            .unwrap_or(0.0);
+        let fps = if frame_ms > 0.0 { 1000.0 / frame_ms } else { 0.0 };
+        let (visible_tiles, drawn_tiles, missing_tiles) = render_counts;
+        let (gpu_cache_bytes, gpu_cache_entries) = self
+            .gpu
+            .as_ref()
+            .map(|gpu| gpu.active_cache_usage(self.format))
+            .unwrap_or((0, 0));
+
+        // Pipeline telemetry: zoom from the live camera; stage counts/events from
+        // the shared tile-loader telemetry (owned copy of the event ring).
+        let camera = self.state.camera();
+        let recent_tile_events = self.pipeline.snapshot_events();
+
+        let snapshot = TelemetrySnapshot {
+            fps,
+            avg_frame_ms: frame_ms,
+            avg_render_ms: self.telemetry.avg_render_ms() as f32,
+            avg_fetch_ms: self.telemetry.avg_fetch_ms() as f32,
+            avg_decode_ms: self.telemetry.avg_decode_ms() as f32,
+            avg_upload_ms: self.telemetry.avg_upload_ms() as f32,
+            tiles_queued: self.telemetry.tile_requests_enqueued,
+            tiles_in_flight: self.pending_tile_loads.len() as u64,
+            uploads_completed: self.telemetry.upload_count,
+            uploads_deferred: self.telemetry.gpu_upload_deferred,
+            visible_tiles,
+            drawn_tiles,
+            missing_tiles,
+            ram_cache_bytes: self.loaded_tiles.current_size_bytes,
+            ram_cache_entries: self.loaded_tiles.entries.len(),
+            gpu_cache_bytes,
+            gpu_cache_entries,
+            zoom: camera.zoom as f32,
+            zoom_level: camera.lower_tile_zoom(),
+            queued: self.pipeline.queued.load(Ordering::Relaxed),
+            fetching: self.pipeline.fetching.load(Ordering::Relaxed),
+            decode_queue: self.pipeline.decode_queue.load(Ordering::Relaxed),
+            loaded: self.loaded_tiles.entries.len(),
+            plan_size: self.last_plan_size,
+            plan_cap: self.last_plan_cap,
+            protected_evictions: self.telemetry.protected_evictions,
+            recent_tile_events,
+        };
+
+        if let Ok(mut guard) = self.stats.lock() {
+            *guard = snapshot;
+        }
+    }
+
+    fn ensure_planned_tiles(
+        &mut self,
+        visible_tiles: &[osm_renderer::VisibleTile],
+        request_plan: &TileLoadPlan,
+    ) {
         self.pending_tile_loads
-            .retain(|tile_id| request_plan.contains_key(tile_id));
+            .retain(|tile_id| request_plan.contains(*tile_id));
         self.pending_metadata
-            .retain(|tile_id, _| request_plan.contains_key(tile_id));
+            .retain(|tile_id, _| request_plan.contains(*tile_id));
         self.pending_tile_priorities
-            .retain(|tile_id, _| request_plan.contains_key(tile_id));
+            .retain(|tile_id, _| request_plan.contains(*tile_id));
+
+        let current_zoom = visible_tiles
+            .first()
+            .map(|tile| tile.id.z)
+            .unwrap_or_else(|| self.state.camera().lower_tile_zoom());
+        let plan_tile_ids = request_plan
+            .tiles()
+            .iter()
+            .map(|planned| planned.id)
+            .collect::<HashSet<_>>();
+        if self
+            .tile_requests
+            .send(TileLoaderRequest::RetainPlan {
+                generation: self.request_generation,
+                current_zoom,
+                tile_ids: plan_tile_ids,
+            })
+            .is_err()
+        {
+            log_warn("failed to prune tile loader queue: tile loader is gone");
+        }
+
+        // With prefetch disabled, restrict fetches/uploads to the current visible
+        // set — periphery / look-ahead / child-prefetch plan entries are skipped.
+        // `None` means "no restriction" (prefetch enabled → identical behavior).
+        let visible_only: Option<HashSet<TileId>> = if self.prefetch_enabled {
+            None
+        } else {
+            Some(visible_tiles.iter().map(|tile| tile.id).collect())
+        };
 
         let mut ordered_requests = request_plan
+            .tiles()
             .iter()
-            .filter(|(tile_id, _)| {
-                !self.loaded_tiles.contains_key(tile_id)
-                    && !self.pending_tile_loads.contains(tile_id)
+            .filter(|planned| {
+                let tile_id = planned.id;
+                visible_only
+                    .as_ref()
+                    .map(|ids| ids.contains(&tile_id))
+                    .unwrap_or(true)
+                    && !self.loaded_tiles.contains_key(&tile_id)
+                    && (!self.pending_tile_loads.contains(&tile_id)
+                        || self.should_refresh_pending_tile(tile_id, planned.priority))
             })
-            .map(|(tile_id, priority)| (*tile_id, *priority))
+            .map(|planned| (planned.id, planned.priority))
             .collect::<Vec<_>>();
         ordered_requests.sort_by_key(|(_, priority)| *priority);
 
         let max_inflight = self.prefetch_budget();
         let available_slots = max_inflight.saturating_sub(self.pending_tile_loads.len());
         let mut enqueued = 0_usize;
-        for (tile_id, priority) in ordered_requests.into_iter().take(available_slots) {
+        let mut new_requests = 0_usize;
+        for (tile_id, priority) in ordered_requests {
+            let already_pending = self.pending_tile_loads.contains(&tile_id);
+            if !already_pending && new_requests >= available_slots {
+                continue;
+            }
+
             let metadata = TileRequestMetadata {
                 generation: self.request_generation,
             };
@@ -985,6 +1810,8 @@ impl RendererWorker {
                 .send(TileLoaderRequest::Load(TileLoadRequest {
                     id: tile_id,
                     metadata,
+                    lane: self.tile_request_lane(tile_id, priority, current_zoom),
+                    plan_priority: priority,
                     priority: self.tile_request_priority(tile_id, priority, visible_tiles),
                 })) {
                 Ok(()) => enqueued += 1,
@@ -993,14 +1820,23 @@ impl RendererWorker {
                     tile_id.z, tile_id.x, tile_id.y
                 )),
             }
+            if !already_pending {
+                new_requests += 1;
+            }
         }
         self.telemetry.tile_requests_enqueued += enqueued as u64;
 
         let upload_budget = self.upload_budget_per_frame();
         let mut uploads_this_frame = 0_usize;
         let mut deferred_uploads = 0_usize;
-        for visible_tile in visible_tiles {
-            let tile_id = visible_tile.id;
+        for planned in request_plan.tiles() {
+            let tile_id = planned.id;
+            // Prefetch disabled: never upload non-visible plan tiles.
+            if let Some(ids) = &visible_only
+                && !ids.contains(&tile_id)
+            {
+                continue;
+            }
             let loaded = self.loaded_tiles.contains_key(&tile_id);
             if loaded {
                 self.telemetry.decoded_hit += 1;
@@ -1010,7 +1846,7 @@ impl RendererWorker {
                 && self
                     .gpu
                     .as_ref()
-                    .map(|gpu| !gpu.uploaded_tiles.contains_key(&tile_id))
+                    .map(|gpu| !gpu.tile_uploaded(&tile_id, self.format))
                     .unwrap_or(false);
             if !needs_upload {
                 if loaded && self.gpu.is_some() {
@@ -1020,19 +1856,40 @@ impl RendererWorker {
             }
 
             self.telemetry.gpu_miss += 1;
-            if uploads_this_frame >= upload_budget {
+            let max_uploads = if planned.priority <= TilePlanPriority::Fallback {
+                upload_budget.max(URGENT_UPLOADS_PER_FRAME)
+            } else {
+                upload_budget
+            };
+            if uploads_this_frame >= max_uploads {
                 deferred_uploads += 1;
                 continue;
             }
 
-            let Some(tile_data) = self.loaded_tiles.get_cloned(&tile_id) else {
+            let Some(gpu) = self.gpu.as_mut() else {
                 continue;
             };
-            if let Some(gpu) = self.gpu.as_mut() {
-                if !gpu.uploaded_tiles.contains_key(&tile_id) {
-                    gpu.upload_tile(tile_id, &tile_data, &mut self.telemetry);
-                    uploads_this_frame += 1;
-                }
+            if gpu.tile_uploaded(&tile_id, self.format) {
+                continue;
+            }
+            let uploaded = self
+                .loaded_tiles
+                .with_ref_touch(&tile_id, |tile_data| match tile_data {
+                    CpuTile::Raster(raster) => {
+                        gpu.upload_tile(tile_id, raster, &mut self.telemetry);
+                        true
+                    }
+                    #[cfg(feature = "vector")]
+                    CpuTile::Vector(mesh) => {
+                        gpu.upload_vector_tile(tile_id, mesh, &mut self.telemetry);
+                        true
+                    }
+                    #[cfg(not(feature = "vector"))]
+                    CpuTile::Vector(_) => false,
+                })
+                .unwrap_or(false);
+            if uploaded {
+                uploads_this_frame += 1;
             }
         }
 
@@ -1050,18 +1907,18 @@ impl RendererWorker {
         ) {
             let dt = now.saturating_duration_since(last_update).as_secs_f64();
             if dt > 0.0 {
-                let zoom = camera.tile_zoom();
+                let zoom = camera.lower_tile_zoom();
                 let prev = osm_core::GeoPoint::new(last_camera.center_lat, last_camera.center_lon);
                 let curr = osm_core::GeoPoint::new(camera.center_lat, camera.center_lon);
-                if let (Ok(prev), Ok(curr)) = (prev, curr) {
-                    if let (Ok((px, py)), Ok((cx, cy))) = (
+                if let (Ok(prev), Ok(curr)) = (prev, curr)
+                    && let (Ok((px, py)), Ok((cx, cy))) = (
                         osm_core::MapProjection::WebMercator.project_to_world_pixels(prev, zoom),
                         osm_core::MapProjection::WebMercator.project_to_world_pixels(curr, zoom),
-                    ) {
-                        let dx_tiles = (cx - px) / osm_core::TILE_SIZE_PX;
-                        let dy_tiles = (cy - py) / osm_core::TILE_SIZE_PX;
-                        self.camera_motion.velocity_tiles_per_sec = (dx_tiles / dt, dy_tiles / dt);
-                    }
+                    )
+                {
+                    let dx_tiles = (cx - px) / osm_core::TILE_SIZE_PX;
+                    let dy_tiles = (cy - py) / osm_core::TILE_SIZE_PX;
+                    self.camera_motion.velocity_tiles_per_sec = (dx_tiles / dt, dy_tiles / dt);
                 }
             }
         }
@@ -1069,137 +1926,79 @@ impl RendererWorker {
         self.camera_motion.last_update = Some(now);
     }
 
-    fn build_tile_request_plan(
-        &self,
-        visible_tiles: &[osm_renderer::VisibleTile],
-    ) -> HashMap<TileId, TilePriority> {
-        let mut plan = HashMap::new();
-        if visible_tiles.is_empty() {
-            return plan;
-        }
-        let zoom = visible_tiles[0].id.z;
-        let limit = 1_i64 << zoom;
-        let min_x = visible_tiles
-            .iter()
-            .map(|t| t.id.x as i64)
-            .min()
-            .unwrap_or(0);
-        let max_x = visible_tiles
-            .iter()
-            .map(|t| t.id.x as i64)
-            .max()
-            .unwrap_or(0);
-        let min_y = visible_tiles
-            .iter()
-            .map(|t| t.id.y as i64)
-            .min()
-            .unwrap_or(0);
-        let max_y = visible_tiles
-            .iter()
-            .map(|t| t.id.y as i64)
-            .max()
-            .unwrap_or(0);
-        for tile in visible_tiles {
-            plan.insert(tile.id, TilePriority::P0Visible);
-        }
-        if self.camera_is_moving() {
-            return plan;
-        }
-        let rings = self.dynamic_prefetch_rings();
-        for ring in 1..=rings {
-            for y in (min_y - ring as i64)..=(max_y + ring as i64) {
-                if y < 0 || y >= limit {
-                    continue;
-                }
-                for x in (min_x - ring as i64)..=(max_x + ring as i64) {
-                    let border = x == min_x - ring as i64
-                        || x == max_x + ring as i64
-                        || y == min_y - ring as i64
-                        || y == max_y + ring as i64;
-                    if !border {
-                        continue;
-                    }
-                    let wrapped_x = x.rem_euclid(limit);
-                    if let Ok(id) = TileId::new(zoom, wrapped_x as u32, y as u32) {
-                        plan.entry(id).or_insert(TilePriority::P2Periphery);
-                    }
-                }
-            }
-        }
-        for id in self.look_ahead_tiles(zoom, min_x, max_x, min_y, max_y) {
-            if !matches!(plan.get(&id), Some(TilePriority::P0Visible)) {
-                plan.insert(id, TilePriority::P1LookAhead);
-            }
-        }
+    /// Estimates how many tiles the RAM LRU can hold. Prefers a measured average
+    /// tile size once the cache is warm (>=8 entries); before that falls back to a
+    /// representative raster-tile size. Used to cap the tile plan below capacity.
+    fn ram_cache_capacity_tiles(&self) -> usize {
+        let per_tile = if self.loaded_tiles.entries.len() >= 8 {
+            (self.loaded_tiles.current_size_bytes / self.loaded_tiles.entries.len()).max(1)
+        } else {
+            RASTER_TILE_APPROX_BYTES
+        };
+        (self.loaded_tiles.size_limit_bytes / per_tile).max(1)
+    }
+
+    fn build_tile_request_plan(&mut self, visible_tiles: &[osm_renderer::VisibleTile]) -> TileLoadPlan {
+        // Cap the plan at 85% of cache capacity (floored at PLAN_TILE_FLOOR).
+        // The headroom guarantees `enforce_cache_limits` always has an
+        // unprotected (leftover) tile to evict, so the protected fallback in
+        // `evict_one` never fires — the entire protected plan can never exceed
+        // the cache, which is what causes the fetch→evict treadmill.
+        let plan_cap = ((self.ram_cache_capacity_tiles() * 85) / 100).max(PLAN_TILE_FLOOR);
+        // The capacity estimate is raster-calibrated (`RASTER_TILE_APPROX_BYTES`),
+        // so the cap only applies on the raster path. Vector plans are small and
+        // their tessellated sizes vary frame-to-frame, which would make the cap
+        // jitter — leave them uncapped (out of scope for this cap).
+        let max_plan_tiles = match self.format {
+            TileFormat::Raster => Some(plan_cap),
+            TileFormat::Vector => None,
+        };
+        let plan = plan_tile_loads(
+            visible_tiles,
+            TilePlanOptions {
+                moving: self.camera_is_moving(),
+                velocity_tiles_per_sec: self.camera_motion.velocity_tiles_per_sec,
+                zoom_fraction: osm_core::zoom_fraction(self.state.camera().zoom).unwrap_or(0.0),
+                max_plan_tiles,
+                ..TilePlanOptions::default()
+            },
+        );
+        self.last_plan_size = plan.tiles().len();
+        self.last_plan_cap = plan_cap;
         plan
     }
 
-    fn dynamic_prefetch_rings(&self) -> u32 {
-        let speed = self
-            .camera_motion
-            .velocity_tiles_per_sec
-            .0
-            .hypot(self.camera_motion.velocity_tiles_per_sec.1);
-        if speed > 3.5 {
-            3
-        } else if speed > 1.5 {
-            2
-        } else {
-            1
+    fn should_refresh_pending_tile(&self, tile_id: TileId, priority: TilePlanPriority) -> bool {
+        if priority > TilePlanPriority::LookAhead {
+            return false;
         }
-    }
+        let priority_improved = self
+            .pending_tile_priorities
+            .get(&tile_id)
+            .map(|pending| priority < *pending)
+            .unwrap_or(true);
+        let generation_stale = self
+            .pending_metadata
+            .get(&tile_id)
+            .map(|metadata| metadata.generation < self.request_generation)
+            .unwrap_or(true);
 
-    fn look_ahead_tiles(
-        &self,
-        zoom: u32,
-        min_x: i64,
-        max_x: i64,
-        min_y: i64,
-        max_y: i64,
-    ) -> Vec<TileId> {
-        let limit = 1_i64 << zoom;
-        let (vx, vy) = self.camera_motion.velocity_tiles_per_sec;
-        let speed = vx.hypot(vy);
-        if speed < 0.25 {
-            return Vec::new();
-        }
-        let dir_x = vx / speed;
-        let dir_y = vy / speed;
-        let depth = (speed.ceil() as i64).clamp(1, 3);
-        let half_width = 1_i64;
-        let mut tiles = Vec::new();
-        for step in 1..=depth {
-            for lateral in -half_width..=half_width {
-                let ahead_x = ((min_x + max_x) / 2)
-                    + (dir_x * step as f64).round() as i64
-                    + (dir_y * lateral as f64).round() as i64;
-                let ahead_y = ((min_y + max_y) / 2) + (dir_y * step as f64).round() as i64
-                    - (dir_x * lateral as f64).round() as i64;
-                if ahead_y < 0 || ahead_y >= limit {
-                    continue;
-                }
-                let wrapped_x = ahead_x.rem_euclid(limit);
-                if let Ok(id) = TileId::new(zoom, wrapped_x as u32, ahead_y as u32) {
-                    tiles.push(id);
-                }
-            }
-        }
-        tiles
+        priority_improved || generation_stale
     }
 
     fn prefetch_budget(&self) -> usize {
         if self.camera_is_moving() {
-            return 4;
+            return 12;
         }
 
         let render_ms = self.telemetry.avg_render_ms();
         let decode_ms = self.telemetry.avg_decode_ms();
         if render_ms > 24.0 || decode_ms > 14.0 {
-            4
-        } else if render_ms > 16.0 || decode_ms > 8.0 {
             8
-        } else {
+        } else if render_ms > 16.0 || decode_ms > 8.0 {
             12
+        } else {
+            20
         }
     }
 
@@ -1222,15 +2021,15 @@ impl RendererWorker {
 
     fn log_telemetry_if_due(&mut self) {
         let now = Instant::now();
-        if let Some(last_log) = self.telemetry.last_log {
-            if now.saturating_duration_since(last_log) < TELEMETRY_LOG_INTERVAL {
-                return;
-            }
+        if let Some(last_log) = self.telemetry.last_log
+            && now.saturating_duration_since(last_log) < TELEMETRY_LOG_INTERVAL
+        {
+            return;
         }
         self.telemetry.last_log = Some(now);
 
         log_debug(format!(
-            "renderer telemetry frames={} avg_render={:.1}ms avg_fetch={:.1}ms avg_decode={:.1}ms avg_upload={:.1}ms visible={} drawn={} missing={} uploads={} deferred={} tile_requests={} camera_recv={} applied={} coalesced={}",
+            "renderer telemetry frames={} avg_render={:.1}ms avg_fetch={:.1}ms avg_decode={:.1}ms avg_upload={:.1}ms visible={} drawn={} missing={} uploads={} deferred={} tile_requests={} started={} pruned={} stale_skipped={} active_deferred={} camera_recv={} applied={} coalesced={}",
             self.telemetry.render_count,
             self.telemetry.avg_render_ms(),
             self.telemetry.avg_fetch_ms(),
@@ -1242,22 +2041,49 @@ impl RendererWorker {
             self.telemetry.upload_count,
             self.telemetry.gpu_upload_deferred,
             self.telemetry.tile_requests_enqueued,
+            self.telemetry.tile_requests_started,
+            self.telemetry.queued_pruned,
+            self.telemetry.queued_stale_skipped,
+            self.telemetry.queued_active_deferred,
             self.telemetry.camera_updates_received,
             self.telemetry.camera_updates_applied,
             self.telemetry.camera_updates_coalesced,
         ));
     }
 
+    fn tile_request_lane(
+        &self,
+        tile_id: TileId,
+        priority: TilePlanPriority,
+        current_zoom: u32,
+    ) -> TileRequestLane {
+        match priority {
+            TilePlanPriority::Visible if tile_id.z == current_zoom => {
+                TileRequestLane::VisibleCurrentZoom
+            }
+            TilePlanPriority::Fallback if tile_id.z < current_zoom => {
+                TileRequestLane::FallbackParent
+            }
+            TilePlanPriority::LookAhead => TileRequestLane::LookAheadCurrentZoom,
+            TilePlanPriority::Periphery => TileRequestLane::PeripheryCurrentZoom,
+            TilePlanPriority::Child => TileRequestLane::ChildPrefetch,
+            TilePlanPriority::Visible => TileRequestLane::VisibleCurrentZoom,
+            TilePlanPriority::Fallback => TileRequestLane::FallbackParent,
+        }
+    }
+
     fn tile_request_priority(
         &self,
         tile_id: TileId,
-        priority: TilePriority,
+        priority: TilePlanPriority,
         visible_tiles: &[osm_renderer::VisibleTile],
     ) -> f32 {
         let tier = match priority {
-            TilePriority::P0Visible => 3_000.0,
-            TilePriority::P1LookAhead => 2_000.0,
-            TilePriority::P2Periphery => 1_000.0,
+            TilePlanPriority::Visible => 5_000.0,
+            TilePlanPriority::Fallback => 4_000.0,
+            TilePlanPriority::LookAhead => 3_000.0,
+            TilePlanPriority::Periphery => 2_000.0,
+            TilePlanPriority::Child => 1_000.0,
         };
         let screen_priority = visible_tiles
             .iter()
@@ -1305,16 +2131,33 @@ impl RendererWorker {
     }
 
     fn enforce_cache_limits(&mut self, visible_tiles: &[osm_renderer::VisibleTile]) {
-        let visible_ids: HashSet<TileId> = visible_tiles.iter().map(|tile| tile.id).collect();
+        let mut visible_ids: HashSet<TileId> = visible_tiles.iter().map(|tile| tile.id).collect();
+        visible_ids.extend(self.protected_tile_ids.iter().copied());
         while self.loaded_tiles.current_size_bytes > self.loaded_tiles.size_limit_bytes {
-            if self.loaded_tiles.evict_one(&visible_ids).is_none() {
+            let Some(evicted) = self.loaded_tiles.evict_one(&visible_ids) else {
                 break;
-            }
+            };
             self.telemetry.decoded_evictions += 1;
+            // If the evicted tile was protected (visible or in the plan), the
+            // `evict_one` fallback fired: the protected plan no longer fits the
+            // cache and we're evicting tiles still in the active plan — the
+            // fetch→evict treadmill. The plan cap should keep this at 0.
+            if visible_ids.contains(&evicted) {
+                self.telemetry.protected_evictions += 1;
+            }
         }
         if let Some(gpu) = self.gpu.as_mut() {
             while gpu.uploaded_tiles.current_size_bytes > gpu.uploaded_tiles.size_limit_bytes {
                 if gpu.uploaded_tiles.evict_one(&visible_ids).is_none() {
+                    break;
+                }
+                self.telemetry.gpu_evictions += 1;
+            }
+            #[cfg(feature = "vector")]
+            while gpu.uploaded_vector_tiles.current_size_bytes
+                > gpu.uploaded_vector_tiles.size_limit_bytes
+            {
+                if gpu.uploaded_vector_tiles.evict_one(&visible_ids).is_none() {
                     break;
                 }
                 self.telemetry.gpu_evictions += 1;
@@ -1334,13 +2177,21 @@ impl RendererWorker {
         if !changed {
             return;
         }
+        self.last_stable_tile_ids.clear();
         let max_distance = u32::from(self.cache_limits.max_zoom_distance_to_keep);
         let stale_loaded: Vec<TileId> = self
             .loaded_tiles
             .entries
             .keys()
             .copied()
-            .filter(|tile_id| tile_id.z.abs_diff(current_zoom) > max_distance)
+            .filter(|tile_id| {
+                should_evict_for_zoom(
+                    *tile_id,
+                    current_zoom,
+                    max_distance,
+                    &self.protected_tile_ids,
+                )
+            })
             .collect();
         for tile_id in stale_loaded {
             if self.loaded_tiles.remove(&tile_id).is_some() {
@@ -1353,14 +2204,298 @@ impl RendererWorker {
                 .entries
                 .keys()
                 .copied()
-                .filter(|tile_id| tile_id.z.abs_diff(current_zoom) > max_distance)
+                .filter(|tile_id| {
+                    should_evict_for_zoom(
+                        *tile_id,
+                        current_zoom,
+                        max_distance,
+                        &self.protected_tile_ids,
+                    )
+                })
                 .collect();
             for tile_id in stale_gpu {
                 if gpu.uploaded_tiles.remove(&tile_id).is_some() {
                     self.telemetry.gpu_evictions += 1;
                 }
             }
+            #[cfg(feature = "vector")]
+            {
+                let stale_vector: Vec<TileId> = gpu
+                    .uploaded_vector_tiles
+                    .entries
+                    .keys()
+                    .copied()
+                    .filter(|tile_id| {
+                        should_evict_for_zoom(
+                            *tile_id,
+                            current_zoom,
+                            max_distance,
+                            &self.protected_tile_ids,
+                        )
+                    })
+                    .collect();
+                for tile_id in stale_vector {
+                    if gpu.uploaded_vector_tiles.remove(&tile_id).is_some() {
+                        self.telemetry.gpu_evictions += 1;
+                    }
+                }
+            }
         }
+    }
+
+    fn stale_tiles_for_current_camera(
+        &self,
+        visible_tile_ids: &HashSet<TileId>,
+    ) -> Vec<osm_renderer::VisibleTile> {
+        let Some(viewport) = self.state.viewport() else {
+            return Vec::new();
+        };
+        let camera = self.state.camera();
+        self.last_stable_tile_ids
+            .iter()
+            .filter(|tile_id| !visible_tile_ids.contains(tile_id))
+            .filter_map(|tile_id| position_tile(camera, viewport, *tile_id).ok())
+            .filter(|tile| tile_intersects_viewport(tile, viewport))
+            .take(RECENT_TILE_HISTORY_LIMIT)
+            .collect()
+    }
+
+    fn remember_drawn_tiles(&mut self, drawn_tile_ids: &[TileId]) {
+        if drawn_tile_ids.is_empty() {
+            return;
+        }
+
+        let mut seen = HashSet::new();
+        let mut next = Vec::with_capacity(
+            drawn_tile_ids
+                .len()
+                .saturating_add(self.last_stable_tile_ids.len())
+                .min(RECENT_TILE_HISTORY_LIMIT),
+        );
+
+        for tile_id in drawn_tile_ids
+            .iter()
+            .copied()
+            .chain(self.last_stable_tile_ids.iter().copied())
+        {
+            if seen.insert(tile_id) {
+                next.push(tile_id);
+            }
+            if next.len() >= RECENT_TILE_HISTORY_LIMIT {
+                break;
+            }
+        }
+
+        self.last_stable_tile_ids = next;
+    }
+
+    fn should_keep_late_tile(&self, tile_id: TileId) -> bool {
+        if self.protected_tile_ids.contains(&tile_id)
+            || self.last_stable_tile_ids.contains(&tile_id)
+        {
+            return true;
+        }
+
+        let Some(viewport) = self.state.viewport() else {
+            return false;
+        };
+        let camera = self.state.camera();
+        let current_zoom = camera.lower_tile_zoom();
+        if tile_id.z.abs_diff(current_zoom)
+            > u32::from(self.cache_limits.max_zoom_distance_to_keep).saturating_add(1)
+        {
+            return false;
+        }
+
+        position_tile(camera, viewport, tile_id)
+            .map(|tile| tile_intersects_viewport(&tile, viewport))
+            .unwrap_or(false)
+    }
+}
+
+/// Result of trying to hand a completed fetch to the decode pool (C1).
+enum DecodeHandoff {
+    /// Enqueued to the decode channel, or stashed in `pending_decode` for retry.
+    Continue,
+    /// The decode channel is disconnected — the loader must stop.
+    PoolGone,
+}
+
+/// Route one reaped fetch result toward the decode pool WITHOUT ever blocking.
+///
+/// C1: the pre-C code used a blocking `decode_tx.send`, which stalled the entire
+/// control loop whenever the 2 decode workers saturated the 32-slot channel
+/// (fetches stopped being reaped, slots stopped refilling, and RetainPlan/Load
+/// intake stalled). Here we `try_send`; on `Full` the result is stashed in
+/// `pending_decode` and retried at the top of the next turn (see the caller),
+/// so intake and reaping keep running. The `decode_queue` gauge and
+/// `decodes_in_flight` are bumped only on a *successful* send (an item that is
+/// actually in the channel), never on a stash.
+fn route_fetch_result(
+    join_result: Result<FetchedTile, tokio::task::JoinError>,
+    decode_tx: &mpsc::SyncSender<FetchedTile>,
+    pending_decode: &mut VecDeque<FetchedTile>,
+    abort_handles: &mut HashMap<TileId, tokio::task::AbortHandle>,
+    decodes_in_flight: &mut usize,
+    pipeline: &PipelineTelemetry,
+) -> DecodeHandoff {
+    match join_result {
+        Ok(fetched) => {
+            abort_handles.remove(&fetched.request.id);
+            // B1: fetch finished — mark the decode stage once, here at reap time
+            // (fetch_elapsed is final now), whether the item enters the channel
+            // immediately or is stashed for a later retry. A retry does NOT
+            // re-emit this event.
+            pipeline.push_event(
+                fetched.request.id,
+                TilePipelineStage::Decoding,
+                fetched.fetch_elapsed.as_millis() as u32,
+                fetched.request.metadata.generation,
+            );
+            match decode_tx.try_send(fetched) {
+                Ok(()) => {
+                    pipeline.mark_decode_enqueued();
+                    *decodes_in_flight += 1;
+                    DecodeHandoff::Continue
+                }
+                Err(mpsc::TrySendError::Full(fetched)) => {
+                    // C1: channel saturated — stash and retry next turn instead of
+                    // blocking. Bounded by MAX_CONCURRENT_FETCHES because the
+                    // caller gates new dispatch on `pending_decode.is_empty()`.
+                    pending_decode.push_back(fetched);
+                    DecodeHandoff::Continue
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    log_warn("decode queue disconnected");
+                    DecodeHandoff::PoolGone
+                }
+            }
+        }
+        // A1: aborted stale fetch — its active_fetches/abort_handles entries were
+        // already dropped at abort time, so skip it (not an error, not a decode).
+        Err(join_error) if join_error.is_cancelled() => DecodeHandoff::Continue,
+        Err(_) => {
+            log_warn("tile fetch task failed to join");
+            DecodeHandoff::Continue
+        }
+    }
+}
+
+/// Apply one incoming loader request (Load / RetainPlan / ClearDiskCache /
+/// Shutdown). Factored out so it can run both from the non-blocking intake drain
+/// and from the blocking idle wait at the bottom of the turn.
+// Threads the loader's working state; intentionally passed as discrete refs
+// rather than a state struct to keep the change contained to `tile_loader_loop`.
+#[allow(clippy::too_many_arguments)]
+fn apply_loader_request(
+    request: TileLoaderRequest,
+    scheduler: &mut TileRequestScheduler,
+    active_fetches: &mut HashSet<TileId>,
+    abort_handles: &mut HashMap<TileId, tokio::task::AbortHandle>,
+    source: &CachedTileSource<HttpTileSource>,
+    runtime: &tokio::runtime::Runtime,
+    pipeline: &PipelineTelemetry,
+    queued_pruned: &mut u64,
+    shutting_down: &mut bool,
+) {
+    match request {
+        TileLoaderRequest::Load(request) => {
+            scheduler.queue(request);
+        }
+        TileLoaderRequest::RetainPlan {
+            generation,
+            current_zoom,
+            tile_ids,
+        } => {
+            // A1: cancel any in-flight fetch whose tile is no longer in the plan,
+            // freeing its slot at once so the next pop_next picks a current-
+            // viewport tile instead of waiting on a stale fetch.
+            let stale_in_flight: Vec<TileId> = active_fetches
+                .iter()
+                .filter(|id| !tile_ids.contains(*id))
+                .copied()
+                .collect();
+            for id in stale_in_flight {
+                if let Some(handle) = abort_handles.remove(&id) {
+                    handle.abort();
+                }
+                active_fetches.remove(&id);
+                // B1: `generation` is the plan generation that superseded this
+                // fetch (the original request's generation is not retained here).
+                pipeline.push_event(id, TilePipelineStage::Cancelled, 0, generation);
+            }
+            let pruned = scheduler.retain_plan(generation, current_zoom, tile_ids);
+            *queued_pruned += pruned as u64;
+            log_debug(format!(
+                "tile loader pruned queued requests generation={} current_zoom={} pruned={}",
+                generation, current_zoom, pruned
+            ));
+        }
+        #[cfg(not(target_os = "android"))]
+        TileLoaderRequest::ClearDiskCache => {
+            log_info("clearing on-disk tile cache");
+            if let Err(error) = runtime.block_on(source.cache().clear()) {
+                log_warn(format!("failed to clear on-disk tile cache: {error}"));
+            }
+        }
+        TileLoaderRequest::Shutdown => {
+            log_info("tile loader shutdown requested");
+            *shutting_down = true;
+        }
+    }
+}
+
+/// Forward one decoded tile result to the renderer worker and update pipeline
+/// bookkeeping. Factored out so it runs both from the non-blocking decoded drain
+/// and from the blocking decode-park wait.
+#[allow(clippy::too_many_arguments)]
+fn apply_decoded_result(
+    result: DecodedTileResult,
+    commands: &Sender<RenderCommand>,
+    scheduler: &mut TileRequestScheduler,
+    active_fetches: &mut HashSet<TileId>,
+    source: &CachedTileSource<HttpTileSource>,
+    runtime: &tokio::runtime::Runtime,
+    decodes_in_flight: &mut usize,
+    pipeline: &PipelineTelemetry,
+) {
+    // Decode pipeline emptied by one — the counterpart of the increment on a
+    // successful `try_send` in `route_fetch_result`.
+    *decodes_in_flight = decodes_in_flight.saturating_sub(1);
+    active_fetches.remove(&result.id);
+    scheduler.requeue_best_for_tile(result.id);
+    // B1: decode finished — Loaded on success, Failed on decode error.
+    pipeline.push_event(
+        result.id,
+        if result.tile.is_some() {
+            TilePipelineStage::Loaded
+        } else {
+            TilePipelineStage::Failed
+        },
+        result.decode_elapsed.as_millis() as u32,
+        result.metadata.generation,
+    );
+    if result.tile.is_none() {
+        let cache = source.cache().clone();
+        if let Err(error) = runtime.block_on(cache.remove(result.id)) {
+            log_warn(format!(
+                "failed to remove undecodable cached tile z={} x={} y={}: {}",
+                result.id.z, result.id.x, result.id.y, error
+            ));
+        }
+    }
+    if commands
+        .send(RenderCommand::TileLoaded {
+            id: result.id,
+            metadata: result.metadata,
+            tile: result.tile,
+            error: result.error,
+            fetch_elapsed: result.fetch_elapsed,
+            decode_elapsed: result.decode_elapsed,
+        })
+        .is_err()
+    {
+        log_warn("failed to send decoded tile to renderer worker");
     }
 }
 
@@ -1368,8 +2503,15 @@ fn tile_loader_loop(
     source: CachedTileSource<HttpTileSource>,
     commands: Sender<RenderCommand>,
     receiver: Receiver<TileLoaderRequest>,
+    decoder: Arc<dyn TileDecoder>,
+    // Simulated per-tile network latency in ms (0 = off). Harmless on Android;
+    // only ever set non-zero through the desktop facade.
+    latency_ms: Arc<AtomicU64>,
+    // B1: shared pipeline telemetry — this thread writes stage counts + events;
+    // the decode pool decrements `decode_queue` as it drains the channel.
+    pipeline: PipelineTelemetry,
 ) {
-    const MAX_CONCURRENT_FETCHES: usize = 4;
+    const MAX_CONCURRENT_FETCHES: usize = 8;
     const DECODE_QUEUE_BOUND: usize = 32;
 
     let runtime = match tokio::runtime::Runtime::new() {
@@ -1382,9 +2524,13 @@ fn tile_loader_loop(
         }
     };
 
+    // Decode is CPU-bound and bursts during pan/zoom, so leave >=2 cores free for
+    // the render worker, this loader thread, the tokio runtime, JNI/UI, and the
+    // GPU driver: `cpus - 2`, but never more than half the cores and at least one
+    // worker. 1-core->1, 2-core->1, 4-core->2, 8-core->4.
     let decode_workers = std::thread::available_parallelism()
-        .map(|cpus| usize::min(2, usize::max(1, cpus.get() / 2)))
-        .unwrap_or(1);
+        .map(|cpus| cpus.get().saturating_sub(2).clamp(1, (cpus.get() / 2).max(1)))
+        .unwrap_or(2);
     let (decode_tx, decode_rx) = mpsc::sync_channel::<FetchedTile>(DECODE_QUEUE_BOUND);
     let (decoded_tx, decoded_rx) = mpsc::channel::<DecodedTileResult>();
 
@@ -1393,6 +2539,10 @@ fn tile_loader_loop(
     for _ in 0..decode_workers {
         let rx = decode_rx.clone();
         let tx = decoded_tx.clone();
+        let decoder = decoder.clone();
+        // B1: decode-queue depth is incremented on send (below) and decremented
+        // here the moment a worker takes an item off the channel.
+        let worker_pipeline = pipeline.clone();
         decode_threads.push(std::thread::spawn(move || {
             loop {
                 let fetched = {
@@ -1400,16 +2550,20 @@ fn tile_loader_loop(
                     guard.recv()
                 };
                 let Ok(fetched) = fetched else { break };
+                worker_pipeline.mark_decode_dequeued();
                 let decode_started = Instant::now();
+                // Tessellate (for vector) here on the decode pool, not the
+                // render thread — see `cpu_tile_from_content`.
                 let (tile, error) = match fetched.bytes {
-                    Ok(bytes) => match decode_tile_bytes(bytes) {
-                        Ok(tile) => (Some(tile), None),
-                        Err(error) => (None, Some(error)),
+                    Ok(bytes) => match decoder.decode(bytes) {
+                        Ok(content) => (Some(cpu_tile_from_content(content)), None),
+                        Err(error) => (None, Some(error.to_string())),
                     },
                     Err(error) => (None, Some(error)),
                 };
                 let _ = tx.send(DecodedTileResult {
                     id: fetched.request.id,
+                    metadata: fetched.request.metadata,
                     tile,
                     error,
                     fetch_elapsed: fetched.fetch_elapsed,
@@ -1419,117 +2573,277 @@ fn tile_loader_loop(
         }));
     }
 
-    let mut queued: BinaryHeap<PrioritizedTileRequest> = BinaryHeap::new();
-    let mut in_flight = HashSet::new();
+    let mut scheduler = TileRequestScheduler::new();
+    let mut active_fetches = HashSet::new();
+    // A1: abort handle per in-flight fetch, so a fetch whose tile drops out of
+    // the plan can be cancelled to free its slot immediately.
+    let mut abort_handles: HashMap<TileId, tokio::task::AbortHandle> = HashMap::new();
     let mut in_flight_fetches = tokio::task::JoinSet::new();
+    // C1: completed fetches that could not be handed to the decode pool because
+    // its channel was full. Retried at the TOP of each turn; new fetch dispatch
+    // is gated on this being empty, so it never exceeds MAX_CONCURRENT_FETCHES.
+    let mut pending_decode: VecDeque<FetchedTile> = VecDeque::new();
+    // C: items handed to the decode pool (sitting in the channel or being
+    // decoded by a worker) that have not yet come back on `decoded_rx`. Distinct
+    // from `pipeline.decode_queue` (channel depth only); this drives the wait
+    // strategy so the loop parks on `decoded_rx` while decodes are in flight
+    // instead of falling into the long idle sleep and delaying the last tiles.
+    let mut decodes_in_flight: usize = 0;
     let mut shutting_down = false;
+    // Per-report stats. Accumulated across turns and reset only after a report is
+    // actually sent, so a RetainPlan prune applied during a blocking wait is not
+    // lost from the next report.
+    let mut queued_pruned = 0_u64;
+    let mut tile_requests_started = 0_u64;
 
-    loop {
-        while in_flight_fetches.len() < MAX_CONCURRENT_FETCHES {
-            let Some(request) = queued.pop() else { break };
-            let request = request.0;
-            if request.metadata.generation
-                != newest_generation(&queued, request.metadata.generation)
-            {
-                in_flight.remove(&request.id);
-                continue;
+    // Wait budgets — used only when a turn did no work (see the wait-selection
+    // block at the bottom of the loop). None of these is an unconditional sleep.
+    const IDLE_WAIT: Duration = Duration::from_millis(100);
+    const FETCH_PARK_WAIT: Duration = Duration::from_millis(10);
+    const DECODE_WAIT: Duration = Duration::from_millis(10);
+
+    'main: loop {
+        // C2: whether this turn made any progress. If it did, we loop again with
+        // no wait (more work may already be ready); if not, we fall into exactly
+        // ONE blocking wait at the bottom. This is what makes the loop event-
+        // driven — there is no fixed per-iteration sleep and no busy spin.
+        let mut did_work = false;
+
+        // (a) C1: retry fetch results stashed when the decode channel was full.
+        // Done first, and it gates dispatch below, so the stash stays bounded.
+        while let Some(fetched) = pending_decode.pop_front() {
+            match decode_tx.try_send(fetched) {
+                Ok(()) => {
+                    pipeline.mark_decode_enqueued();
+                    decodes_in_flight += 1;
+                    did_work = true;
+                }
+                Err(mpsc::TrySendError::Full(fetched)) => {
+                    // Still full — put it back and stop retrying this turn.
+                    pending_decode.push_front(fetched);
+                    break;
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    log_warn("decode queue disconnected");
+                    break 'main;
+                }
             }
-            let source = source.clone();
-            in_flight_fetches.spawn_on(
-                async move {
-                    let fetch_started = Instant::now();
-                    let cache_path = source.cache().tile_path(request.id);
-                    let remote_url = source.source().tile_url(request.id);
-                    let bytes = source
-                        .load_tile(request.id)
-                        .await
-                        .map_err(|error| error.to_string());
-                    if let Err(error) = &bytes {
-                        log_warn(format!(
-                            "tile z={} x={} y={} fetch failed in {}ms cache_path={} remote_url={}: {}",
-                            request.id.z,
-                            request.id.x,
-                            request.id.y,
-                            fetch_started.elapsed().as_millis(),
-                            cache_path.display(),
-                            remote_url,
-                            error
-                        ));
-                    }
-                    FetchedTile {
-                        request,
-                        bytes,
-                        fetch_elapsed: fetch_started.elapsed(),
-                    }
-                },
-                runtime.handle(),
+        }
+
+        // (b) Drain ALL pending incoming messages, non-blocking, so RetainPlan /
+        // staleness is always current before dispatch and reap (C1 fixed the old
+        // behavior where a blocked decode handoff starved this intake).
+        while let Ok(request) = receiver.try_recv() {
+            did_work = true;
+            apply_loader_request(
+                request,
+                &mut scheduler,
+                &mut active_fetches,
+                &mut abort_handles,
+                &source,
+                &runtime,
+                &pipeline,
+                &mut queued_pruned,
+                &mut shutting_down,
             );
         }
 
-        while let Ok(request) = receiver.recv_timeout(Duration::from_millis(2)) {
-            match request {
-                TileLoaderRequest::Load(request) => {
-                    if in_flight.insert(request.id) {
-                        queued.push(PrioritizedTileRequest(request));
-                    }
-                }
-                TileLoaderRequest::Shutdown => {
-                    log_info("tile loader shutdown requested");
-                    shutting_down = true;
-                }
-            }
-        }
-
-        if let Ok(Some(join_result)) = runtime.block_on(async {
-            tokio::time::timeout(Duration::from_millis(2), in_flight_fetches.join_next()).await
-        }) {
-            if let Ok(fetched) = join_result {
-                if decode_tx.send(fetched).is_err() {
-                    log_warn("decode queue disconnected");
+        // (c) Dispatch fetches — ONLY while `pending_decode` is empty. This gate
+        // is what bounds the stash: with no new fetch started while a completed
+        // one is still awaiting the decode channel, at most MAX_CONCURRENT_FETCHES
+        // results can ever be outstanding (in flight + stashed).
+        if pending_decode.is_empty() {
+            while in_flight_fetches.len() < MAX_CONCURRENT_FETCHES {
+                let Some(request) = scheduler.pop_next(&active_fetches) else {
                     break;
-                }
-            } else {
-                log_warn("tile fetch task failed to join");
+                };
+                let request_id = request.id;
+                let request_generation = request.metadata.generation;
+                let source = source.clone();
+                let latency_ms = latency_ms.clone();
+                active_fetches.insert(request_id);
+                tile_requests_started += 1;
+                did_work = true;
+                // B1: fetch dispatched — no elapsed yet (latency 0).
+                pipeline.push_event(request_id, TilePipelineStage::Fetching, 0, request_generation);
+                let abort_handle = in_flight_fetches.spawn_on(
+                    async move {
+                        let fetch_started = Instant::now();
+                        let cache_path = source.cache().tile_path(request.id);
+                        let remote_url = source.source().tile_url(request.id);
+                        // Debug/testing aid: inject artificial network latency before
+                        // the load so slow-network behavior can be exercised on demand.
+                        let latency = latency_ms.load(Ordering::Relaxed);
+                        if latency > 0 {
+                            tokio::time::sleep(Duration::from_millis(latency)).await;
+                        }
+                        let bytes = source
+                            .load_tile(request.id)
+                            .await
+                            .map_err(|error| error.to_string());
+                        if let Err(error) = &bytes {
+                            log_warn(format!(
+                                "tile z={} x={} y={} fetch failed in {}ms cache_path={} remote_url={}: {}",
+                                request.id.z,
+                                request.id.x,
+                                request.id.y,
+                                fetch_started.elapsed().as_millis(),
+                                cache_path.display(),
+                                remote_url,
+                                error
+                            ));
+                        }
+                        FetchedTile {
+                            request,
+                            bytes,
+                            fetch_elapsed: fetch_started.elapsed(),
+                        }
+                    },
+                    runtime.handle(),
+                );
+                abort_handles.insert(request_id, abort_handle);
             }
         }
 
+        // (d) C2: reap ALL fetches ready right now (not one), routing each to the
+        // decode pool via try_send-or-stash. `try_join_next` is a synchronous,
+        // non-blocking poll of the JoinSet (no runtime, no timer): `Some` = a
+        // finished task to route, `None` = nothing ready this instant → stop.
+        while let Some(join_result) = in_flight_fetches.try_join_next() {
+            did_work = true;
+            match route_fetch_result(
+                join_result,
+                &decode_tx,
+                &mut pending_decode,
+                &mut abort_handles,
+                &mut decodes_in_flight,
+                &pipeline,
+            ) {
+                DecodeHandoff::Continue => {}
+                DecodeHandoff::PoolGone => break 'main,
+            }
+        }
+
+        // (e) Drain all decoded results and forward them to the renderer worker.
         loop {
             match decoded_rx.try_recv() {
                 Ok(result) => {
-                    in_flight.remove(&result.id);
-                    if result.tile.is_none() {
-                        let cache = source.cache().clone();
-                        if let Err(error) = runtime.block_on(cache.remove(result.id)) {
-                            log_warn(format!(
-                                "failed to remove undecodable cached tile z={} x={} y={}: {}",
-                                result.id.z, result.id.x, result.id.y, error
-                            ));
-                        }
-                    }
-                    if commands
-                        .send(RenderCommand::TileLoaded {
-                            id: result.id,
-                            tile: result.tile,
-                            error: result.error,
-                            fetch_elapsed: result.fetch_elapsed,
-                            decode_elapsed: result.decode_elapsed,
-                        })
-                        .is_err()
-                    {
-                        log_warn("failed to send decoded tile to renderer worker");
-                    }
+                    did_work = true;
+                    apply_decoded_result(
+                        result,
+                        &commands,
+                        &mut scheduler,
+                        &mut active_fetches,
+                        &source,
+                        &runtime,
+                        &mut decodes_in_flight,
+                        &pipeline,
+                    );
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => break,
             }
         }
 
+        scheduler.rebuild_if_fragmented();
+        // B1: publish the live per-stage counts for the HUD (cheap, once per
+        // loop turn). `decode_queue` is maintained via inc/dec at the channel.
+        pipeline.queued.store(scheduler.queued_len(), Ordering::Relaxed);
+        pipeline.fetching.store(active_fetches.len(), Ordering::Relaxed);
+        let scheduler_stats = scheduler.drain_stats();
+        if queued_pruned > 0
+            || scheduler_stats.queued_stale_skipped > 0
+            || scheduler_stats.queued_active_deferred > 0
+            || tile_requests_started > 0
+        {
+            let _ = commands.send(RenderCommand::TileQueueStats {
+                queued_pruned,
+                queued_stale_skipped: scheduler_stats.queued_stale_skipped,
+                queued_active_deferred: scheduler_stats.queued_active_deferred,
+                tile_requests_started,
+            });
+            queued_pruned = 0;
+            tile_requests_started = 0;
+        }
+
         if shutting_down
-            && queued.is_empty()
+            && scheduler.is_empty()
             && in_flight_fetches.is_empty()
-            && in_flight.is_empty()
+            && active_fetches.is_empty()
         {
             break;
+        }
+
+        // Wait selection (C2, anti-busy-loop). Exactly one blocking wait per idle
+        // turn, chosen by what is actually outstanding, so the CPU is ~0 when
+        // idle and there is never a busy spin nor a fixed unconditional sleep.
+        if did_work {
+            // Progress was made — more may be ready right now; loop with no wait.
+            // Bounded: `did_work` only trips on real progress (a finite amount
+            // drains each turn), so the loop goes idle and blocks once it stops.
+            continue;
+        }
+
+        // `pending_decode` non-empty implies the decode channel is full, which
+        // implies decodes are in flight; either way the decode pool is busy.
+        let decodes_outstanding = decodes_in_flight > 0 || !pending_decode.is_empty();
+
+        if !in_flight_fetches.is_empty() {
+            // Only async fetches to wait on: park on the next completion (bounded
+            // by FETCH_PARK_WAIT so a RetainPlan/Load arriving mid-wait is still
+            // seen promptly), routing the result rather than discarding it.
+            if let Ok(Some(join_result)) = runtime.block_on(async {
+                tokio::time::timeout(FETCH_PARK_WAIT, in_flight_fetches.join_next()).await
+            }) {
+                match route_fetch_result(
+                    join_result,
+                    &decode_tx,
+                    &mut pending_decode,
+                    &mut abort_handles,
+                    &mut decodes_in_flight,
+                    &pipeline,
+                ) {
+                    DecodeHandoff::Continue => {}
+                    DecodeHandoff::PoolGone => break 'main,
+                }
+            }
+        } else if decodes_outstanding {
+            // Fetches done, decode workers still busy. We cannot select on both
+            // channels at once, so park briefly on `decoded_rx` to forward
+            // finished tiles without delay; new requests wait at most DECODE_WAIT.
+            match decoded_rx.recv_timeout(DECODE_WAIT) {
+                Ok(result) => apply_decoded_result(
+                    result,
+                    &commands,
+                    &mut scheduler,
+                    &mut active_fetches,
+                    &source,
+                    &runtime,
+                    &mut decodes_in_flight,
+                    &pipeline,
+                ),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break 'main,
+            }
+        } else {
+            // Fully idle: nothing queued, in flight, decoding, or stashed. Block
+            // until a request arrives (wakes immediately on send); the timeout
+            // only bounds how often an idle thread re-checks, keeping CPU ~0.
+            match receiver.recv_timeout(IDLE_WAIT) {
+                Ok(request) => apply_loader_request(
+                    request,
+                    &mut scheduler,
+                    &mut active_fetches,
+                    &mut abort_handles,
+                    &source,
+                    &runtime,
+                    &pipeline,
+                    &mut queued_pruned,
+                    &mut shutting_down,
+                ),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break 'main,
+            }
         }
     }
 
@@ -1540,57 +2854,57 @@ fn tile_loader_loop(
     log_info("tile loader thread stopped");
 }
 
-#[derive(Debug, Clone, Copy)]
-struct PrioritizedTileRequest(TileLoadRequest);
-
-impl PartialEq for PrioritizedTileRequest {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.id == other.0.id
-    }
-}
-
-impl Eq for PrioritizedTileRequest {}
-
-impl PartialOrd for PrioritizedTileRequest {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for PrioritizedTileRequest {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.0
-            .priority
-            .total_cmp(&other.0.priority)
-            .then_with(|| self.0.metadata.generation.cmp(&other.0.metadata.generation))
-    }
-}
-
-fn newest_generation(queue: &BinaryHeap<PrioritizedTileRequest>, fallback: u64) -> u64 {
-    queue
-        .iter()
-        .map(|entry| entry.0.metadata.generation)
-        .max()
-        .map(|generation| generation.max(fallback))
-        .unwrap_or(fallback)
-}
-
 impl GpuSurface {
-    fn new(native_window: NativeWindow, runtime: &tokio::runtime::Runtime) -> Result<Self, String> {
+    fn new(source: SurfaceSource, runtime: &tokio::runtime::Runtime) -> Result<Self, String> {
+        // `mut` is only needed on Android, where the backend is overridden below.
+        #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
         let mut instance_descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        instance_descriptor.backends = wgpu::Backends::GL;
-        let instance = wgpu::Instance::new(instance_descriptor);
-        log_info("using OpenGL backend for Android wgpu surface");
-        let raw_window_handle =
-            wgpu::rwh::AndroidNdkWindowHandle::new(native_window.raw_handle()).into();
-        let raw_display_handle = wgpu::rwh::AndroidDisplayHandle::new().into();
-        let surface = unsafe {
-            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                raw_display_handle: Some(raw_display_handle),
-                raw_window_handle,
-            })
+        // Android forces the GL backend (kept from the original renderer — the
+        // emulator's Vulkan path was unreliable). Off-Android use wgpu's default
+        // backend selection (Vulkan/Metal/DX12). This is a target split, not a
+        // feature split: a Linux `android-renderer` smoke build must not force GL.
+        #[cfg(target_os = "android")]
+        {
+            instance_descriptor.backends = wgpu::Backends::GL;
         }
-        .map_err(|error| error.to_string())?;
+        let instance = wgpu::Instance::new(instance_descriptor);
+        let surface = match &source {
+            #[cfg(target_os = "android")]
+            SurfaceSource::Android(native_window) => {
+                log_info("using OpenGL backend for Android wgpu surface");
+                let raw_window_handle =
+                    wgpu::rwh::AndroidNdkWindowHandle::new(native_window.raw_handle()).into();
+                let raw_display_handle = wgpu::rwh::AndroidDisplayHandle::new().into();
+                unsafe {
+                    instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                        raw_display_handle: Some(raw_display_handle),
+                        raw_window_handle,
+                    })
+                }
+                .map_err(|error| error.to_string())?
+            }
+            #[cfg(not(target_os = "android"))]
+            SurfaceSource::Desktop(window) => {
+                // Same unsafe RawHandle path as Android so the surface is
+                // 'static and the window is kept alive via `_surface_source`.
+                // The concrete desktop window is supplied by the T-2 harness.
+                let raw_window_handle = window
+                    .window_handle()
+                    .map_err(|error| error.to_string())?
+                    .as_raw();
+                let raw_display_handle = window
+                    .display_handle()
+                    .map_err(|error| error.to_string())?
+                    .as_raw();
+                unsafe {
+                    instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                        raw_display_handle: Some(raw_display_handle),
+                        raw_window_handle,
+                    })
+                }
+                .map_err(|error| error.to_string())?
+            }
+        };
         let adapter = runtime
             .block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -1598,11 +2912,12 @@ impl GpuSurface {
                 compatible_surface: Some(&surface),
             }))
             .map_err(|error| error.to_string())?;
+        let required_limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
         let (device, queue) = runtime
             .block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("osm-map-renderer-device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
+                required_limits,
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 memory_hints: wgpu::MemoryHints::Performance,
                 trace: wgpu::Trace::Off,
@@ -1690,6 +3005,88 @@ impl GpuSurface {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+
+        // Vector render path: a position+color pipeline whose per-tile transform
+        // (normalized tile-local -> clip space) is a dynamic-offset uniform.
+        #[cfg(feature = "vector")]
+        let vector_transform_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("osm-map-renderer-vector-transform-layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: std::num::NonZeroU64::new(TILE_TRANSFORM_SIZE),
+                    },
+                    count: None,
+                }],
+            });
+        #[cfg(feature = "vector")]
+        let vector_pipeline = {
+            let vector_pipeline_layout =
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("osm-map-renderer-vector-pipeline-layout"),
+                    bind_group_layouts: &[Some(&vector_transform_layout)],
+                    immediate_size: 0,
+                });
+            let vector_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("osm-map-renderer-vector-shader"),
+                source: wgpu::ShaderSource::Wgsl(VECTOR_SHADER.into()),
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("osm-map-renderer-vector-pipeline"),
+                layout: Some(&vector_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &vector_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<crate::vector_mesh::VectorVertex>()
+                            as wgpu::BufferAddress,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &VECTOR_VERTEX_ATTRIBUTES,
+                    }],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &vector_shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: surface_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        // Persistent transform uniform buffer, sized for one tile initially and
+        // grown on demand in `render_vector`.
+        #[cfg(feature = "vector")]
+        let vector_transform_buffer_capacity_bytes = device
+            .limits()
+            .min_uniform_buffer_offset_alignment
+            .max(TILE_TRANSFORM_SIZE as u32) as u64;
+        #[cfg(feature = "vector")]
+        let vector_transform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("osm-map-renderer-vector-transform-buffer"),
+            size: vector_transform_buffer_capacity_bytes,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        #[cfg(feature = "vector")]
+        let vector_transform_bind_group = create_vector_transform_bind_group(
+            &device,
+            &vector_transform_layout,
+            &vector_transform_buffer,
+        );
+
         Ok(Self {
             surface,
             _instance: instance,
@@ -1701,9 +3098,26 @@ impl GpuSurface {
             quad_pipeline,
             tile_vertex_buffer,
             tile_vertex_buffer_capacity_bytes: 1,
+            // Both GPU tile caches take the full gpu_bytes budget, but only one is
+            // ever populated per instance (single-format mode: raster OR vector),
+            // so the effective GPU cap stays gpu_bytes, not double.
             uploaded_tiles: SizedLruCache::new(TileCacheLimits::default().gpu_bytes),
+            #[cfg(feature = "vector")]
+            vector_pipeline,
+            #[cfg(feature = "vector")]
+            vector_transform_layout,
+            #[cfg(feature = "vector")]
+            vector_transform_buffer,
+            #[cfg(feature = "vector")]
+            vector_transform_buffer_capacity_bytes,
+            #[cfg(feature = "vector")]
+            vector_transform_bind_group,
+            #[cfg(feature = "vector")]
+            uploaded_vector_tiles: SizedLruCache::new(TileCacheLimits::default().gpu_bytes),
             config: None,
-            _native_window: native_window,
+            #[cfg(not(target_os = "android"))]
+            overlay: None,
+            _surface_source: source,
         })
     }
 
@@ -1712,7 +3126,7 @@ impl GpuSurface {
             return;
         }
 
-        let Some(config) = self
+        let Some(mut config) = self
             .surface
             .get_default_config(&self.adapter, width_px, height_px)
         else {
@@ -1720,11 +3134,54 @@ impl GpuSurface {
             return;
         };
 
+        // The desktop egui overlay renders into a non-sRGB view of the swapchain
+        // to avoid double gamma correction (see `render`); the map path keeps
+        // rendering into the sRGB `config.format` view unchanged. Whitelist the
+        // stripped format so that non-sRGB view is allowed. Harmless on Android
+        // (no overlay), but gated to keep the Android surface config untouched.
+        #[cfg(not(target_os = "android"))]
+        if config.format.is_srgb() {
+            config.view_formats = vec![config.format.remove_srgb_suffix()];
+        }
+
         self.surface.configure(&self.device, &config);
         self.config = Some(config);
     }
 
-    fn upload_tile(&mut self, tile_id: TileId, tile: &LoadedTile, telemetry: &mut TileTelemetry) {
+    /// Whether the tile is already in the GPU cache for the given instance
+    /// format. Vector mode must consult `uploaded_vector_tiles`, not the raster
+    /// `uploaded_tiles` (which stays empty in vector mode), or the upload-gating
+    /// loop treats every vector tile as perpetually not-yet-uploaded.
+    fn tile_uploaded(&self, tile_id: &TileId, format: TileFormat) -> bool {
+        match format {
+            TileFormat::Raster => self.uploaded_tiles.contains_key(tile_id),
+            #[cfg(feature = "vector")]
+            TileFormat::Vector => self.uploaded_vector_tiles.contains_key(tile_id),
+            #[cfg(not(feature = "vector"))]
+            TileFormat::Vector => false,
+        }
+    }
+
+    /// (bytes, entry count) of the GPU cache active for the instance format —
+    /// raster `uploaded_tiles` or, under `vector`, `uploaded_vector_tiles`. The
+    /// inactive cache stays empty, so only the active one is reported.
+    fn active_cache_usage(&self, format: TileFormat) -> (usize, usize) {
+        match format {
+            TileFormat::Raster => (
+                self.uploaded_tiles.current_size_bytes,
+                self.uploaded_tiles.entries.len(),
+            ),
+            #[cfg(feature = "vector")]
+            TileFormat::Vector => (
+                self.uploaded_vector_tiles.current_size_bytes,
+                self.uploaded_vector_tiles.entries.len(),
+            ),
+            #[cfg(not(feature = "vector"))]
+            TileFormat::Vector => (0, 0),
+        }
+    }
+
+    fn upload_tile(&mut self, tile_id: TileId, tile: &RasterTile, telemetry: &mut TileTelemetry) {
         let upload_started = std::time::Instant::now();
         let size = wgpu::Extent3d {
             width: tile.width,
@@ -1780,13 +3237,65 @@ impl GpuSurface {
         telemetry.record_upload(upload_started.elapsed());
     }
 
+    /// Uploads a tessellated mesh as per-chunk vertex/index buffers. Uses the
+    /// same `create_buffer` + `write_buffer` pattern as the raster path (no new
+    /// wgpu util feature).
+    #[cfg(feature = "vector")]
+    fn upload_vector_tile(
+        &mut self,
+        tile_id: TileId,
+        mesh: &crate::vector_mesh::TileMesh,
+        telemetry: &mut TileTelemetry,
+    ) {
+        let upload_started = std::time::Instant::now();
+        let mut chunks = Vec::with_capacity(mesh.chunks.len());
+        let mut size_bytes = 0_usize;
+        for chunk in &mesh.chunks {
+            if chunk.vertices.is_empty() || chunk.indices.is_empty() {
+                continue;
+            }
+            let vertex_bytes = bytes_of(&chunk.vertices);
+            let vertex_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("osm-map-renderer-vector-vertex-buffer"),
+                size: vertex_bytes.len() as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&vertex_buffer, 0, vertex_bytes);
+            // Pad the u16 index data up to wgpu's 4-byte COPY_BUFFER_ALIGNMENT;
+            // an odd triangle count makes the raw byte length a non-multiple of
+            // 4, which `write_buffer` rejects. `index_count` stays the real count
+            // so the trailing pad indices are never drawn.
+            let index_bytes = bytes_of(&chunk.indices);
+            let padded_index_len = crate::vector_mesh::padded_index_bytes_len(&chunk.indices);
+            let mut padded_index_bytes = index_bytes.to_vec();
+            padded_index_bytes.resize(padded_index_len, 0);
+            let index_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("osm-map-renderer-vector-index-buffer"),
+                size: padded_index_len as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&index_buffer, 0, &padded_index_bytes);
+            size_bytes += vertex_bytes.len() + padded_index_len;
+            chunks.push(GpuMeshChunk {
+                vertex_buffer,
+                index_buffer,
+                index_count: chunk.indices.len() as u32,
+            });
+        }
+        self.uploaded_vector_tiles
+            .insert(tile_id, UploadedVectorTile { chunks }, size_bytes);
+        telemetry.record_upload(upload_started.elapsed());
+    }
+
     fn render(
         &mut self,
         visible_tiles: Option<&[osm_renderer::VisibleTile]>,
+        stale_tiles: &[osm_renderer::VisibleTile],
+        mode: TileFormat,
     ) -> Option<RenderStats> {
-        if self.config.is_none() {
-            return None;
-        }
+        self.config.as_ref()?;
 
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
@@ -1839,77 +3348,309 @@ impl GpuSurface {
                 ..Default::default()
             })
             .unwrap_or_default();
-        if let Some(visible_tiles) = visible_tiles {
-            let mut batch_vertices = Vec::new();
-            let mut batch_draws = Vec::new();
-            let mut missing_tiles = 0_usize;
-            self.ensure_tile_vertex_buffer_capacity(
-                (visible_tiles.len() * 6 * std::mem::size_of::<TexturedVertex>()) as u64,
+
+        match mode {
+            // Raster path — unchanged textured-quad batching and pass.
+            TileFormat::Raster => {
+        let mut batch_vertices = Vec::new();
+        let mut batch_draws = Vec::new();
+        let required_tile_count =
+            visible_tiles.map(|tiles| tiles.len() * 4).unwrap_or(0) + stale_tiles.len();
+        self.ensure_tile_vertex_buffer_capacity(
+            (required_tile_count * 6 * std::mem::size_of::<TexturedVertex>()) as u64,
+        );
+
+        for stale_tile in stale_tiles {
+            let Some(tile_draw) = self.resolve_tile_draw(stale_tile.id) else {
+                continue;
+            };
+            let vertex_start =
+                batch_vertices.len() as u64 * std::mem::size_of::<TexturedVertex>() as u64;
+            let vertices = tile_vertices(
+                TileQuad {
+                    screen_x_px: stale_tile.screen_x_px,
+                    screen_y_px: stale_tile.screen_y_px,
+                    size_px: stale_tile.size_px,
+                    uv_left: tile_draw.uv_left,
+                    uv_right: tile_draw.uv_right,
+                    uv_top: tile_draw.uv_top,
+                    uv_bottom: tile_draw.uv_bottom,
+                },
+                self.config
+                    .as_ref()
+                    .expect("surface configuration should exist"),
             );
+            batch_vertices.extend_from_slice(&vertices);
+            batch_draws.push((vertex_start, tile_draw.bind_group));
+        }
+
+        if let Some(visible_tiles) = visible_tiles {
+            let mut missing_tiles = 0_usize;
 
             for visible_tile in visible_tiles {
-                let Some(tile_draw) = self.resolve_tile_draw(visible_tile.id) else {
+                let has_direct_tile = self.uploaded_tiles.contains_key(&visible_tile.id);
+                if let Some(tile_draw) = self.resolve_tile_draw(visible_tile.id) {
+                    let vertex_start =
+                        batch_vertices.len() as u64 * std::mem::size_of::<TexturedVertex>() as u64;
+                    let vertices = tile_vertices(
+                        TileQuad {
+                            screen_x_px: visible_tile.screen_x_px,
+                            screen_y_px: visible_tile.screen_y_px,
+                            size_px: visible_tile.size_px,
+                            uv_left: tile_draw.uv_left,
+                            uv_right: tile_draw.uv_right,
+                            uv_top: tile_draw.uv_top,
+                            uv_bottom: tile_draw.uv_bottom,
+                        },
+                        self.config
+                            .as_ref()
+                            .expect("surface configuration should exist"),
+                    );
+                    batch_vertices.extend_from_slice(&vertices);
+                    batch_draws.push((vertex_start, tile_draw.bind_group));
+                    if has_direct_tile {
+                        stats.drawn_visible_tile_ids.push(visible_tile.id);
+                    }
+                    continue;
+                }
+
+                let child_draws = self.resolve_child_tile_draws(visible_tile.id);
+                if child_draws.is_empty() {
                     missing_tiles += 1;
                     continue;
-                };
-                let vertex_start =
-                    batch_vertices.len() as u64 * std::mem::size_of::<TexturedVertex>() as u64;
-                let vertices = tile_vertices(
-                    visible_tile.screen_x_px,
-                    visible_tile.screen_y_px,
-                    visible_tile.size_px,
-                    tile_draw.uv_left,
-                    tile_draw.uv_right,
-                    tile_draw.uv_top,
-                    tile_draw.uv_bottom,
-                    self.config
-                        .as_ref()
-                        .expect("surface configuration should exist"),
-                );
-                batch_vertices.extend_from_slice(&vertices);
-                batch_draws.push((vertex_start, tile_draw.bind_group));
-            }
-
-            if !batch_vertices.is_empty() {
-                stats.drawn_tiles = batch_draws.len();
-                stats.missing_tiles = missing_tiles;
-                self.write_tile_vertices(&batch_vertices);
-                let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("osm-map-renderer-tile-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                        depth_slice: None,
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                render_pass.set_pipeline(&self.quad_pipeline);
-
-                for (vertex_start, bind_group) in batch_draws {
-                    let vertex_end =
-                        vertex_start + (6 * std::mem::size_of::<TexturedVertex>()) as u64;
-                    render_pass.set_bind_group(0, bind_group, &[]);
-                    render_pass.set_vertex_buffer(
-                        0,
-                        self.tile_vertex_buffer.slice(vertex_start..vertex_end),
-                    );
-                    render_pass.draw(0..6, 0..1);
                 }
-            } else {
-                stats.missing_tiles = missing_tiles;
+
+                let child_size_px = visible_tile.size_px * 0.5;
+                for (quadrant_x, quadrant_y, tile_draw) in child_draws {
+                    let vertex_start =
+                        batch_vertices.len() as u64 * std::mem::size_of::<TexturedVertex>() as u64;
+                    let vertices = tile_vertices(
+                        TileQuad {
+                            screen_x_px: visible_tile.screen_x_px
+                                + quadrant_x as f32 * child_size_px,
+                            screen_y_px: visible_tile.screen_y_px
+                                + quadrant_y as f32 * child_size_px,
+                            size_px: child_size_px,
+                            uv_left: tile_draw.uv_left,
+                            uv_right: tile_draw.uv_right,
+                            uv_top: tile_draw.uv_top,
+                            uv_bottom: tile_draw.uv_bottom,
+                        },
+                        self.config
+                            .as_ref()
+                            .expect("surface configuration should exist"),
+                    );
+                    batch_vertices.extend_from_slice(&vertices);
+                    batch_draws.push((vertex_start, tile_draw.bind_group));
+                }
             }
+
+            stats.missing_tiles = missing_tiles;
+        }
+
+        if !batch_vertices.is_empty() {
+            stats.drawn_tiles = batch_draws.len();
+            self.write_tile_vertices(&batch_vertices);
+            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("osm-map-renderer-tile-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            render_pass.set_pipeline(&self.quad_pipeline);
+
+            for (vertex_start, bind_group) in batch_draws {
+                let vertex_end = vertex_start + (6 * std::mem::size_of::<TexturedVertex>()) as u64;
+                render_pass.set_bind_group(0, &bind_group, &[]);
+                render_pass
+                    .set_vertex_buffer(0, self.tile_vertex_buffer.slice(vertex_start..vertex_end));
+                render_pass.draw(0..6, 0..1);
+            }
+        }
+            }
+            // Vector path — tessellated geometry with per-tile transform uniforms.
+            // No missing-tile/child fallback (MVP): a tile draws only once its
+            // mesh is uploaded. When `vector` is off there are no vector tiles, so
+            // only the clear pass above runs.
+            TileFormat::Vector => {
+                #[cfg(feature = "vector")]
+                self.render_vector(&view, &mut encoder, visible_tiles, stale_tiles, &mut stats);
+            }
+        }
+
+        // Composite the desktop overlay (if any) into the same frame, using the
+        // same encoder + swapchain view, so it lands in the single submit below.
+        // Take/put-back avoids borrowing `self.overlay` while also borrowing
+        // `self.device`/`self.queue`/`self.config`.
+        #[cfg(not(target_os = "android"))]
+        if let Some(mut overlay) = self.overlay.take() {
+            let config = self
+                .config
+                .as_ref()
+                .expect("surface configuration should exist");
+            // Composite egui into a non-sRGB view of the same swapchain texture so
+            // its premultiplied-alpha output isn't gamma-corrected a second time
+            // (configure() whitelisted this view format). The map already drew into
+            // the sRGB `view`; when the surface isn't sRGB the stripped format
+            // equals the surface format, so this degrades to a plain view.
+            let overlay_view = if config.format.is_srgb() {
+                frame.texture.create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(config.format.remove_srgb_suffix()),
+                    ..Default::default()
+                })
+            } else {
+                frame
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default())
+            };
+            overlay.paint(&self.device, &self.queue, &mut encoder, &overlay_view, config);
+            self.overlay = Some(overlay);
         }
 
         self.queue.submit(Some(encoder.finish()));
         frame.present();
         Some(stats)
+    }
+
+    /// Draws the uploaded vector meshes for the current camera. Packs one
+    /// `TileTransform` per drawn tile into the persistent dynamic-offset uniform
+    /// buffer (grown only when the tile count outstrips capacity — no per-frame
+    /// allocation), then issues one indexed draw per mesh chunk. Iterates stale
+    /// tiles then visible tiles to match the raster draw order.
+    #[cfg(feature = "vector")]
+    fn render_vector(
+        &mut self,
+        view: &wgpu::TextureView,
+        encoder: &mut wgpu::CommandEncoder,
+        visible_tiles: Option<&[osm_renderer::VisibleTile]>,
+        stale_tiles: &[osm_renderer::VisibleTile],
+        stats: &mut RenderStats,
+    ) {
+        let Some(config) = self.config.as_ref() else {
+            return;
+        };
+        let width = config.width as f32;
+        let height = config.height as f32;
+
+        // Each transform occupies one dynamic-offset slot, padded to the device's
+        // minimum uniform-buffer offset alignment (typically 256 bytes).
+        let alignment = self
+            .device
+            .limits()
+            .min_uniform_buffer_offset_alignment
+            .max(TILE_TRANSFORM_SIZE as u32) as u64;
+
+        // Collect the tiles that have an uploaded mesh, in draw order, touching
+        // the LRU as we go. `visible` marks the ones that count as drawn.
+        let mut draws: Vec<(TileId, TileTransform, bool)> = Vec::new();
+        let push_tile = |tile: &osm_renderer::VisibleTile, visible: bool| {
+            let transform = TileTransform {
+                scale: [tile.size_px / width * 2.0, -(tile.size_px / height * 2.0)],
+                offset: [
+                    tile.screen_x_px / width * 2.0 - 1.0,
+                    1.0 - tile.screen_y_px / height * 2.0,
+                ],
+            };
+            (tile.id, transform, visible)
+        };
+        for stale_tile in stale_tiles {
+            if self.uploaded_vector_tiles.get_ref_touch(&stale_tile.id).is_some() {
+                draws.push(push_tile(stale_tile, false));
+            }
+        }
+        if let Some(visible_tiles) = visible_tiles {
+            for visible_tile in visible_tiles {
+                if self
+                    .uploaded_vector_tiles
+                    .get_ref_touch(&visible_tile.id)
+                    .is_some()
+                {
+                    draws.push(push_tile(visible_tile, true));
+                }
+            }
+        }
+        if draws.is_empty() {
+            return;
+        }
+
+        // Pack the transforms into the persistent uniform buffer, one aligned
+        // slot each. Grow (recreate) the buffer + bind group only when the drawn
+        // tile count outgrows the current capacity.
+        let stride = alignment as usize;
+        let mut uniform_bytes = vec![0_u8; stride * draws.len()];
+        for (index, (_, transform, _)) in draws.iter().enumerate() {
+            let slot = &[*transform];
+            uniform_bytes[index * stride..index * stride + TILE_TRANSFORM_SIZE as usize]
+                .copy_from_slice(bytes_of(slot));
+        }
+        if uniform_bytes.len() as u64 > self.vector_transform_buffer_capacity_bytes {
+            let capacity = (uniform_bytes.len() as u64).next_power_of_two();
+            self.vector_transform_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("osm-map-renderer-vector-transform-buffer"),
+                size: capacity,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.vector_transform_buffer_capacity_bytes = capacity;
+            self.vector_transform_bind_group = create_vector_transform_bind_group(
+                &self.device,
+                &self.vector_transform_layout,
+                &self.vector_transform_buffer,
+            );
+        }
+        self.queue
+            .write_buffer(&self.vector_transform_buffer, 0, &uniform_bytes);
+
+        let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("osm-map-renderer-vector-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        render_pass.set_pipeline(&self.vector_pipeline);
+
+        let mut drawn = 0_usize;
+        for (index, (tile_id, _, visible)) in draws.iter().enumerate() {
+            let Some(uploaded) = self.uploaded_vector_tiles.entries.get(tile_id) else {
+                continue;
+            };
+            if uploaded.value.chunks.is_empty() {
+                continue;
+            }
+            let offset = (index * stride) as u32;
+            render_pass.set_bind_group(0, &self.vector_transform_bind_group, &[offset]);
+            for chunk in &uploaded.value.chunks {
+                render_pass.set_vertex_buffer(0, chunk.vertex_buffer.slice(..));
+                render_pass
+                    .set_index_buffer(chunk.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                render_pass.draw_indexed(0..chunk.index_count, 0, 0..1);
+            }
+            drawn += 1;
+            if *visible {
+                stats.drawn_visible_tile_ids.push(*tile_id);
+            }
+        }
+        stats.drawn_tiles = drawn;
     }
 
     fn ensure_tile_vertex_buffer_capacity(&mut self, required_bytes: u64) {
@@ -1931,10 +3672,10 @@ impl GpuSurface {
             .write_buffer(&self.tile_vertex_buffer, 0, vertex_bytes);
     }
 
-    fn resolve_tile_draw(&self, tile_id: TileId) -> Option<TileDrawRef<'_>> {
-        if let Some(uploaded_tile) = self.uploaded_tiles.peek(&tile_id) {
-            return Some(TileDrawRef {
-                bind_group: &uploaded_tile.bind_group,
+    fn resolve_tile_draw(&mut self, tile_id: TileId) -> Option<TileDraw> {
+        if let Some(uploaded_tile) = self.uploaded_tiles.get_ref_touch(&tile_id) {
+            return Some(TileDraw {
+                bind_group: uploaded_tile.bind_group.clone(),
                 uv_left: 0.0,
                 uv_right: 1.0,
                 uv_top: 0.0,
@@ -1957,14 +3698,14 @@ impl GpuSurface {
                 y: ancestor.y / 2,
             };
 
-            if let Some(uploaded_tile) = self.uploaded_tiles.peek(&ancestor) {
+            if let Some(uploaded_tile) = self.uploaded_tiles.get_ref_touch(&ancestor) {
                 let factor = scale_divisor as f32;
                 let uv_left = child_offset_x as f32 / factor;
                 let uv_right = (child_offset_x + 1) as f32 / factor;
                 let uv_top = child_offset_y as f32 / factor;
                 let uv_bottom = (child_offset_y + 1) as f32 / factor;
-                return Some(TileDrawRef {
-                    bind_group: &uploaded_tile.bind_group,
+                return Some(TileDraw {
+                    bind_group: uploaded_tile.bind_group.clone(),
                     uv_left,
                     uv_right,
                     uv_top,
@@ -1975,49 +3716,83 @@ impl GpuSurface {
 
         None
     }
+
+    fn resolve_child_tile_draws(&mut self, tile_id: TileId) -> Vec<(u8, u8, TileDraw)> {
+        let Some(child_zoom) = tile_id.z.checked_add(1) else {
+            return Vec::new();
+        };
+        if child_zoom > TileId::MAX_ZOOM {
+            return Vec::new();
+        }
+
+        let mut draws = Vec::with_capacity(4);
+        for quadrant_y in 0_u8..2 {
+            for quadrant_x in 0_u8..2 {
+                let Ok(child) = TileId::new(
+                    child_zoom,
+                    tile_id.x * 2 + u32::from(quadrant_x),
+                    tile_id.y * 2 + u32::from(quadrant_y),
+                ) else {
+                    continue;
+                };
+                if let Some(uploaded_tile) = self.uploaded_tiles.get_ref_touch(&child) {
+                    draws.push((
+                        quadrant_x,
+                        quadrant_y,
+                        TileDraw {
+                            bind_group: uploaded_tile.bind_group.clone(),
+                            uv_left: 0.0,
+                            uv_right: 1.0,
+                            uv_top: 0.0,
+                            uv_bottom: 1.0,
+                        },
+                    ));
+                }
+            }
+        }
+        draws
+    }
 }
 
-fn tile_vertices(
-    screen_x_px: f32,
-    screen_y_px: f32,
-    size_px: f32,
-    uv_left: f32,
-    uv_right: f32,
-    uv_top: f32,
-    uv_bottom: f32,
-    config: &wgpu::SurfaceConfiguration,
-) -> [TexturedVertex; 6] {
+fn tile_intersects_viewport(tile: &osm_renderer::VisibleTile, viewport: RenderViewport) -> bool {
+    tile.screen_x_px + tile.size_px > 0.0
+        && tile.screen_x_px < viewport.width_px as f32
+        && tile.screen_y_px + tile.size_px > 0.0
+        && tile.screen_y_px < viewport.height_px as f32
+}
+
+fn tile_vertices(quad: TileQuad, config: &wgpu::SurfaceConfiguration) -> [TexturedVertex; 6] {
     let width = config.width as f32;
     let height = config.height as f32;
-    let left = screen_x_px / width * 2.0 - 1.0;
-    let right = (screen_x_px + size_px) / width * 2.0 - 1.0;
-    let top = 1.0 - screen_y_px / height * 2.0;
-    let bottom = 1.0 - (screen_y_px + size_px) / height * 2.0;
+    let left = quad.screen_x_px / width * 2.0 - 1.0;
+    let right = (quad.screen_x_px + quad.size_px) / width * 2.0 - 1.0;
+    let top = 1.0 - quad.screen_y_px / height * 2.0;
+    let bottom = 1.0 - (quad.screen_y_px + quad.size_px) / height * 2.0;
 
     [
         TexturedVertex {
             position: [left, bottom],
-            uv: [uv_left, uv_bottom],
+            uv: [quad.uv_left, quad.uv_bottom],
         },
         TexturedVertex {
             position: [right, bottom],
-            uv: [uv_right, uv_bottom],
+            uv: [quad.uv_right, quad.uv_bottom],
         },
         TexturedVertex {
             position: [right, top],
-            uv: [uv_right, uv_top],
+            uv: [quad.uv_right, quad.uv_top],
         },
         TexturedVertex {
             position: [left, bottom],
-            uv: [uv_left, uv_bottom],
+            uv: [quad.uv_left, quad.uv_bottom],
         },
         TexturedVertex {
             position: [right, top],
-            uv: [uv_right, uv_top],
+            uv: [quad.uv_right, quad.uv_top],
         },
         TexturedVertex {
             position: [left, top],
-            uv: [uv_left, uv_top],
+            uv: [quad.uv_left, quad.uv_top],
         },
     ]
 }
@@ -2026,5 +3801,193 @@ fn bytes_of<T>(slice: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice)) }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
 
+    fn tile(z: u32, x: u32, y: u32) -> TileId {
+        TileId::new(z, x, y).unwrap()
+    }
+
+    fn request(id: TileId, generation: u64, priority: f32) -> TileLoadRequest {
+        TileLoadRequest {
+            id,
+            metadata: TileRequestMetadata { generation },
+            lane: TileRequestLane::VisibleCurrentZoom,
+            plan_priority: TilePlanPriority::Visible,
+            priority,
+        }
+    }
+
+    #[test]
+    fn lru_cache_touch_does_not_grow_entries() {
+        let mut cache = SizedLruCache::new(10);
+        let id = tile(4, 8, 8);
+
+        cache.insert(id, "tile", 1);
+        cache.get_ref_touch(&id);
+        cache.get_ref_touch(&id);
+
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.current_size_bytes, 1);
+    }
+
+    #[test]
+    fn lru_cache_evicts_oldest_unprotected_tile() {
+        let mut cache = SizedLruCache::new(2);
+        let old = tile(4, 8, 8);
+        let protected = tile(4, 9, 8);
+        let recent = tile(4, 10, 8);
+
+        cache.insert(old, "old", 1);
+        cache.insert(protected, "protected", 1);
+        cache.insert(recent, "recent", 1);
+        cache.get_ref_touch(&recent);
+
+        assert_eq!(cache.evict_one(&HashSet::from([protected])), Some(old));
+        assert!(!cache.contains_key(&old));
+        assert!(cache.contains_key(&protected));
+        assert!(cache.contains_key(&recent));
+    }
+
+    #[test]
+    fn remember_drawn_tiles_keeps_recent_partial_history() {
+        let (tx, _rx) = mpsc::channel();
+        let mut worker = RendererWorker::new(
+            RenderState::new(),
+            tx,
+            TileFormat::Raster,
+            Arc::new(Mutex::new(TelemetrySnapshot::default())),
+            PipelineTelemetry::new(),
+        );
+        worker.last_stable_tile_ids = vec![tile(4, 9, 8), tile(4, 10, 8)];
+
+        worker.remember_drawn_tiles(&[tile(4, 8, 8), tile(4, 9, 8)]);
+
+        assert_eq!(
+            worker.last_stable_tile_ids,
+            vec![tile(4, 8, 8), tile(4, 9, 8), tile(4, 10, 8)]
+        );
+    }
+
+    #[test]
+    fn remember_drawn_tiles_limits_recent_history() {
+        let (tx, _rx) = mpsc::channel();
+        let mut worker = RendererWorker::new(
+            RenderState::new(),
+            tx,
+            TileFormat::Raster,
+            Arc::new(Mutex::new(TelemetrySnapshot::default())),
+            PipelineTelemetry::new(),
+        );
+        let ids = (0..64).map(|x| tile(6, x, 20)).collect::<Vec<_>>();
+
+        worker.remember_drawn_tiles(&ids);
+
+        assert_eq!(worker.last_stable_tile_ids.len(), RECENT_TILE_HISTORY_LIMIT);
+        assert_eq!(worker.last_stable_tile_ids[0], ids[0]);
+    }
+
+    #[test]
+    fn zoom_change_clears_stale_tile_history() {
+        let (tx, _rx) = mpsc::channel();
+        let mut worker = RendererWorker::new(
+            RenderState::new(),
+            tx,
+            TileFormat::Raster,
+            Arc::new(Mutex::new(TelemetrySnapshot::default())),
+            PipelineTelemetry::new(),
+        );
+        worker.last_visible_zoom = Some(4);
+        worker.last_stable_tile_ids = vec![tile(4, 8, 8)];
+        let visible_tiles = [osm_renderer::VisibleTile {
+            id: tile(5, 16, 16),
+            screen_x_px: 0.0,
+            screen_y_px: 0.0,
+            size_px: 256.0,
+        }];
+
+        worker.evict_far_zoom_layers(&visible_tiles);
+
+        assert!(worker.last_stable_tile_ids.is_empty());
+    }
+
+    #[test]
+    fn stale_tiles_skip_current_visible_ids() {
+        let (tx, _rx) = mpsc::channel();
+        let mut state = RenderState::new();
+        state
+            .set_viewport(RenderViewport::new(512, 512, 1.0).unwrap())
+            .unwrap();
+        state
+            .set_camera(MapCamera::new(0.0, 0.0, 4.0).unwrap())
+            .unwrap();
+        let mut worker = RendererWorker::new(
+            state,
+            tx,
+            TileFormat::Raster,
+            Arc::new(Mutex::new(TelemetrySnapshot::default())),
+            PipelineTelemetry::new(),
+        );
+        let visible = tile(4, 8, 8);
+        worker.last_stable_tile_ids = vec![visible];
+
+        let stale_tiles = worker.stale_tiles_for_current_camera(&HashSet::from([visible]));
+
+        assert!(stale_tiles.is_empty());
+    }
+
+    #[test]
+    fn active_tile_keeps_newer_queued_request_for_later() {
+        let id = tile(4, 8, 8);
+        let mut scheduler = TileRequestScheduler::new();
+        let mut active_fetches = HashSet::new();
+
+        scheduler.retain_plan(1, 4, HashSet::from([id]));
+        scheduler.queue(request(id, 1, 4_000.0));
+        let first = scheduler.pop_next(&active_fetches).unwrap();
+        active_fetches.insert(first.id);
+
+        scheduler.retain_plan(2, 4, HashSet::from([id]));
+        scheduler.queue(request(id, 2, 5_000.0));
+        assert!(scheduler.pop_next(&active_fetches).is_none());
+
+        active_fetches.remove(&id);
+        scheduler.requeue_best_for_tile(id);
+
+        assert_eq!(
+            scheduler
+                .pop_next(&active_fetches)
+                .unwrap()
+                .metadata
+                .generation,
+            2
+        );
+    }
+
+    #[test]
+    fn late_tile_is_kept_when_it_still_intersects_current_viewport() {
+        let (tx, _rx) = mpsc::channel();
+        let mut state = RenderState::new();
+        state
+            .set_viewport(RenderViewport::new(512, 512, 1.0).unwrap())
+            .unwrap();
+        state
+            .set_camera(MapCamera::new(0.0, 0.0, 4.25).unwrap())
+            .unwrap();
+        let worker = RendererWorker::new(
+            state,
+            tx,
+            TileFormat::Raster,
+            Arc::new(Mutex::new(TelemetrySnapshot::default())),
+            PipelineTelemetry::new(),
+        );
+
+        assert!(worker.should_keep_late_tile(tile(3, 4, 4)));
+        assert!(!worker.should_keep_late_tile(tile(8, 0, 0)));
+    }
+}
+
+// JNI entry points are Android-only FFI; excluded from the desktop GPU core.
+#[cfg(target_os = "android")]
 mod jni_bridge;

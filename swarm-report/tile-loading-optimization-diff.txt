@@ -1,0 +1,1436 @@
+diff --git a/crates/osm-loader/src/source.rs b/crates/osm-loader/src/source.rs
+index ab4f638..9df8d14 100644
+--- a/crates/osm-loader/src/source.rs
++++ b/crates/osm-loader/src/source.rs
+@@ -1,9 +1,9 @@
+ use async_trait::async_trait;
+ use reqwest::header::{ACCEPT, HeaderValue};
+ use std::collections::HashMap;
+-use std::sync::Arc;
++use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+-use tokio::sync::{Mutex, Notify, futures::OwnedNotified};
++use tokio::sync::{Notify, futures::OwnedNotified};
+ 
+ use crate::{FileTileCache, TileError, TileFormat, TileId};
+ 
+@@ -126,9 +126,14 @@ where
+         }
+ 
+         loop {
+-            let load_state = self.begin_tile_load(id).await;
++            let load_state = self.begin_tile_load(id);
+             match load_state {
+-                TileLoadState::Leader(notify) => {
++                // `_guard` cleans up the in-flight entry on Drop, so cancel-safety
++                // holds: whether this branch returns normally OR the future is
++                // dropped/aborted mid-flight, the entry is removed and followers
++                // are woken. (A manual finish call would be skipped on abort,
++                // leaking the entry and hanging every later load of this tile.)
++                TileLoadState::Leader(_guard) => {
+                     let result = async {
+                         if let Some(bytes) = self.cache.get(id).await? {
+                             return Ok(bytes);
+@@ -141,7 +146,6 @@ where
+                     }
+                     .await;
+ 
+-                    self.finish_tile_load(id, notify).await;
+                     return result;
+                 }
+                 TileLoadState::Follower(notified) => {
+@@ -156,25 +160,48 @@ where
+ }
+ 
+ enum TileLoadState {
+-    Leader(Arc<Notify>),
++    Leader(LeaderGuard),
+     Follower(OwnedNotified),
+ }
+ 
++/// RAII cleanup for the in-flight coalescing entry held by a Leader load.
++///
++/// `Drop` runs synchronously on both normal completion and abort/drop of the
++/// Leader future, removing the map entry and waking any followers. This is what
++/// makes coalescing cancel-safe: without it, an aborted Leader would leak its
++/// `in_flight` entry and never call `notify_waiters()`, so every later load of
++/// the same tile would become a follower waiting on a notification that never
++/// fires.
++struct LeaderGuard {
++    in_flight: Arc<Mutex<HashMap<TileId, Arc<Notify>>>>,
++    id: TileId,
++    notify: Arc<Notify>,
++}
++
++impl Drop for LeaderGuard {
++    fn drop(&mut self) {
++        // Tiny critical section (a single map removal), no await under the lock.
++        if let Ok(mut in_flight) = self.in_flight.lock() {
++            in_flight.remove(&self.id);
++        }
++        self.notify.notify_waiters();
++    }
++}
++
+ impl<S> CachedTileSource<S> {
+-    async fn begin_tile_load(&self, id: TileId) -> TileLoadState {
+-        let mut in_flight = self.in_flight.lock().await;
++    fn begin_tile_load(&self, id: TileId) -> TileLoadState {
++        let mut in_flight = self.in_flight.lock().expect("in_flight mutex poisoned");
+         if let Some(notify) = in_flight.get(&id) {
+             return TileLoadState::Follower(notify.clone().notified_owned());
+         }
+ 
+         let notify = Arc::new(Notify::new());
+         in_flight.insert(id, notify.clone());
+-        TileLoadState::Leader(notify)
+-    }
+-
+-    async fn finish_tile_load(&self, id: TileId, notify: Arc<Notify>) {
+-        self.in_flight.lock().await.remove(&id);
+-        notify.notify_waiters();
++        TileLoadState::Leader(LeaderGuard {
++            in_flight: self.in_flight.clone(),
++            id,
++            notify,
++        })
+     }
+ }
+ 
+@@ -220,6 +247,24 @@ mod tests {
+         }
+     }
+ 
++    #[derive(Debug)]
++    struct AsyncSlowCountingTileSource {
++        calls: Arc<AtomicUsize>,
++        bytes: Vec<u8>,
++        delay: Duration,
++    }
++
++    #[async_trait]
++    impl TileSource for AsyncSlowCountingTileSource {
++        async fn load_tile(&self, _id: TileId) -> Result<Vec<u8>, TileError> {
++            self.calls.fetch_add(1, Ordering::SeqCst);
++            // Async sleep (not thread::sleep) so an aborted leader is dropped
++            // while parked at this await point, exercising cancel-safety.
++            tokio::time::sleep(self.delay).await;
++            Ok(self.bytes.clone())
++        }
++    }
++
+     fn temp_cache_dir(name: &str) -> PathBuf {
+         std::env::temp_dir().join(format!("osm-tile-engine-{}-{}", name, std::process::id()))
+     }
+@@ -325,4 +370,51 @@ mod tests {
+ 
+         let _ = fs::remove_dir_all(&root).await;
+     }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++    async fn cached_source_recovers_after_leader_abort() {
++        let root = temp_cache_dir("leader-abort");
++        let _ = fs::remove_dir_all(&root).await;
++
++        let calls = Arc::new(AtomicUsize::new(0));
++        let source = AsyncSlowCountingTileSource {
++            calls: calls.clone(),
++            bytes: b"downloaded once".to_vec(),
++            delay: Duration::from_millis(300),
++        };
++        let cache = FileTileCache::new(&root);
++        let cached_source = Arc::new(CachedTileSource::new(source, cache));
++        let id = TileId::new(6, 10, 11).unwrap();
++
++        // A leader begins the (slow) load and registers the in-flight entry.
++        let leader = {
++            let cached_source = cached_source.clone();
++            tokio::spawn(async move { cached_source.load_tile(id).await })
++        };
++
++        // Wait until the leader has actually entered the source load (in-flight).
++        let started = std::time::Instant::now();
++        while calls.load(Ordering::SeqCst) == 0 {
++            assert!(
++                started.elapsed() < Duration::from_secs(2),
++                "leader never entered the source load"
++            );
++            tokio::time::sleep(Duration::from_millis(5)).await;
++        }
++
++        // Abort the leader mid-flight: its future is dropped at the sleep await.
++        leader.abort();
++        assert!(leader.await.unwrap_err().is_cancelled());
++
++        // A fresh load of the SAME tile must NOT hang (the aborted leader's
++        // in-flight entry must have been cleaned up) and must re-invoke source.
++        let bytes = tokio::time::timeout(Duration::from_secs(5), cached_source.load_tile(id))
++            .await
++            .expect("fresh load hung after leader abort — in-flight entry leaked")
++            .expect("fresh load failed");
++        assert_eq!(bytes, b"downloaded once".to_vec());
++        assert_eq!(calls.load(Ordering::SeqCst), 2);
++
++        let _ = fs::remove_dir_all(&root).await;
++    }
+ }
+diff --git a/crates/osm-renderer/src/tile_plan.rs b/crates/osm-renderer/src/tile_plan.rs
+index 6a55a35..d69150d 100644
+--- a/crates/osm-renderer/src/tile_plan.rs
++++ b/crates/osm-renderer/src/tile_plan.rs
+@@ -4,6 +4,12 @@ use osm_core::{MAX_ZOOM, TileId, tile_count_per_axis};
+ 
+ use crate::VisibleTile;
+ 
++// Previously `parent_fallback_levels` defaulted to `MAX_ZOOM` (30), so the plan
++// grew with absolute zoom (each visible tile added up to z ancestors). Clamped
++// to a few levels: keeps a handful of blurry parent tiles as fallback while
++// children load, without the plan ballooning at high zoom.
++const PARENT_FALLBACK_LEVELS: u32 = 4;
++
+ #[derive(Debug, Clone, Copy, PartialEq)]
+ pub struct TilePlanOptions {
+     pub moving: bool,
+@@ -16,6 +22,11 @@ pub struct TilePlanOptions {
+     pub look_ahead_min_speed_tiles_per_sec: f64,
+     pub look_ahead_max_depth_tiles: u32,
+     pub look_ahead_half_width_tiles: i64,
++    /// Optional hard cap on the total number of planned tiles. `None` leaves the
++    /// plan unbounded (default). When set, the plan is truncated to this many
++    /// tiles after the priority sort, so the plan can be kept within the RAM tile
++    /// cache's capacity — see the truncation site in `plan_tile_loads`.
++    pub max_plan_tiles: Option<usize>,
+ }
+ 
+ impl Default for TilePlanOptions {
+@@ -23,7 +34,7 @@ impl Default for TilePlanOptions {
+         Self {
+             moving: false,
+             velocity_tiles_per_sec: (0.0, 0.0),
+-            parent_fallback_levels: MAX_ZOOM,
++            parent_fallback_levels: PARENT_FALLBACK_LEVELS,
+             offscreen_buffer_multiplier: 1.5,
+             idle_child_prefetch_levels: 1,
+             zoom_fraction: 0.0,
+@@ -31,6 +42,7 @@ impl Default for TilePlanOptions {
+             look_ahead_min_speed_tiles_per_sec: 0.25,
+             look_ahead_max_depth_tiles: 3,
+             look_ahead_half_width_tiles: 1,
++            max_plan_tiles: None,
+         }
+     }
+ }
+@@ -107,6 +119,16 @@ pub fn plan_tile_loads(visible_tiles: &[VisibleTile], options: TilePlanOptions)
+             .then_with(|| left.id.x.cmp(&right.id.x))
+     });
+ 
++    // Cap the plan so it fits the RAM tile cache. The vec is sorted by ascending
++    // priority value (Visible=0 .. Child=4), so truncation drops the lowest
++    // priority tiles first (Child, then Periphery, ...) and always keeps Visible
++    // + Fallback. Without this cap a high-zoom plan can exceed the cache; the
++    // eviction path is then forced to evict tiles still in the plan, and the
++    // pipeline thrashes re-fetching them (fetch→evict treadmill).
++    if let Some(cap) = options.max_plan_tiles {
++        tiles.truncate(cap);
++    }
++
+     TileLoadPlan { tiles }
+ }
+ 
+@@ -488,6 +510,46 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn planner_truncates_to_cap_dropping_lowest_priority_first() {
++        let visible_tile = tile(4, 8, 8);
++        let untruncated = plan_tile_loads(&[visible(visible_tile)], TilePlanOptions::default());
++        let cap = 10;
++        // The cap must actually bite for the test to mean anything.
++        assert!(untruncated.tiles().len() > cap);
++
++        let plan = plan_tile_loads(
++            &[visible(visible_tile)],
++            TilePlanOptions {
++                max_plan_tiles: Some(cap),
++                ..TilePlanOptions::default()
++            },
++        );
++
++        assert_eq!(plan.tiles().len(), cap);
++        // Visible + all parent fallbacks are the highest priority, so they must
++        // survive truncation.
++        assert_eq!(
++            plan.priority_for(visible_tile),
++            Some(TilePlanPriority::Visible)
++        );
++        for parent in [tile(3, 4, 4), tile(2, 2, 2), tile(1, 1, 1), tile(0, 0, 0)] {
++            assert_eq!(plan.priority_for(parent), Some(TilePlanPriority::Fallback));
++        }
++        // The dropped tiles are the lowest priority: children (present untruncated)
++        // are gone, and no Child-priority tile survives.
++        assert_eq!(
++            untruncated.priority_for(tile(5, 16, 16)),
++            Some(TilePlanPriority::Child)
++        );
++        assert_eq!(plan.priority_for(tile(5, 16, 16)), None);
++        assert!(
++            plan.tiles()
++                .iter()
++                .all(|planned| planned.priority != TilePlanPriority::Child)
++        );
++    }
++
+     #[test]
+     fn planner_wraps_x_and_clamps_y_at_edges() {
+         let plan = plan_tile_loads(
+diff --git a/crates/osm-tile-engine/examples/desktop.rs b/crates/osm-tile-engine/examples/desktop.rs
+index 5e10ab6..6a0d453 100644
+--- a/crates/osm-tile-engine/examples/desktop.rs
++++ b/crates/osm-tile-engine/examples/desktop.rs
+@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
+ use egui_wgpu::wgpu;
+ use osm_tile_engine::MapCamera;
+ use osm_tile_engine::android_renderer::{
+-    AndroidMapRenderer, FrameOverlay, TelemetrySnapshot, TileFormat,
++    AndroidMapRenderer, FrameOverlay, TelemetrySnapshot, TileEvent, TileFormat, TilePipelineStage,
+ };
+ use winit::application::ApplicationHandler;
+ use winit::dpi::{LogicalSize, PhysicalPosition};
+@@ -342,6 +342,7 @@ impl DesktopMap {
+                 // Scroll so the grouped sections still fit smaller windows.
+                 egui::ScrollArea::vertical().show(ui, |ui| {
+                     self.performance_section(ui, &stats);
++                    self.pipeline_section(ui, &stats);
+                     self.navigation_section(ui);
+                     self.simulation_section(ui);
+                     self.cache_section(ui, &stats);
+@@ -385,6 +386,53 @@ impl DesktopMap {
+             });
+     }
+ 
++    // Pipeline telemetry: current zoom, per-stage counts, and a scrolling log of
++    // the loader's recent tile stage transitions (Phase B). Everything is read
++    // from the `TelemetrySnapshot` — no extra cross-thread channels.
++    fn pipeline_section(&mut self, ui: &mut egui::Ui, stats: &TelemetrySnapshot) {
++        egui::CollapsingHeader::new("Pipeline")
++            .default_open(true)
++            .show(ui, |ui| {
++                ui.label(format!("Zoom: {:.2} (z{})", stats.zoom, stats.zoom_level));
++                ui.separator();
++                ui.horizontal_wrapped(|ui| {
++                    ui.label(format!("queued: {}", stats.queued));
++                    ui.label("/");
++                    ui.label(format!("fetching: {}", stats.fetching));
++                    ui.label("/");
++                    ui.label(format!("decoding: {}", stats.decode_queue));
++                    ui.label("/");
++                    ui.label(format!("loaded: {}", stats.loaded));
++                });
++                ui.horizontal_wrapped(|ui| {
++                    ui.label(format!("plan: {} / cap: {}", stats.plan_size, stats.plan_cap));
++                    ui.label("/");
++                    // Treadmill canary: red whenever protected-plan tiles are
++                    // being evicted from the RAM cache (should stay 0).
++                    if stats.protected_evictions > 0 {
++                        ui.colored_label(
++                            egui::Color32::from_rgb(0xf4, 0x43, 0x36),
++                            format!("protected evict: {}", stats.protected_evictions),
++                        );
++                    } else {
++                        ui.label(format!("protected evict: {}", stats.protected_evictions));
++                    }
++                });
++                ui.separator();
++                ui.label(format!("recent events ({})", stats.recent_tile_events.len()));
++                // Newest at the bottom; stick there so the latest transitions
++                // stay in view as the log fills.
++                egui::ScrollArea::vertical()
++                    .max_height(160.0)
++                    .stick_to_bottom(true)
++                    .show(ui, |ui| {
++                        for event in &stats.recent_tile_events {
++                            pipeline_event_row(ui, event);
++                        }
++                    });
++            });
++    }
++
+     fn navigation_section(&mut self, ui: &mut egui::Ui) {
+         egui::CollapsingHeader::new("Navigation")
+             .default_open(true)
+@@ -502,6 +550,30 @@ fn push_capped(buffer: &mut VecDeque<f32>, value: f32) {
+     buffer.push_back(value);
+ }
+ 
++// One row of the pipeline event log: `z/x/y  STAGE  +Nms`, monospace, with the
++// stage token colored (Loaded=green, Failed=red, Cancelled/Queued=gray,
++// Fetching/Decoding=theme default).
++fn pipeline_event_row(ui: &mut egui::Ui, event: &TileEvent) {
++    let (label, color) = match event.stage {
++        TilePipelineStage::Queued => ("QUEUED", Some(egui::Color32::GRAY)),
++        TilePipelineStage::Fetching => ("FETCHING", None),
++        TilePipelineStage::Decoding => ("DECODING", None),
++        TilePipelineStage::Loaded => ("LOADED", Some(egui::Color32::from_rgb(0x4c, 0xaf, 0x50))),
++        TilePipelineStage::Cancelled => ("CANCELLED", Some(egui::Color32::GRAY)),
++        TilePipelineStage::Failed => ("FAILED", Some(egui::Color32::from_rgb(0xf4, 0x43, 0x36))),
++    };
++    ui.horizontal(|ui| {
++        ui.spacing_mut().item_spacing.x = 6.0;
++        ui.monospace(format!("{}/{}/{}", event.id.z, event.id.x, event.id.y));
++        let mut stage = egui::RichText::new(label).monospace();
++        if let Some(color) = color {
++            stage = stage.color(color);
++        }
++        ui.label(stage);
++        ui.monospace(format!("+{}ms", event.latency_ms));
++    });
++}
++
+ // FPS color band: green healthy (>=50), yellow marginal (25..50), red (<25).
+ fn fps_color(fps: f32) -> egui::Color32 {
+     if fps >= 50.0 {
+diff --git a/crates/osm-tile-engine/src/android_renderer.rs b/crates/osm-tile-engine/src/android_renderer.rs
+index 8805ee9..8e0a663 100644
+--- a/crates/osm-tile-engine/src/android_renderer.rs
++++ b/crates/osm-tile-engine/src/android_renderer.rs
+@@ -1,11 +1,11 @@
+-use std::collections::{HashMap, HashSet};
++use std::collections::{HashMap, HashSet, VecDeque};
+ // Android FFI-only C types (log write + ANativeWindow); unused off-Android.
+ #[cfg(target_os = "android")]
+ use std::ffi::{CString, c_char, c_int, c_void};
+ use std::path::PathBuf;
+ #[cfg(target_os = "android")]
+ use std::ptr::NonNull;
+-use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+ use std::sync::{Arc, Mutex};
+ use std::thread::{self, JoinHandle};
+@@ -28,7 +28,9 @@ use jni::sys::{jboolean, jdouble, jfloat, jint, jlong};
+ // Off-Android the desktop surface is built from any raw-window-handle provider.
+ #[cfg(not(target_os = "android"))]
+ use wgpu::rwh::{HasDisplayHandle, HasWindowHandle};
+-use osm_core::TileId;
++// Re-exported so the out-of-crate desktop harness can name tile ids in the HUD
++// pipeline event log without depending on `osm-core` directly.
++pub use osm_core::TileId;
+ use osm_loader::content::{RasterDecoder, RasterTile};
+ use osm_loader::{
+     CachedTileSource, FileTileCache, HttpTileSource, TileContent, TileDecoder, TileSource,
+@@ -164,6 +166,10 @@ struct TileTelemetry {
+     decoded_hit: u64,
+     decoded_miss: u64,
+     decoded_evictions: u64,
++    // Tiles evicted from the RAM cache while still in the protected plan (the
++    // `evict_one` protected fallback fired). Canary for the fetch→evict
++    // treadmill: must stay 0 in steady state now that the plan is capped.
++    protected_evictions: u64,
+     gpu_hit: u64,
+     gpu_miss: u64,
+     gpu_evictions: u64,
+@@ -242,6 +248,83 @@ fn avg_ms(total_ns: u128, count: u64) -> f64 {
+     }
+ }
+ 
++/// Cap for the loader's recent-tile-event ring buffer (see [`PipelineTelemetry`])
++/// and the copy carried in each [`TelemetrySnapshot`].
++const TILE_EVENT_RING_CAP: usize = 64;
++
++/// Stage a tile occupies as it moves through the loader pipeline. Surfaced in
++/// [`TelemetrySnapshot::recent_tile_events`] for the HUD event log.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum TilePipelineStage {
++    Queued,
++    Fetching,
++    Decoding,
++    Loaded,
++    Cancelled,
++    Failed,
++}
++
++/// A single tile pipeline stage-transition, recorded by the loader thread and
++/// sampled into each [`TelemetrySnapshot`] for the HUD event log. `latency_ms` is
++/// the elapsed time for the stage just entered where meaningful (fetch/decode
++/// duration), else 0. `generation` is the plan generation the tile belongs to.
++#[derive(Debug, Clone, Copy)]
++pub struct TileEvent {
++    pub id: TileId,
++    pub stage: TilePipelineStage,
++    pub latency_ms: u32,
++    pub generation: u64,
++}
++
++/// Cross-thread pipeline telemetry: live per-stage counts plus a bounded ring of
++/// recent stage-transition events. Written by the tile-loader thread (and the
++/// decode pool for `decode_queue`), sampled by the renderer worker into each
++/// `TelemetrySnapshot`. Mirrors the `latency_ms` `Arc<Atomic*>` sharing pattern —
++/// cheap atomics for the loop's hot path, a short mutex-guarded ring for events.
++#[derive(Clone)]
++struct PipelineTelemetry {
++    queued: Arc<AtomicUsize>,
++    fetching: Arc<AtomicUsize>,
++    decode_queue: Arc<AtomicUsize>,
++    events: Arc<Mutex<VecDeque<TileEvent>>>,
++}
++
++impl PipelineTelemetry {
++    fn new() -> Self {
++        Self {
++            queued: Arc::new(AtomicUsize::new(0)),
++            fetching: Arc::new(AtomicUsize::new(0)),
++            decode_queue: Arc::new(AtomicUsize::new(0)),
++            events: Arc::new(Mutex::new(VecDeque::with_capacity(TILE_EVENT_RING_CAP))),
++        }
++    }
++
++    /// Record a stage transition; drops the oldest event past the ring cap.
++    /// Called only from the loader thread, so the lock is never contended long.
++    fn push_event(&self, id: TileId, stage: TilePipelineStage, latency_ms: u32, generation: u64) {
++        if let Ok(mut events) = self.events.lock() {
++            if events.len() == TILE_EVENT_RING_CAP {
++                events.pop_front();
++            }
++            events.push_back(TileEvent {
++                id,
++                stage,
++                latency_ms,
++                generation,
++            });
++        }
++    }
++
++    /// Copy the ring into an owned `Vec` (newest last) so the render/main thread
++    /// reads a plain value without holding the loader's lock.
++    fn snapshot_events(&self) -> Vec<TileEvent> {
++        self.events
++            .lock()
++            .map(|events| events.iter().copied().collect())
++            .unwrap_or_default()
++    }
++}
++
+ /// Immutable, cheap-to-clone snapshot of the renderer's per-frame telemetry,
+ /// published once per frame into a shared `Arc<Mutex<..>>` for an out-of-crate
+ /// HUD/overlay to read (see [`AndroidMapRenderer::latest_stats`]). Kept free of
+@@ -272,6 +355,28 @@ pub struct TelemetrySnapshot {
+     pub ram_cache_entries: usize,
+     pub gpu_cache_bytes: usize,
+     pub gpu_cache_entries: usize,
++    /// Current camera zoom (fractional) and the integer tile-zoom the plan
++    /// fetches at, read from the live camera by the renderer worker.
++    pub zoom: f32,
++    pub zoom_level: u32,
++    /// Live per-pipeline-stage counts. `queued`/`fetching`/`decode_queue` are
++    /// sampled from the tile-loader thread; `loaded` is the RAM-LRU entry count.
++    pub queued: usize,
++    pub fetching: usize,
++    pub decode_queue: usize,
++    pub loaded: usize,
++    /// Size of the tile plan built this frame and the cap it was truncated to.
++    /// `plan_size` should sit below `plan_cap`; when they touch, prefetch tiers
++    /// are being dropped to keep the plan within the RAM cache.
++    pub plan_size: usize,
++    pub plan_cap: usize,
++    /// Cumulative count of protected-plan tiles evicted from the RAM cache — the
++    /// treadmill canary (see `TileTelemetry::protected_evictions`). Steady-state 0.
++    pub protected_evictions: u64,
++    /// Owned copy of the loader's recent tile stage-transition events (newest
++    /// last, capped at `TILE_EVENT_RING_CAP`), cloned out of the shared ring so
++    /// the HUD never holds the loader's lock.
++    pub recent_tile_events: Vec<TileEvent>,
+ }
+ 
+ #[derive(Debug)]
+@@ -550,9 +655,13 @@ impl AndroidMapRenderer {
+         let (tile_requests, tile_request_receiver) = mpsc::channel();
+         let stats = Arc::new(Mutex::new(TelemetrySnapshot::default()));
+         let latency_ms = Arc::new(AtomicU64::new(0));
++        // Shared pipeline telemetry: loader writes stage counts + events, worker
++        // samples them into each snapshot (same Arc-sharing model as latency_ms).
++        let pipeline_telemetry = PipelineTelemetry::new();
+         let tile_loader_commands = commands.clone();
+         let tile_loader_source = source.clone();
+         let tile_loader_latency = latency_ms.clone();
++        let tile_loader_pipeline = pipeline_telemetry.clone();
+         let tile_loader = thread::Builder::new()
+             .name("osm-map-tile-loader".to_owned())
+             .spawn(move || {
+@@ -563,6 +672,7 @@ impl AndroidMapRenderer {
+                     tile_request_receiver,
+                     decoder,
+                     tile_loader_latency,
++                    tile_loader_pipeline,
+                 )
+             })
+             .map_err(|error| {
+@@ -572,11 +682,19 @@ impl AndroidMapRenderer {
+             })?;
+         let worker_tile_requests = tile_requests.clone();
+         let worker_stats = stats.clone();
++        let worker_pipeline = pipeline_telemetry.clone();
+         let worker = thread::Builder::new()
+             .name("osm-map-renderer".to_owned())
+             .spawn(move || {
+                 log_info("renderer worker thread started");
+-                RendererWorker::new(state, worker_tile_requests, format, worker_stats).run(receiver)
++                RendererWorker::new(
++                    state,
++                    worker_tile_requests,
++                    format,
++                    worker_stats,
++                    worker_pipeline,
++                )
++                .run(receiver)
+             })
+             .map_err(|error| {
+                 let message = error.to_string();
+@@ -1027,6 +1145,10 @@ struct RendererWorker {
+     telemetry: TileTelemetry,
+     cache_limits: TileCacheLimits,
+     last_visible_zoom: Option<u32>,
++    // Plan size / cap from the most recent `build_tile_request_plan`, published
++    // into each telemetry snapshot for the HUD.
++    last_plan_size: usize,
++    last_plan_cap: usize,
+     protected_tile_ids: HashSet<TileId>,
+     last_stable_tile_ids: Vec<TileId>,
+     pending_camera: Option<MapCamera>,
+@@ -1034,6 +1156,9 @@ struct RendererWorker {
+     render_in_flight: bool,
+     // Shared, last-writer-wins telemetry snapshot published once per frame.
+     stats: Arc<Mutex<TelemetrySnapshot>>,
++    // Cross-thread pipeline telemetry written by the tile-loader thread; sampled
++    // into each `TelemetrySnapshot` in `write_stats_snapshot`.
++    pipeline: PipelineTelemetry,
+     // Prefetch gate; when false only current-visible tiles are requested/uploaded.
+     // Never toggled on Android (default stays `true` → identical behavior).
+     prefetch_enabled: bool,
+@@ -1109,12 +1234,21 @@ struct GpuSurface {
+     _surface_source: SurfaceSource,
+ }
+ 
++// Representative size of a decoded-RGBA 256px raster tile (256*256*4 bytes).
++// Used as the per-tile estimate for RAM-cache capacity before the cache is warm.
++const RASTER_TILE_APPROX_BYTES: usize = 256 * 256 * 4;
++
++// Minimum plan cap: guarantees room for visible tiles + parent fallbacks even if
++// the estimated cache capacity is tiny (e.g. a very small cache or cold start).
++const PLAN_TILE_FLOOR: usize = 64;
++
+ impl RendererWorker {
+     fn new(
+         state: RenderState,
+         tile_requests: Sender<TileLoaderRequest>,
+         format: TileFormat,
+         stats: Arc<Mutex<TelemetrySnapshot>>,
++        pipeline: PipelineTelemetry,
+     ) -> Self {
+         Self {
+             state,
+@@ -1142,12 +1276,15 @@ impl RendererWorker {
+             telemetry: TileTelemetry::default(),
+             cache_limits: TileCacheLimits::default(),
+             last_visible_zoom: None,
++            last_plan_size: 0,
++            last_plan_cap: 0,
+             protected_tile_ids: HashSet::new(),
+             last_stable_tile_ids: Vec::new(),
+             pending_camera: None,
+             needs_render: false,
+             render_in_flight: false,
+             stats,
++            pipeline,
+             prefetch_enabled: true,
+             #[cfg(not(target_os = "android"))]
+             pending_overlay: None,
+@@ -1401,6 +1538,20 @@ impl RendererWorker {
+             return;
+         };
+ 
++        // The HUD re-sends the camera every frame (~60Hz) even when the view is
++        // stationary. A redundant, unchanged camera must not force a new request
++        // generation: each bump re-plans and re-emits still-pending prefetch tile
++        // loads (see should_refresh_pending_tile), so applying identical cameras
++        // would keep the fetch pipeline churning forever with the map at rest.
++        // Skip all planning/motion side effects when nothing changed — the
++        // per-frame HUD render still runs (render_if_due calls render_frame after
++        // this, and the SetCamera command already marked the frame as due), so
++        // telemetry keeps refreshing while idle. Velocity/motion hints are updated
++        // only past this guard so a redundant send never registers as movement.
++        if camera == self.state.camera() {
++            return;
++        }
++
+         self.update_camera_velocity_hint(camera);
+         match self.state.set_camera(camera) {
+             Ok(()) => {
+@@ -1520,6 +1671,11 @@ impl RendererWorker {
+             .map(|gpu| gpu.active_cache_usage(self.format))
+             .unwrap_or((0, 0));
+ 
++        // Pipeline telemetry: zoom from the live camera; stage counts/events from
++        // the shared tile-loader telemetry (owned copy of the event ring).
++        let camera = self.state.camera();
++        let recent_tile_events = self.pipeline.snapshot_events();
++
+         let snapshot = TelemetrySnapshot {
+             fps,
+             avg_frame_ms: frame_ms,
+@@ -1538,6 +1694,16 @@ impl RendererWorker {
+             ram_cache_entries: self.loaded_tiles.entries.len(),
+             gpu_cache_bytes,
+             gpu_cache_entries,
++            zoom: camera.zoom as f32,
++            zoom_level: camera.lower_tile_zoom(),
++            queued: self.pipeline.queued.load(Ordering::Relaxed),
++            fetching: self.pipeline.fetching.load(Ordering::Relaxed),
++            decode_queue: self.pipeline.decode_queue.load(Ordering::Relaxed),
++            loaded: self.loaded_tiles.entries.len(),
++            plan_size: self.last_plan_size,
++            plan_cap: self.last_plan_cap,
++            protected_evictions: self.telemetry.protected_evictions,
++            recent_tile_events,
+         };
+ 
+         if let Ok(mut guard) = self.stats.lock() {
+@@ -1741,16 +1907,38 @@ impl RendererWorker {
+         self.camera_motion.last_update = Some(now);
+     }
+ 
+-    fn build_tile_request_plan(&self, visible_tiles: &[osm_renderer::VisibleTile]) -> TileLoadPlan {
+-        plan_tile_loads(
++    /// Estimates how many tiles the RAM LRU can hold. Prefers a measured average
++    /// tile size once the cache is warm (>=8 entries); before that falls back to a
++    /// representative raster-tile size. Used to cap the tile plan below capacity.
++    fn ram_cache_capacity_tiles(&self) -> usize {
++        let per_tile = if self.loaded_tiles.entries.len() >= 8 {
++            (self.loaded_tiles.current_size_bytes / self.loaded_tiles.entries.len()).max(1)
++        } else {
++            RASTER_TILE_APPROX_BYTES
++        };
++        (self.loaded_tiles.size_limit_bytes / per_tile).max(1)
++    }
++
++    fn build_tile_request_plan(&mut self, visible_tiles: &[osm_renderer::VisibleTile]) -> TileLoadPlan {
++        // Cap the plan at 85% of cache capacity (floored at PLAN_TILE_FLOOR).
++        // The headroom guarantees `enforce_cache_limits` always has an
++        // unprotected (leftover) tile to evict, so the protected fallback in
++        // `evict_one` never fires — the entire protected plan can never exceed
++        // the cache, which is what causes the fetch→evict treadmill.
++        let plan_cap = ((self.ram_cache_capacity_tiles() * 85) / 100).max(PLAN_TILE_FLOOR);
++        let plan = plan_tile_loads(
+             visible_tiles,
+             TilePlanOptions {
+                 moving: self.camera_is_moving(),
+                 velocity_tiles_per_sec: self.camera_motion.velocity_tiles_per_sec,
+                 zoom_fraction: osm_core::zoom_fraction(self.state.camera().zoom).unwrap_or(0.0),
++                max_plan_tiles: Some(plan_cap),
+                 ..TilePlanOptions::default()
+             },
+-        )
++        );
++        self.last_plan_size = plan.tiles().len();
++        self.last_plan_cap = plan_cap;
++        plan
+     }
+ 
+     fn should_refresh_pending_tile(&self, tile_id: TileId, priority: TilePlanPriority) -> bool {
+@@ -1919,10 +2107,17 @@ impl RendererWorker {
+         let mut visible_ids: HashSet<TileId> = visible_tiles.iter().map(|tile| tile.id).collect();
+         visible_ids.extend(self.protected_tile_ids.iter().copied());
+         while self.loaded_tiles.current_size_bytes > self.loaded_tiles.size_limit_bytes {
+-            if self.loaded_tiles.evict_one(&visible_ids).is_none() {
++            let Some(evicted) = self.loaded_tiles.evict_one(&visible_ids) else {
+                 break;
+-            }
++            };
+             self.telemetry.decoded_evictions += 1;
++            // If the evicted tile was protected (visible or in the plan), the
++            // `evict_one` fallback fired: the protected plan no longer fits the
++            // cache and we're evicting tiles still in the active plan — the
++            // fetch→evict treadmill. The plan cap should keep this at 0.
++            if visible_ids.contains(&evicted) {
++                self.telemetry.protected_evictions += 1;
++            }
+         }
+         if let Some(gpu) = self.gpu.as_mut() {
+             while gpu.uploaded_tiles.current_size_bytes > gpu.uploaded_tiles.size_limit_bytes {
+@@ -2091,6 +2286,192 @@ impl RendererWorker {
+     }
+ }
+ 
++/// Result of trying to hand a completed fetch to the decode pool (C1).
++enum DecodeHandoff {
++    /// Enqueued to the decode channel, or stashed in `pending_decode` for retry.
++    Continue,
++    /// The decode channel is disconnected — the loader must stop.
++    PoolGone,
++}
++
++/// Route one reaped fetch result toward the decode pool WITHOUT ever blocking.
++///
++/// C1: the pre-C code used a blocking `decode_tx.send`, which stalled the entire
++/// control loop whenever the 2 decode workers saturated the 32-slot channel
++/// (fetches stopped being reaped, slots stopped refilling, and RetainPlan/Load
++/// intake stalled). Here we `try_send`; on `Full` the result is stashed in
++/// `pending_decode` and retried at the top of the next turn (see the caller),
++/// so intake and reaping keep running. The `decode_queue` gauge and
++/// `decodes_in_flight` are bumped only on a *successful* send (an item that is
++/// actually in the channel), never on a stash.
++fn route_fetch_result(
++    join_result: Result<FetchedTile, tokio::task::JoinError>,
++    decode_tx: &mpsc::SyncSender<FetchedTile>,
++    pending_decode: &mut VecDeque<FetchedTile>,
++    abort_handles: &mut HashMap<TileId, tokio::task::AbortHandle>,
++    decodes_in_flight: &mut usize,
++    pipeline: &PipelineTelemetry,
++) -> DecodeHandoff {
++    match join_result {
++        Ok(fetched) => {
++            abort_handles.remove(&fetched.request.id);
++            // B1: fetch finished — mark the decode stage once, here at reap time
++            // (fetch_elapsed is final now), whether the item enters the channel
++            // immediately or is stashed for a later retry. A retry does NOT
++            // re-emit this event.
++            pipeline.push_event(
++                fetched.request.id,
++                TilePipelineStage::Decoding,
++                fetched.fetch_elapsed.as_millis() as u32,
++                fetched.request.metadata.generation,
++            );
++            match decode_tx.try_send(fetched) {
++                Ok(()) => {
++                    pipeline.decode_queue.fetch_add(1, Ordering::Relaxed);
++                    *decodes_in_flight += 1;
++                    DecodeHandoff::Continue
++                }
++                Err(mpsc::TrySendError::Full(fetched)) => {
++                    // C1: channel saturated — stash and retry next turn instead of
++                    // blocking. Bounded by MAX_CONCURRENT_FETCHES because the
++                    // caller gates new dispatch on `pending_decode.is_empty()`.
++                    pending_decode.push_back(fetched);
++                    DecodeHandoff::Continue
++                }
++                Err(mpsc::TrySendError::Disconnected(_)) => {
++                    log_warn("decode queue disconnected");
++                    DecodeHandoff::PoolGone
++                }
++            }
++        }
++        // A1: aborted stale fetch — its active_fetches/abort_handles entries were
++        // already dropped at abort time, so skip it (not an error, not a decode).
++        Err(join_error) if join_error.is_cancelled() => DecodeHandoff::Continue,
++        Err(_) => {
++            log_warn("tile fetch task failed to join");
++            DecodeHandoff::Continue
++        }
++    }
++}
++
++/// Apply one incoming loader request (Load / RetainPlan / ClearDiskCache /
++/// Shutdown). Factored out so it can run both from the non-blocking intake drain
++/// and from the blocking idle wait at the bottom of the turn.
++// Threads the loader's working state; intentionally passed as discrete refs
++// rather than a state struct to keep the change contained to `tile_loader_loop`.
++#[allow(clippy::too_many_arguments)]
++fn apply_loader_request(
++    request: TileLoaderRequest,
++    scheduler: &mut TileRequestScheduler,
++    active_fetches: &mut HashSet<TileId>,
++    abort_handles: &mut HashMap<TileId, tokio::task::AbortHandle>,
++    source: &CachedTileSource<HttpTileSource>,
++    runtime: &tokio::runtime::Runtime,
++    pipeline: &PipelineTelemetry,
++    queued_pruned: &mut u64,
++    shutting_down: &mut bool,
++) {
++    match request {
++        TileLoaderRequest::Load(request) => {
++            scheduler.queue(request);
++        }
++        TileLoaderRequest::RetainPlan {
++            generation,
++            current_zoom,
++            tile_ids,
++        } => {
++            // A1: cancel any in-flight fetch whose tile is no longer in the plan,
++            // freeing its slot at once so the next pop_next picks a current-
++            // viewport tile instead of waiting on a stale fetch.
++            let stale_in_flight: Vec<TileId> = active_fetches
++                .iter()
++                .filter(|id| !tile_ids.contains(*id))
++                .copied()
++                .collect();
++            for id in stale_in_flight {
++                if let Some(handle) = abort_handles.remove(&id) {
++                    handle.abort();
++                }
++                active_fetches.remove(&id);
++                // B1: `generation` is the plan generation that superseded this
++                // fetch (the original request's generation is not retained here).
++                pipeline.push_event(id, TilePipelineStage::Cancelled, 0, generation);
++            }
++            let pruned = scheduler.retain_plan(generation, current_zoom, tile_ids);
++            *queued_pruned += pruned as u64;
++            log_debug(format!(
++                "tile loader pruned queued requests generation={} current_zoom={} pruned={}",
++                generation, current_zoom, pruned
++            ));
++        }
++        #[cfg(not(target_os = "android"))]
++        TileLoaderRequest::ClearDiskCache => {
++            log_info("clearing on-disk tile cache");
++            if let Err(error) = runtime.block_on(source.cache().clear()) {
++                log_warn(format!("failed to clear on-disk tile cache: {error}"));
++            }
++        }
++        TileLoaderRequest::Shutdown => {
++            log_info("tile loader shutdown requested");
++            *shutting_down = true;
++        }
++    }
++}
++
++/// Forward one decoded tile result to the renderer worker and update pipeline
++/// bookkeeping. Factored out so it runs both from the non-blocking decoded drain
++/// and from the blocking decode-park wait.
++#[allow(clippy::too_many_arguments)]
++fn apply_decoded_result(
++    result: DecodedTileResult,
++    commands: &Sender<RenderCommand>,
++    scheduler: &mut TileRequestScheduler,
++    active_fetches: &mut HashSet<TileId>,
++    source: &CachedTileSource<HttpTileSource>,
++    runtime: &tokio::runtime::Runtime,
++    decodes_in_flight: &mut usize,
++    pipeline: &PipelineTelemetry,
++) {
++    // Decode pipeline emptied by one — the counterpart of the increment on a
++    // successful `try_send` in `route_fetch_result`.
++    *decodes_in_flight = decodes_in_flight.saturating_sub(1);
++    active_fetches.remove(&result.id);
++    scheduler.requeue_best_for_tile(result.id);
++    // B1: decode finished — Loaded on success, Failed on decode error.
++    pipeline.push_event(
++        result.id,
++        if result.tile.is_some() {
++            TilePipelineStage::Loaded
++        } else {
++            TilePipelineStage::Failed
++        },
++        result.decode_elapsed.as_millis() as u32,
++        result.metadata.generation,
++    );
++    if result.tile.is_none() {
++        let cache = source.cache().clone();
++        if let Err(error) = runtime.block_on(cache.remove(result.id)) {
++            log_warn(format!(
++                "failed to remove undecodable cached tile z={} x={} y={}: {}",
++                result.id.z, result.id.x, result.id.y, error
++            ));
++        }
++    }
++    if commands
++        .send(RenderCommand::TileLoaded {
++            id: result.id,
++            metadata: result.metadata,
++            tile: result.tile,
++            error: result.error,
++            fetch_elapsed: result.fetch_elapsed,
++            decode_elapsed: result.decode_elapsed,
++        })
++        .is_err()
++    {
++        log_warn("failed to send decoded tile to renderer worker");
++    }
++}
++
+ fn tile_loader_loop(
+     source: CachedTileSource<HttpTileSource>,
+     commands: Sender<RenderCommand>,
+@@ -2099,8 +2480,11 @@ fn tile_loader_loop(
+     // Simulated per-tile network latency in ms (0 = off). Harmless on Android;
+     // only ever set non-zero through the desktop facade.
+     latency_ms: Arc<AtomicU64>,
++    // B1: shared pipeline telemetry — this thread writes stage counts + events;
++    // the decode pool decrements `decode_queue` as it drains the channel.
++    pipeline: PipelineTelemetry,
+ ) {
+-    const MAX_CONCURRENT_FETCHES: usize = 4;
++    const MAX_CONCURRENT_FETCHES: usize = 8;
+     const DECODE_QUEUE_BOUND: usize = 32;
+ 
+     let runtime = match tokio::runtime::Runtime::new() {
+@@ -2114,8 +2498,8 @@ fn tile_loader_loop(
+     };
+ 
+     let decode_workers = std::thread::available_parallelism()
+-        .map(|cpus| usize::min(2, usize::max(1, cpus.get() / 2)))
+-        .unwrap_or(1);
++        .map(|cpus| usize::max(2, cpus.get().saturating_sub(1)))
++        .unwrap_or(2);
+     let (decode_tx, decode_rx) = mpsc::sync_channel::<FetchedTile>(DECODE_QUEUE_BOUND);
+     let (decoded_tx, decoded_rx) = mpsc::channel::<DecodedTileResult>();
+ 
+@@ -2125,6 +2509,9 @@ fn tile_loader_loop(
+         let rx = decode_rx.clone();
+         let tx = decoded_tx.clone();
+         let decoder = decoder.clone();
++        // B1: decode-queue depth is incremented on send (below) and decremented
++        // here the moment a worker takes an item off the channel.
++        let decode_queue = pipeline.decode_queue.clone();
+         decode_threads.push(std::thread::spawn(move || {
+             loop {
+                 let fetched = {
+@@ -2132,6 +2519,7 @@ fn tile_loader_loop(
+                     guard.recv()
+                 };
+                 let Ok(fetched) = fetched else { break };
++                decode_queue.fetch_sub(1, Ordering::Relaxed);
+                 let decode_started = Instant::now();
+                 // Tessellate (for vector) here on the decode pool, not the
+                 // render thread — see `cpu_tile_from_content`.
+@@ -2156,128 +2544,178 @@ fn tile_loader_loop(
+ 
+     let mut scheduler = TileRequestScheduler::new();
+     let mut active_fetches = HashSet::new();
++    // A1: abort handle per in-flight fetch, so a fetch whose tile drops out of
++    // the plan can be cancelled to free its slot immediately.
++    let mut abort_handles: HashMap<TileId, tokio::task::AbortHandle> = HashMap::new();
+     let mut in_flight_fetches = tokio::task::JoinSet::new();
++    // C1: completed fetches that could not be handed to the decode pool because
++    // its channel was full. Retried at the TOP of each turn; new fetch dispatch
++    // is gated on this being empty, so it never exceeds MAX_CONCURRENT_FETCHES.
++    let mut pending_decode: VecDeque<FetchedTile> = VecDeque::new();
++    // C: items handed to the decode pool (sitting in the channel or being
++    // decoded by a worker) that have not yet come back on `decoded_rx`. Distinct
++    // from `pipeline.decode_queue` (channel depth only); this drives the wait
++    // strategy so the loop parks on `decoded_rx` while decodes are in flight
++    // instead of falling into the long idle sleep and delaying the last tiles.
++    let mut decodes_in_flight: usize = 0;
+     let mut shutting_down = false;
+-
+-    loop {
+-        let mut queued_pruned = 0_u64;
+-        let mut tile_requests_started = 0_u64;
+-        while in_flight_fetches.len() < MAX_CONCURRENT_FETCHES {
+-            let Some(request) = scheduler.pop_next(&active_fetches) else {
+-                break;
+-            };
+-            let source = source.clone();
+-            let latency_ms = latency_ms.clone();
+-            active_fetches.insert(request.id);
+-            tile_requests_started += 1;
+-            in_flight_fetches.spawn_on(
+-                async move {
+-                    let fetch_started = Instant::now();
+-                    let cache_path = source.cache().tile_path(request.id);
+-                    let remote_url = source.source().tile_url(request.id);
+-                    // Debug/testing aid: inject artificial network latency before
+-                    // the load so slow-network behavior can be exercised on demand.
+-                    let latency = latency_ms.load(Ordering::Relaxed);
+-                    if latency > 0 {
+-                        tokio::time::sleep(Duration::from_millis(latency)).await;
+-                    }
+-                    let bytes = source
+-                        .load_tile(request.id)
+-                        .await
+-                        .map_err(|error| error.to_string());
+-                    if let Err(error) = &bytes {
+-                        log_warn(format!(
+-                            "tile z={} x={} y={} fetch failed in {}ms cache_path={} remote_url={}: {}",
+-                            request.id.z,
+-                            request.id.x,
+-                            request.id.y,
+-                            fetch_started.elapsed().as_millis(),
+-                            cache_path.display(),
+-                            remote_url,
+-                            error
+-                        ));
+-                    }
+-                    FetchedTile {
+-                        request,
+-                        bytes,
+-                        fetch_elapsed: fetch_started.elapsed(),
+-                    }
+-                },
+-                runtime.handle(),
+-            );
+-        }
+-
+-        while let Ok(request) = receiver.recv_timeout(Duration::from_millis(2)) {
+-            match request {
+-                TileLoaderRequest::Load(request) => {
+-                    scheduler.queue(request);
++    // Per-report stats. Accumulated across turns and reset only after a report is
++    // actually sent, so a RetainPlan prune applied during a blocking wait is not
++    // lost from the next report.
++    let mut queued_pruned = 0_u64;
++    let mut tile_requests_started = 0_u64;
++
++    // Wait budgets — used only when a turn did no work (see the wait-selection
++    // block at the bottom of the loop). None of these is an unconditional sleep.
++    const IDLE_WAIT: Duration = Duration::from_millis(100);
++    const FETCH_PARK_WAIT: Duration = Duration::from_millis(10);
++    const DECODE_WAIT: Duration = Duration::from_millis(10);
++
++    'main: loop {
++        // C2: whether this turn made any progress. If it did, we loop again with
++        // no wait (more work may already be ready); if not, we fall into exactly
++        // ONE blocking wait at the bottom. This is what makes the loop event-
++        // driven — there is no fixed per-iteration sleep and no busy spin.
++        let mut did_work = false;
++
++        // (a) C1: retry fetch results stashed when the decode channel was full.
++        // Done first, and it gates dispatch below, so the stash stays bounded.
++        while let Some(fetched) = pending_decode.pop_front() {
++            match decode_tx.try_send(fetched) {
++                Ok(()) => {
++                    pipeline.decode_queue.fetch_add(1, Ordering::Relaxed);
++                    decodes_in_flight += 1;
++                    did_work = true;
+                 }
+-                TileLoaderRequest::RetainPlan {
+-                    generation,
+-                    current_zoom,
+-                    tile_ids,
+-                } => {
+-                    let pruned = scheduler.retain_plan(generation, current_zoom, tile_ids);
+-                    queued_pruned += pruned as u64;
+-                    log_debug(format!(
+-                        "tile loader pruned queued requests generation={} current_zoom={} pruned={}",
+-                        generation, current_zoom, pruned
+-                    ));
+-                }
+-                #[cfg(not(target_os = "android"))]
+-                TileLoaderRequest::ClearDiskCache => {
+-                    log_info("clearing on-disk tile cache");
+-                    if let Err(error) = runtime.block_on(source.cache().clear()) {
+-                        log_warn(format!("failed to clear on-disk tile cache: {error}"));
+-                    }
++                Err(mpsc::TrySendError::Full(fetched)) => {
++                    // Still full — put it back and stop retrying this turn.
++                    pending_decode.push_front(fetched);
++                    break;
+                 }
+-                TileLoaderRequest::Shutdown => {
+-                    log_info("tile loader shutdown requested");
+-                    shutting_down = true;
++                Err(mpsc::TrySendError::Disconnected(_)) => {
++                    log_warn("decode queue disconnected");
++                    break 'main;
+                 }
+             }
+         }
+ 
+-        if let Ok(Some(join_result)) = runtime.block_on(async {
+-            tokio::time::timeout(Duration::from_millis(2), in_flight_fetches.join_next()).await
+-        }) {
+-            if let Ok(fetched) = join_result {
+-                if decode_tx.send(fetched).is_err() {
+-                    log_warn("decode queue disconnected");
++        // (b) Drain ALL pending incoming messages, non-blocking, so RetainPlan /
++        // staleness is always current before dispatch and reap (C1 fixed the old
++        // behavior where a blocked decode handoff starved this intake).
++        while let Ok(request) = receiver.try_recv() {
++            did_work = true;
++            apply_loader_request(
++                request,
++                &mut scheduler,
++                &mut active_fetches,
++                &mut abort_handles,
++                &source,
++                &runtime,
++                &pipeline,
++                &mut queued_pruned,
++                &mut shutting_down,
++            );
++        }
++
++        // (c) Dispatch fetches — ONLY while `pending_decode` is empty. This gate
++        // is what bounds the stash: with no new fetch started while a completed
++        // one is still awaiting the decode channel, at most MAX_CONCURRENT_FETCHES
++        // results can ever be outstanding (in flight + stashed).
++        if pending_decode.is_empty() {
++            while in_flight_fetches.len() < MAX_CONCURRENT_FETCHES {
++                let Some(request) = scheduler.pop_next(&active_fetches) else {
+                     break;
++                };
++                let request_id = request.id;
++                let request_generation = request.metadata.generation;
++                let source = source.clone();
++                let latency_ms = latency_ms.clone();
++                active_fetches.insert(request_id);
++                tile_requests_started += 1;
++                did_work = true;
++                // B1: fetch dispatched — no elapsed yet (latency 0).
++                pipeline.push_event(request_id, TilePipelineStage::Fetching, 0, request_generation);
++                let abort_handle = in_flight_fetches.spawn_on(
++                    async move {
++                        let fetch_started = Instant::now();
++                        let cache_path = source.cache().tile_path(request.id);
++                        let remote_url = source.source().tile_url(request.id);
++                        // Debug/testing aid: inject artificial network latency before
++                        // the load so slow-network behavior can be exercised on demand.
++                        let latency = latency_ms.load(Ordering::Relaxed);
++                        if latency > 0 {
++                            tokio::time::sleep(Duration::from_millis(latency)).await;
++                        }
++                        let bytes = source
++                            .load_tile(request.id)
++                            .await
++                            .map_err(|error| error.to_string());
++                        if let Err(error) = &bytes {
++                            log_warn(format!(
++                                "tile z={} x={} y={} fetch failed in {}ms cache_path={} remote_url={}: {}",
++                                request.id.z,
++                                request.id.x,
++                                request.id.y,
++                                fetch_started.elapsed().as_millis(),
++                                cache_path.display(),
++                                remote_url,
++                                error
++                            ));
++                        }
++                        FetchedTile {
++                            request,
++                            bytes,
++                            fetch_elapsed: fetch_started.elapsed(),
++                        }
++                    },
++                    runtime.handle(),
++                );
++                abort_handles.insert(request_id, abort_handle);
++            }
++        }
++
++        // (d) C2: reap ALL fetches ready right now (not one), routing each to the
++        // decode pool via try_send-or-stash. `timeout(ZERO, join_next())` polls
++        // the JoinSet without blocking: Ok(Some) = a result, Ok(None) = the set
++        // is empty, Err(Elapsed) = nothing ready this instant.
++        loop {
++            match runtime.block_on(async {
++                tokio::time::timeout(Duration::ZERO, in_flight_fetches.join_next()).await
++            }) {
++                Ok(Some(join_result)) => {
++                    did_work = true;
++                    match route_fetch_result(
++                        join_result,
++                        &decode_tx,
++                        &mut pending_decode,
++                        &mut abort_handles,
++                        &mut decodes_in_flight,
++                        &pipeline,
++                    ) {
++                        DecodeHandoff::Continue => {}
++                        DecodeHandoff::PoolGone => break 'main,
++                    }
+                 }
+-            } else {
+-                log_warn("tile fetch task failed to join");
++                Ok(None) => break,
++                Err(_elapsed) => break,
+             }
+         }
+ 
++        // (e) Drain all decoded results and forward them to the renderer worker.
+         loop {
+             match decoded_rx.try_recv() {
+                 Ok(result) => {
+-                    active_fetches.remove(&result.id);
+-                    scheduler.requeue_best_for_tile(result.id);
+-                    if result.tile.is_none() {
+-                        let cache = source.cache().clone();
+-                        if let Err(error) = runtime.block_on(cache.remove(result.id)) {
+-                            log_warn(format!(
+-                                "failed to remove undecodable cached tile z={} x={} y={}: {}",
+-                                result.id.z, result.id.x, result.id.y, error
+-                            ));
+-                        }
+-                    }
+-                    if commands
+-                        .send(RenderCommand::TileLoaded {
+-                            id: result.id,
+-                            metadata: result.metadata,
+-                            tile: result.tile,
+-                            error: result.error,
+-                            fetch_elapsed: result.fetch_elapsed,
+-                            decode_elapsed: result.decode_elapsed,
+-                        })
+-                        .is_err()
+-                    {
+-                        log_warn("failed to send decoded tile to renderer worker");
+-                    }
++                    did_work = true;
++                    apply_decoded_result(
++                        result,
++                        &commands,
++                        &mut scheduler,
++                        &mut active_fetches,
++                        &source,
++                        &runtime,
++                        &mut decodes_in_flight,
++                        &pipeline,
++                    );
+                 }
+                 Err(TryRecvError::Empty) => break,
+                 Err(TryRecvError::Disconnected) => break,
+@@ -2285,6 +2723,10 @@ fn tile_loader_loop(
+         }
+ 
+         scheduler.rebuild_if_fragmented();
++        // B1: publish the live per-stage counts for the HUD (cheap, once per
++        // loop turn). `decode_queue` is maintained via inc/dec at the channel.
++        pipeline.queued.store(scheduler.queued_len(), Ordering::Relaxed);
++        pipeline.fetching.store(active_fetches.len(), Ordering::Relaxed);
+         let scheduler_stats = scheduler.drain_stats();
+         if queued_pruned > 0
+             || scheduler_stats.queued_stale_skipped > 0
+@@ -2297,6 +2739,8 @@ fn tile_loader_loop(
+                 queued_active_deferred: scheduler_stats.queued_active_deferred,
+                 tile_requests_started,
+             });
++            queued_pruned = 0;
++            tile_requests_started = 0;
+         }
+ 
+         if shutting_down
+@@ -2306,6 +2750,78 @@ fn tile_loader_loop(
+         {
+             break;
+         }
++
++        // Wait selection (C2, anti-busy-loop). Exactly one blocking wait per idle
++        // turn, chosen by what is actually outstanding, so the CPU is ~0 when
++        // idle and there is never a busy spin nor a fixed unconditional sleep.
++        if did_work {
++            // Progress was made — more may be ready right now; loop with no wait.
++            // Bounded: `did_work` only trips on real progress (a finite amount
++            // drains each turn), so the loop goes idle and blocks once it stops.
++            continue;
++        }
++
++        // `pending_decode` non-empty implies the decode channel is full, which
++        // implies decodes are in flight; either way the decode pool is busy.
++        let decodes_outstanding = decodes_in_flight > 0 || !pending_decode.is_empty();
++
++        if !in_flight_fetches.is_empty() {
++            // Only async fetches to wait on: park on the next completion (bounded
++            // by FETCH_PARK_WAIT so a RetainPlan/Load arriving mid-wait is still
++            // seen promptly), routing the result rather than discarding it.
++            if let Ok(Some(join_result)) = runtime.block_on(async {
++                tokio::time::timeout(FETCH_PARK_WAIT, in_flight_fetches.join_next()).await
++            }) {
++                match route_fetch_result(
++                    join_result,
++                    &decode_tx,
++                    &mut pending_decode,
++                    &mut abort_handles,
++                    &mut decodes_in_flight,
++                    &pipeline,
++                ) {
++                    DecodeHandoff::Continue => {}
++                    DecodeHandoff::PoolGone => break 'main,
++                }
++            }
++        } else if decodes_outstanding {
++            // Fetches done, decode workers still busy. We cannot select on both
++            // channels at once, so park briefly on `decoded_rx` to forward
++            // finished tiles without delay; new requests wait at most DECODE_WAIT.
++            match decoded_rx.recv_timeout(DECODE_WAIT) {
++                Ok(result) => apply_decoded_result(
++                    result,
++                    &commands,
++                    &mut scheduler,
++                    &mut active_fetches,
++                    &source,
++                    &runtime,
++                    &mut decodes_in_flight,
++                    &pipeline,
++                ),
++                Err(RecvTimeoutError::Timeout) => {}
++                Err(RecvTimeoutError::Disconnected) => break 'main,
++            }
++        } else {
++            // Fully idle: nothing queued, in flight, decoding, or stashed. Block
++            // until a request arrives (wakes immediately on send); the timeout
++            // only bounds how often an idle thread re-checks, keeping CPU ~0.
++            match receiver.recv_timeout(IDLE_WAIT) {
++                Ok(request) => apply_loader_request(
++                    request,
++                    &mut scheduler,
++                    &mut active_fetches,
++                    &mut abort_handles,
++                    &source,
++                    &runtime,
++                    &pipeline,
++                    &mut queued_pruned,
++                    &mut shutting_down,
++                ),
++                Err(RecvTimeoutError::Timeout) => {}
++                Err(RecvTimeoutError::Disconnected) => break 'main,
++            }
++        }
+     }
+ 
+     drop(decode_tx);
+@@ -3319,6 +3835,7 @@ mod tests {
+             tx,
+             TileFormat::Raster,
+             Arc::new(Mutex::new(TelemetrySnapshot::default())),
++            PipelineTelemetry::new(),
+         );
+         worker.last_stable_tile_ids = vec![tile(4, 9, 8), tile(4, 10, 8)];
+ 
+@@ -3338,6 +3855,7 @@ mod tests {
+             tx,
+             TileFormat::Raster,
+             Arc::new(Mutex::new(TelemetrySnapshot::default())),
++            PipelineTelemetry::new(),
+         );
+         let ids = (0..64).map(|x| tile(6, x, 20)).collect::<Vec<_>>();
+ 
+@@ -3355,6 +3873,7 @@ mod tests {
+             tx,
+             TileFormat::Raster,
+             Arc::new(Mutex::new(TelemetrySnapshot::default())),
++            PipelineTelemetry::new(),
+         );
+         worker.last_visible_zoom = Some(4);
+         worker.last_stable_tile_ids = vec![tile(4, 8, 8)];
+@@ -3385,6 +3904,7 @@ mod tests {
+             tx,
+             TileFormat::Raster,
+             Arc::new(Mutex::new(TelemetrySnapshot::default())),
++            PipelineTelemetry::new(),
+         );
+         let visible = tile(4, 8, 8);
+         worker.last_stable_tile_ids = vec![visible];
+@@ -3437,6 +3957,7 @@ mod tests {
+             tx,
+             TileFormat::Raster,
+             Arc::new(Mutex::new(TelemetrySnapshot::default())),
++            PipelineTelemetry::new(),
+         );
+ 
+         assert!(worker.should_keep_late_tile(tile(3, 4, 4)));
+diff --git a/crates/osm-tile-engine/src/tile_request_queue.rs b/crates/osm-tile-engine/src/tile_request_queue.rs
+index 78bd824..46a917d 100644
+--- a/crates/osm-tile-engine/src/tile_request_queue.rs
++++ b/crates/osm-tile-engine/src/tile_request_queue.rs
+@@ -156,6 +156,13 @@ impl TileRequestScheduler {
+         self.queued.is_empty()
+     }
+ 
++    /// Number of distinct tiles currently queued (deduplicated), for the HUD
++    /// `queued` stage count. Uses `queued_best` (the dedup map) rather than the
++    /// heap, which may hold stale duplicates awaiting `rebuild_if_fragmented`.
++    pub(crate) fn queued_len(&self) -> usize {
++        self.queued_best.len()
++    }
++
+     pub(crate) fn drain_stats(&mut self) -> TileRequestSchedulerStats {
+         let stats = self.stats;
+         self.stats = TileRequestSchedulerStats::default();

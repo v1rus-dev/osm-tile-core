@@ -3,8 +3,19 @@ name = "osm-loader"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["raster-decode"]
+# Raster (PNG/WebP/JPEG) tile decoding. Owns the optional `image` dependency so
+# the flat `RasterTile` public API never leaks an `image` type downstream.
+raster-decode = ["dep:image"]
+# Vector (MVT / Mapbox Vector Tile) decoding via mvt-reader.
+vector = ["dep:mvt-reader", "dep:geo-types"]
+
 [dependencies]
 async-trait.workspace = true
+geo-types = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
+mvt-reader = { workspace = true, optional = true }
 osm-core.workspace = true
 reqwest.workspace = true
 thiserror.workspace = true

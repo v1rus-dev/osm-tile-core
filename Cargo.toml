@@ -13,13 +13,32 @@ edition = "2024"
 
 [workspace.dependencies]
 async-trait = "0.1"
+# egui debug overlay for the desktop harness (dev-dependency of osm-tile-engine
+# only; never enters the shipped cdylib/staticlib graph). Versions verified
+# compatible with wgpu 29 + winit 0.30.13. egui-winit is pinned x11-only to match
+# the workspace winit config (wayland deliberately excluded — flagged transitive
+# deps); egui-winit's default features enable winit's wayland, so they are off.
+egui = "0.35.0"
+egui-wgpu = "0.35.0"
+egui-winit = { version = "0.35.0", default-features = false, features = ["x11"] }
+env_logger = "0.11"
+geo-types = "0.7"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 jni = "0.21"
+log = "0.4"
+lyon = "1.0.19"
+mvt-reader = "2.4.0"
 osm-core = { path = "crates/osm-core" }
-osm-loader = { path = "crates/osm-loader" }
+# default-features off for inheriting members: the raster decoder's `image` dep
+# is pulled in per-consumer (engine feature) so it never leaks into osm-renderer.
+# osm-loader built as its own package keeps raster-decode on by default.
+osm-loader = { path = "crates/osm-loader", default-features = false }
 osm-renderer = { path = "crates/osm-renderer" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "deflate"] }
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 uniffi = { version = "0.31.1" }
 wgpu = "29.0.1"
+# X11-only by design: the default (Wayland) winit stack pulls flagged quick-xml/ttf-parser
+# transitive deps (prior cargo-audit decision); the X11-only feature set is verified clean.
+winit = { version = "0.30.13", default-features = false, features = ["x11", "rwh_06"] }

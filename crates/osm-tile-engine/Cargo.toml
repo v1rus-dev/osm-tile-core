@@ -10,16 +10,37 @@ crate-type = ["lib", "cdylib", "staticlib"]
 [features]
 default = []
 mobile = ["dep:uniffi", "uniffi/tokio"]
-android-renderer = ["dep:image", "dep:jni", "dep:wgpu"]
+# Portable wgpu GPU core without Android FFI (desktop harness, Linux). Raster
+# decoding (and its `image` dep) comes in via osm-loader/raster-decode.
+desktop = ["dep:log", "dep:wgpu", "osm-loader/raster-decode"]
+android-renderer = ["dep:jni", "dep:log", "dep:wgpu", "osm-loader/raster-decode"]
+# Vector (MVT) tile decoding + GPU tessellation render path (lyon).
+vector = ["osm-loader/vector", "dep:lyon"]
 uniffi-cli = ["dep:uniffi", "uniffi/cli"]
 
 [dependencies]
-image = { workspace = true, optional = true }
 jni = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+lyon = { workspace = true, optional = true }
 osm-core.workspace = true
+# Inherits default-features = false; the raster/vector decoders are pulled in per
+# engine feature so a mobile-only build stays free of `image`/`mvt-reader`.
 osm-loader.workspace = true
 osm-renderer.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 uniffi = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
+
+# Desktop harness (winit `desktop` example) only. Kept in dev-dependencies so
+# winit/env_logger never enter the shipped cdylib/staticlib dependency graph.
+[dev-dependencies]
+egui = { workspace = true }
+egui-wgpu = { workspace = true }
+egui-winit = { workspace = true }
+env_logger = { workspace = true }
+winit = { workspace = true }
+
+[[example]]
+name = "desktop"
+required-features = ["desktop"]

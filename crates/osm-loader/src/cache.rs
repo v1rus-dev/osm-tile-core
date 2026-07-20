@@ -75,6 +75,24 @@ impl FileTileCache {
         }
     }
 
+    /// Removes every cached tile by deleting the cache directory tree and
+    /// recreating an empty root. Mirrors [`remove`](Self::remove) in treating a
+    /// missing directory as a no-op success and reporting I/O failures as
+    /// [`TileError::CacheIo`].
+    pub async fn clear(&self) -> Result<(), TileError> {
+        match fs::remove_dir_all(&self.root).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(TileError::CacheIo(error)),
+        }
+
+        fs::create_dir_all(&self.root)
+            .await
+            .map_err(TileError::CacheIo)?;
+
+        Ok(())
+    }
+
     pub fn tile_path(&self, id: TileId) -> PathBuf {
         self.root
             .join(id.z.to_string())

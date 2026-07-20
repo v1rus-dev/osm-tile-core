@@ -5,5 +5,7 @@ edition.workspace = true
 
 [dependencies]
 osm-core.workspace = true
+# Inherits default-features = false from the workspace, so the raster decoder's
+# `image` dependency never enters osm-renderer's graph.
 osm-loader.workspace = true
 thiserror.workspace = true
