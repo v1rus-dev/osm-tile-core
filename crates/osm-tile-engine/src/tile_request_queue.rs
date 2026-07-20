@@ -156,6 +156,13 @@ impl TileRequestScheduler {
         self.queued.is_empty()
     }
 
+    /// Number of distinct tiles currently queued (deduplicated), for the HUD
+    /// `queued` stage count. Uses `queued_best` (the dedup map) rather than the
+    /// heap, which may hold stale duplicates awaiting `rebuild_if_fragmented`.
+    pub(crate) fn queued_len(&self) -> usize {
+        self.queued_best.len()
+    }
+
     pub(crate) fn drain_stats(&mut self) -> TileRequestSchedulerStats {
         let stats = self.stats;
         self.stats = TileRequestSchedulerStats::default();

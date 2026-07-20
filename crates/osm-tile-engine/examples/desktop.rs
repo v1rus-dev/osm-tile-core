@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use egui_wgpu::wgpu;
 use osm_tile_engine::MapCamera;
 use osm_tile_engine::android_renderer::{
-    AndroidMapRenderer, FrameOverlay, TelemetrySnapshot, TileFormat,
+    AndroidMapRenderer, FrameOverlay, TelemetrySnapshot, TileEvent, TileFormat, TilePipelineStage,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -342,6 +342,7 @@ impl DesktopMap {
                 // Scroll so the grouped sections still fit smaller windows.
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     self.performance_section(ui, &stats);
+                    self.pipeline_section(ui, &stats);
                     self.navigation_section(ui);
                     self.simulation_section(ui);
                     self.cache_section(ui, &stats);
@@ -382,6 +383,53 @@ impl DesktopMap {
                     "uploads: {} done / {} deferred",
                     stats.uploads_completed, stats.uploads_deferred
                 ));
+            });
+    }
+
+    // Pipeline telemetry: current zoom, per-stage counts, and a scrolling log of
+    // the loader's recent tile stage transitions (Phase B). Everything is read
+    // from the `TelemetrySnapshot` — no extra cross-thread channels.
+    fn pipeline_section(&mut self, ui: &mut egui::Ui, stats: &TelemetrySnapshot) {
+        egui::CollapsingHeader::new("Pipeline")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.label(format!("Zoom: {:.2} (z{})", stats.zoom, stats.zoom_level));
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("queued: {}", stats.queued));
+                    ui.label("/");
+                    ui.label(format!("fetching: {}", stats.fetching));
+                    ui.label("/");
+                    ui.label(format!("decoding: {}", stats.decode_queue));
+                    ui.label("/");
+                    ui.label(format!("loaded: {}", stats.loaded));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("plan: {} / cap: {}", stats.plan_size, stats.plan_cap));
+                    ui.label("/");
+                    // Treadmill canary: red whenever protected-plan tiles are
+                    // being evicted from the RAM cache (should stay 0).
+                    if stats.protected_evictions > 0 {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(0xf4, 0x43, 0x36),
+                            format!("protected evict: {}", stats.protected_evictions),
+                        );
+                    } else {
+                        ui.label(format!("protected evict: {}", stats.protected_evictions));
+                    }
+                });
+                ui.separator();
+                ui.label(format!("recent events ({})", stats.recent_tile_events.len()));
+                // Newest at the bottom; stick there so the latest transitions
+                // stay in view as the log fills.
+                egui::ScrollArea::vertical()
+                    .max_height(160.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for event in &stats.recent_tile_events {
+                            pipeline_event_row(ui, event);
+                        }
+                    });
             });
     }
 
@@ -500,6 +548,30 @@ fn push_capped(buffer: &mut VecDeque<f32>, value: f32) {
         buffer.pop_front();
     }
     buffer.push_back(value);
+}
+
+// One row of the pipeline event log: `z/x/y  STAGE  +Nms`, monospace, with the
+// stage token colored (Loaded=green, Failed=red, Cancelled/Queued=gray,
+// Fetching/Decoding=theme default).
+fn pipeline_event_row(ui: &mut egui::Ui, event: &TileEvent) {
+    let (label, color) = match event.stage {
+        TilePipelineStage::Queued => ("QUEUED", Some(egui::Color32::GRAY)),
+        TilePipelineStage::Fetching => ("FETCHING", None),
+        TilePipelineStage::Decoding => ("DECODING", None),
+        TilePipelineStage::Loaded => ("LOADED", Some(egui::Color32::from_rgb(0x4c, 0xaf, 0x50))),
+        TilePipelineStage::Cancelled => ("CANCELLED", Some(egui::Color32::GRAY)),
+        TilePipelineStage::Failed => ("FAILED", Some(egui::Color32::from_rgb(0xf4, 0x43, 0x36))),
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.monospace(format!("{}/{}/{}", event.id.z, event.id.x, event.id.y));
+        let mut stage = egui::RichText::new(label).monospace();
+        if let Some(color) = color {
+            stage = stage.color(color);
+        }
+        ui.label(stage);
+        ui.monospace(format!("+{}ms", event.latency_ms));
+    });
 }
 
 // FPS color band: green healthy (>=50), yellow marginal (25..50), red (<25).

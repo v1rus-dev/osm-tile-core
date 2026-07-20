@@ -1,9 +1,9 @@
 use async_trait::async_trait;
 use reqwest::header::{ACCEPT, HeaderValue};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{Mutex, Notify, futures::OwnedNotified};
+use tokio::sync::{Notify, futures::OwnedNotified};
 
 use crate::{FileTileCache, TileError, TileFormat, TileId};
 
@@ -126,9 +126,14 @@ where
         }
 
         loop {
-            let load_state = self.begin_tile_load(id).await;
+            let load_state = self.begin_tile_load(id);
             match load_state {
-                TileLoadState::Leader(notify) => {
+                // `_guard` cleans up the in-flight entry on Drop, so cancel-safety
+                // holds: whether this branch returns normally OR the future is
+                // dropped/aborted mid-flight, the entry is removed and followers
+                // are woken. (A manual finish call would be skipped on abort,
+                // leaking the entry and hanging every later load of this tile.)
+                TileLoadState::Leader(_guard) => {
                     let result = async {
                         if let Some(bytes) = self.cache.get(id).await? {
                             return Ok(bytes);
@@ -141,7 +146,6 @@ where
                     }
                     .await;
 
-                    self.finish_tile_load(id, notify).await;
                     return result;
                 }
                 TileLoadState::Follower(notified) => {
@@ -156,25 +160,48 @@ where
 }
 
 enum TileLoadState {
-    Leader(Arc<Notify>),
+    Leader(LeaderGuard),
     Follower(OwnedNotified),
 }
 
+/// RAII cleanup for the in-flight coalescing entry held by a Leader load.
+///
+/// `Drop` runs synchronously on both normal completion and abort/drop of the
+/// Leader future, removing the map entry and waking any followers. This is what
+/// makes coalescing cancel-safe: without it, an aborted Leader would leak its
+/// `in_flight` entry and never call `notify_waiters()`, so every later load of
+/// the same tile would become a follower waiting on a notification that never
+/// fires.
+struct LeaderGuard {
+    in_flight: Arc<Mutex<HashMap<TileId, Arc<Notify>>>>,
+    id: TileId,
+    notify: Arc<Notify>,
+}
+
+impl Drop for LeaderGuard {
+    fn drop(&mut self) {
+        // Tiny critical section (a single map removal), no await under the lock.
+        if let Ok(mut in_flight) = self.in_flight.lock() {
+            in_flight.remove(&self.id);
+        }
+        self.notify.notify_waiters();
+    }
+}
+
 impl<S> CachedTileSource<S> {
-    async fn begin_tile_load(&self, id: TileId) -> TileLoadState {
-        let mut in_flight = self.in_flight.lock().await;
+    fn begin_tile_load(&self, id: TileId) -> TileLoadState {
+        let mut in_flight = self.in_flight.lock().expect("in_flight mutex poisoned");
         if let Some(notify) = in_flight.get(&id) {
             return TileLoadState::Follower(notify.clone().notified_owned());
         }
 
         let notify = Arc::new(Notify::new());
         in_flight.insert(id, notify.clone());
-        TileLoadState::Leader(notify)
-    }
-
-    async fn finish_tile_load(&self, id: TileId, notify: Arc<Notify>) {
-        self.in_flight.lock().await.remove(&id);
-        notify.notify_waiters();
+        TileLoadState::Leader(LeaderGuard {
+            in_flight: self.in_flight.clone(),
+            id,
+            notify,
+        })
     }
 }
 
@@ -216,6 +243,24 @@ mod tests {
         async fn load_tile(&self, _id: TileId) -> Result<Vec<u8>, TileError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(self.delay);
+            Ok(self.bytes.clone())
+        }
+    }
+
+    #[derive(Debug)]
+    struct AsyncSlowCountingTileSource {
+        calls: Arc<AtomicUsize>,
+        bytes: Vec<u8>,
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl TileSource for AsyncSlowCountingTileSource {
+        async fn load_tile(&self, _id: TileId) -> Result<Vec<u8>, TileError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            // Async sleep (not thread::sleep) so an aborted leader is dropped
+            // while parked at this await point, exercising cancel-safety.
+            tokio::time::sleep(self.delay).await;
             Ok(self.bytes.clone())
         }
     }
@@ -322,6 +367,53 @@ mod tests {
             assert_eq!(handle.await.unwrap(), b"downloaded once".to_vec());
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let _ = fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cached_source_recovers_after_leader_abort() {
+        let root = temp_cache_dir("leader-abort");
+        let _ = fs::remove_dir_all(&root).await;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let source = AsyncSlowCountingTileSource {
+            calls: calls.clone(),
+            bytes: b"downloaded once".to_vec(),
+            delay: Duration::from_millis(300),
+        };
+        let cache = FileTileCache::new(&root);
+        let cached_source = Arc::new(CachedTileSource::new(source, cache));
+        let id = TileId::new(6, 10, 11).unwrap();
+
+        // A leader begins the (slow) load and registers the in-flight entry.
+        let leader = {
+            let cached_source = cached_source.clone();
+            tokio::spawn(async move { cached_source.load_tile(id).await })
+        };
+
+        // Wait until the leader has actually entered the source load (in-flight).
+        let started = std::time::Instant::now();
+        while calls.load(Ordering::SeqCst) == 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "leader never entered the source load"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Abort the leader mid-flight: its future is dropped at the sleep await.
+        leader.abort();
+        assert!(leader.await.unwrap_err().is_cancelled());
+
+        // A fresh load of the SAME tile must NOT hang (the aborted leader's
+        // in-flight entry must have been cleaned up) and must re-invoke source.
+        let bytes = tokio::time::timeout(Duration::from_secs(5), cached_source.load_tile(id))
+            .await
+            .expect("fresh load hung after leader abort — in-flight entry leaked")
+            .expect("fresh load failed");
+        assert_eq!(bytes, b"downloaded once".to_vec());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         let _ = fs::remove_dir_all(&root).await;
     }

@@ -4,6 +4,12 @@ use osm_core::{MAX_ZOOM, TileId, tile_count_per_axis};
 
 use crate::VisibleTile;
 
+// Previously `parent_fallback_levels` defaulted to `MAX_ZOOM` (30), so the plan
+// grew with absolute zoom (each visible tile added up to z ancestors). Clamped
+// to a few levels: keeps a handful of blurry parent tiles as fallback while
+// children load, without the plan ballooning at high zoom.
+const PARENT_FALLBACK_LEVELS: u32 = 4;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TilePlanOptions {
     pub moving: bool,
@@ -16,6 +22,11 @@ pub struct TilePlanOptions {
     pub look_ahead_min_speed_tiles_per_sec: f64,
     pub look_ahead_max_depth_tiles: u32,
     pub look_ahead_half_width_tiles: i64,
+    /// Optional hard cap on the total number of planned tiles. `None` leaves the
+    /// plan unbounded (default). When set, the plan is truncated to this many
+    /// tiles after the priority sort, so the plan can be kept within the RAM tile
+    /// cache's capacity — see the truncation site in `plan_tile_loads`.
+    pub max_plan_tiles: Option<usize>,
 }
 
 impl Default for TilePlanOptions {
@@ -23,7 +34,7 @@ impl Default for TilePlanOptions {
         Self {
             moving: false,
             velocity_tiles_per_sec: (0.0, 0.0),
-            parent_fallback_levels: MAX_ZOOM,
+            parent_fallback_levels: PARENT_FALLBACK_LEVELS,
             offscreen_buffer_multiplier: 1.5,
             idle_child_prefetch_levels: 1,
             zoom_fraction: 0.0,
@@ -31,6 +42,7 @@ impl Default for TilePlanOptions {
             look_ahead_min_speed_tiles_per_sec: 0.25,
             look_ahead_max_depth_tiles: 3,
             look_ahead_half_width_tiles: 1,
+            max_plan_tiles: None,
         }
     }
 }
@@ -106,6 +118,30 @@ pub fn plan_tile_loads(visible_tiles: &[VisibleTile], options: TilePlanOptions) 
             .then_with(|| left.id.y.cmp(&right.id.y))
             .then_with(|| left.id.x.cmp(&right.id.x))
     });
+
+    // Cap the plan so it fits the RAM tile cache. The vec is sorted by ascending
+    // priority value (Visible=0 .. Child=4), so truncation drops the lowest
+    // priority tiles first (Child, then Periphery, ...) and always keeps Visible
+    // + Fallback. Without this cap a high-zoom plan can exceed the cache; the
+    // eviction path is then forced to evict tiles still in the plan, and the
+    // pipeline thrashes re-fetching them (fetch→evict treadmill).
+    if let Some(cap) = options.max_plan_tiles {
+        // Must-have tiles (Visible + Fallback) are on screen or the blur drawn
+        // behind them while children load; they must survive any cap or the map
+        // goes blank. The vec is sorted ascending by priority so they occupy the
+        // front — floor the effective cap at their count so truncation can only
+        // ever drop the prefetch tiers (LookAhead/Periphery/Child).
+        let must_have_count = tiles
+            .iter()
+            .filter(|tile| {
+                matches!(
+                    tile.priority,
+                    TilePlanPriority::Visible | TilePlanPriority::Fallback
+                )
+            })
+            .count();
+        tiles.truncate(cap.max(must_have_count));
+    }
 
     TileLoadPlan { tiles }
 }
@@ -486,6 +522,93 @@ mod tests {
             plan.priority_for(tile(5, 16, 16)),
             Some(TilePlanPriority::LookAhead)
         );
+    }
+
+    #[test]
+    fn planner_truncates_to_cap_dropping_lowest_priority_first() {
+        let visible_tile = tile(4, 8, 8);
+        let untruncated = plan_tile_loads(&[visible(visible_tile)], TilePlanOptions::default());
+        let cap = 10;
+        // The cap must actually bite for the test to mean anything.
+        assert!(untruncated.tiles().len() > cap);
+
+        let plan = plan_tile_loads(
+            &[visible(visible_tile)],
+            TilePlanOptions {
+                max_plan_tiles: Some(cap),
+                ..TilePlanOptions::default()
+            },
+        );
+
+        assert_eq!(plan.tiles().len(), cap);
+        // Visible + all parent fallbacks are the highest priority, so they must
+        // survive truncation.
+        assert_eq!(
+            plan.priority_for(visible_tile),
+            Some(TilePlanPriority::Visible)
+        );
+        for parent in [tile(3, 4, 4), tile(2, 2, 2), tile(1, 1, 1), tile(0, 0, 0)] {
+            assert_eq!(plan.priority_for(parent), Some(TilePlanPriority::Fallback));
+        }
+        // The dropped tiles are the lowest priority: children (present untruncated)
+        // are gone, and no Child-priority tile survives.
+        assert_eq!(
+            untruncated.priority_for(tile(5, 16, 16)),
+            Some(TilePlanPriority::Child)
+        );
+        assert_eq!(plan.priority_for(tile(5, 16, 16)), None);
+        assert!(
+            plan.tiles()
+                .iter()
+                .all(|planned| planned.priority != TilePlanPriority::Child)
+        );
+    }
+
+    #[test]
+    fn planner_never_truncates_visible_or_fallback_below_cap() {
+        // A cap deliberately smaller than the must-have (Visible + Fallback)
+        // count must NOT drop any must-have tile — the floor keeps them all.
+        let visible_tiles = [
+            visible(tile(4, 8, 8)),
+            visible(tile(4, 9, 8)),
+            visible(tile(4, 8, 9)),
+            visible(tile(4, 9, 9)),
+        ];
+        let uncapped = plan_tile_loads(&visible_tiles, TilePlanOptions::default());
+        let must_have: Vec<PlannedTile> = uncapped
+            .tiles()
+            .iter()
+            .copied()
+            .filter(|planned| {
+                matches!(
+                    planned.priority,
+                    TilePlanPriority::Visible | TilePlanPriority::Fallback
+                )
+            })
+            .collect();
+        // The cap must be strictly below the must-have count for the test to bite.
+        let cap = must_have.len() - 1;
+        assert!(cap >= 1, "expected at least two must-have tiles");
+
+        let plan = plan_tile_loads(
+            &visible_tiles,
+            TilePlanOptions {
+                max_plan_tiles: Some(cap),
+                ..TilePlanOptions::default()
+            },
+        );
+
+        // Every Visible + Fallback tile survives despite the cap being smaller.
+        for planned in &must_have {
+            assert_eq!(plan.priority_for(planned.id), Some(planned.priority));
+        }
+        // The plan is floored at exactly the must-have count: no prefetch tier
+        // (Periphery/LookAhead/Child) leaked past the cap.
+        assert_eq!(plan.tiles().len(), must_have.len());
+        assert!(plan.tiles().iter().all(|planned| matches!(
+            planned.priority,
+            TilePlanPriority::Visible | TilePlanPriority::Fallback
+        )));
     }
 
     #[test]
