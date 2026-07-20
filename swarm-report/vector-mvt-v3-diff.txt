@@ -1,0 +1,2410 @@
+diff --git a/crates/osm-loader/Cargo.toml b/crates/osm-loader/Cargo.toml
+index b1aa85e..fdb316a 100644
+--- a/crates/osm-loader/Cargo.toml
++++ b/crates/osm-loader/Cargo.toml
+@@ -3,8 +3,19 @@ name = "osm-loader"
+ version.workspace = true
+ edition.workspace = true
+ 
++[features]
++default = ["raster-decode"]
++# Raster (PNG/WebP/JPEG) tile decoding. Owns the optional `image` dependency so
++# the flat `RasterTile` public API never leaks an `image` type downstream.
++raster-decode = ["dep:image"]
++# Vector (MVT / Mapbox Vector Tile) decoding via mvt-reader.
++vector = ["dep:mvt-reader", "dep:geo-types"]
++
+ [dependencies]
+ async-trait.workspace = true
++geo-types = { workspace = true, optional = true }
++image = { workspace = true, optional = true }
++mvt-reader = { workspace = true, optional = true }
+ osm-core.workspace = true
+ reqwest.workspace = true
+ thiserror.workspace = true
+diff --git a/crates/osm-loader/src/content.rs b/crates/osm-loader/src/content.rs
+new file mode 100644
+index 0000000..321f1b3
+--- /dev/null
++++ b/crates/osm-loader/src/content.rs
+@@ -0,0 +1,501 @@
++//! Decoded tile content and the decoder abstraction.
++//!
++//! A tile is supplied EITHER as raster (PNG/WebP/JPEG) OR as vector (MVT); the
++//! whole map instance runs one format, selected by [`TileFormat`]. Decoding is
++//! synchronous — it runs on the engine's CPU decode-worker pool, never on an
++//! async runtime — behind the [`TileDecoder`] trait, producing [`TileContent`].
++//!
++//! The public content types ([`TileContent`], [`RasterTile`], [`VectorTile`])
++//! are always available. The concrete decoders are feature-gated so their heavy
++//! dependencies stay out of downstream graphs: `RasterDecoder` behind
++//! `raster-decode` (owns `image`), `MvtDecoder` behind `vector` (owns
++//! `mvt-reader`/`geo-types`).
++
++use thiserror::Error;
++
++/// Tile delivery format for a single map instance.
++///
++/// This is a per-instance MODE, not a per-tile flag: an instance serves either
++/// raster or vector tiles, and the engine picks the decoder and the HTTP
++/// `Accept` header from it.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum TileFormat {
++    /// Raster tiles (PNG/WebP/JPEG).
++    Raster,
++    /// Vector tiles (Mapbox Vector Tile / MVT protobuf).
++    Vector,
++}
++
++impl TileFormat {
++    /// HTTP `Accept` header value appropriate for this tile format.
++    pub fn accept_header(self) -> &'static str {
++        match self {
++            TileFormat::Raster => "image/webp,image/png,image/jpeg,*/*;q=0.8",
++            TileFormat::Vector => "application/x-protobuf",
++        }
++    }
++}
++
++/// A decoded raster tile as flat, tightly-packed RGBA8 pixels.
++///
++/// Deliberately free of any `image` crate type so the raster decoder's optional
++/// `image` dependency never leaks into this crate's public API.
++#[derive(Debug, Clone)]
++pub struct RasterTile {
++    /// Tile width in pixels.
++    pub width: u32,
++    /// Tile height in pixels.
++    pub height: u32,
++    /// Row-major RGBA8 pixels; length is `width * height * 4`.
++    pub rgba: Vec<u8>,
++}
++
++/// A single point in tile-local integer coordinates (0..extent).
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct TilePoint {
++    pub x: i32,
++    pub y: i32,
++}
++
++/// A polygon in tile-local coordinates: one exterior ring plus zero or more
++/// interior (hole) rings.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct TilePolygon {
++    pub exterior: Vec<TilePoint>,
++    pub interiors: Vec<Vec<TilePoint>>,
++}
++
++/// Tile-local geometry of a vector feature.
++///
++/// Multi-geometries are flattened into the corresponding list variant, so a
++/// `Point`/`MultiPoint` both land in `Points`, a `LineString`/`MultiLineString`
++/// in `Lines`, and a `Polygon`/`MultiPolygon` in `Polygons`.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum VectorGeometry {
++    Points(Vec<TilePoint>),
++    Lines(Vec<Vec<TilePoint>>),
++    Polygons(Vec<TilePolygon>),
++}
++
++/// A property value attached to a vector feature (a tile "tag" value).
++#[derive(Debug, Clone, PartialEq)]
++pub enum FeatureValue {
++    String(String),
++    Float(f64),
++    Int(i64),
++    Uint(u64),
++    Bool(bool),
++    Null,
++}
++
++/// A single decoded vector feature: geometry plus its property tags.
++#[derive(Debug, Clone)]
++pub struct VectorFeature {
++    /// Optional feature id from the tile.
++    pub id: Option<u64>,
++    /// Tile-local geometry.
++    pub geometry: VectorGeometry,
++    /// Feature property tags (key -> value).
++    pub tags: std::collections::HashMap<String, FeatureValue>,
++}
++
++/// A decoded vector layer.
++#[derive(Debug, Clone)]
++pub struct VectorLayer {
++    /// Layer name as declared in the tile.
++    pub name: String,
++    /// The layer coordinate extent (tile-local units per tile edge). Read from
++    /// the tile — not hardcoded to 4096.
++    pub extent: u32,
++    /// Features in the layer.
++    pub features: Vec<VectorFeature>,
++}
++
++/// A decoded vector tile: tile-local geometry only, no tessellation.
++#[derive(Debug, Clone, Default)]
++pub struct VectorTile {
++    pub layers: Vec<VectorLayer>,
++}
++
++impl VectorTile {
++    /// Rough heap-size estimate (bytes) for cache accounting.
++    fn size_bytes(&self) -> usize {
++        let mut total = 0usize;
++        for layer in &self.layers {
++            total += layer.name.len();
++            for feature in &layer.features {
++                total += match &feature.geometry {
++                    VectorGeometry::Points(points) => {
++                        points.len() * std::mem::size_of::<TilePoint>()
++                    }
++                    VectorGeometry::Lines(lines) => lines
++                        .iter()
++                        .map(|line| line.len() * std::mem::size_of::<TilePoint>())
++                        .sum(),
++                    VectorGeometry::Polygons(polygons) => polygons
++                        .iter()
++                        .map(|polygon| {
++                            let exterior = polygon.exterior.len();
++                            let interiors: usize =
++                                polygon.interiors.iter().map(|ring| ring.len()).sum();
++                            (exterior + interiors) * std::mem::size_of::<TilePoint>()
++                        })
++                        .sum(),
++                };
++                for (key, value) in &feature.tags {
++                    total += key.len();
++                    total += match value {
++                        FeatureValue::String(text) => text.len(),
++                        _ => std::mem::size_of::<FeatureValue>(),
++                    };
++                }
++            }
++        }
++        total
++    }
++}
++
++/// Decoded tile payload: exactly one format per instance.
++#[derive(Debug, Clone)]
++pub enum TileContent {
++    Raster(RasterTile),
++    Vector(VectorTile),
++}
++
++impl TileContent {
++    /// Approximate in-memory size in bytes, used for RAM-cache budgeting.
++    pub fn size_bytes(&self) -> usize {
++        match self {
++            TileContent::Raster(raster) => raster.rgba.len(),
++            TileContent::Vector(vector) => vector.size_bytes(),
++        }
++    }
++}
++
++/// Error produced when decoding raw tile bytes fails.
++#[derive(Debug, Error)]
++pub enum DecodeError {
++    /// Raster (image) decoding failed. The message is preserved verbatim from
++    /// the raster decoder so existing raster diagnostics are unchanged.
++    #[error("{0}")]
++    Raster(String),
++    /// Vector (MVT) decoding failed.
++    #[error("{0}")]
++    Vector(String),
++}
++
++/// Synchronous tile decoder.
++///
++/// Implementations run on the engine's CPU decode-worker pool (a plain thread
++/// pool), so `decode` is intentionally synchronous and must never block on an
++/// async runtime.
++pub trait TileDecoder: Send + Sync {
++    fn decode(&self, bytes: Vec<u8>) -> Result<TileContent, DecodeError>;
++}
++
++// --- Raster decoder --------------------------------------------------------
++
++/// Magic prefix identifying the engine's pre-decoded raw-RGBA cache format.
++#[cfg(feature = "raster-decode")]
++const RAW_RGBA_CACHE_MAGIC: &[u8; 8] = b"OSMRGBA1";
++
++/// Decodes raster tiles (PNG/WebP/JPEG, plus the raw-RGBA cache fast-path) into
++/// [`RasterTile`].
++#[cfg(feature = "raster-decode")]
++#[derive(Debug, Clone, Copy, Default)]
++pub struct RasterDecoder;
++
++#[cfg(feature = "raster-decode")]
++impl RasterDecoder {
++    pub fn new() -> Self {
++        Self
++    }
++}
++
++#[cfg(feature = "raster-decode")]
++impl TileDecoder for RasterDecoder {
++    fn decode(&self, bytes: Vec<u8>) -> Result<TileContent, DecodeError> {
++        decode_raster_bytes(bytes)
++            .map(TileContent::Raster)
++            .map_err(DecodeError::Raster)
++    }
++}
++
++// Body moved verbatim from the engine's former `decode_tile_bytes`; behavior is
++// preserved 1:1 (including the `OSMRGBA1` fast-path and error message text).
++#[cfg(feature = "raster-decode")]
++fn decode_raster_bytes(bytes: Vec<u8>) -> Result<RasterTile, String> {
++    use image::GenericImageView;
++
++    // Pre-decoded-RGBA cache format: tiles the engine previously wrote back to
++    // disk as raw RGBA (8-byte magic + u32 width + u32 height + pixels), decoded
++    // here without going through the image codec path.
++    if bytes.len() > 16 && &bytes[..8] == RAW_RGBA_CACHE_MAGIC {
++        let width = u32::from_le_bytes(
++            bytes[8..12]
++                .try_into()
++                .map_err(|_| "raw RGBA tile width header is invalid".to_owned())?,
++        );
++        let height = u32::from_le_bytes(
++            bytes[12..16]
++                .try_into()
++                .map_err(|_| "raw RGBA tile height header is invalid".to_owned())?,
++        );
++        let rgba = bytes[16..].to_vec();
++        let expected = width
++            .checked_mul(height)
++            .and_then(|pixels| pixels.checked_mul(4))
++            .ok_or_else(|| "raw RGBA tile dimensions overflow".to_owned())?
++            as usize;
++        if rgba.len() == expected {
++            return Ok(RasterTile {
++                width,
++                height,
++                rgba,
++            });
++        }
++        return Err(format!(
++            "raw RGBA tile has {} bytes, expected {} for {}x{}",
++            rgba.len(),
++            expected,
++            width,
++            height
++        ));
++    }
++
++    let image = image::load_from_memory(&bytes).map_err(|error| {
++        format!(
++            "failed to decode tile bytes: {error}; len={} first_bytes={}",
++            bytes.len(),
++            first_bytes_hex(&bytes)
++        )
++    })?;
++    let (width, height) = image.dimensions();
++    Ok(RasterTile {
++        width,
++        height,
++        rgba: image.to_rgba8().into_raw(),
++    })
++}
++
++#[cfg(feature = "raster-decode")]
++fn first_bytes_hex(bytes: &[u8]) -> String {
++    bytes
++        .iter()
++        .take(16)
++        .map(|byte| format!("{byte:02x}"))
++        .collect::<Vec<_>>()
++        .join(" ")
++}
++
++// --- Vector (MVT) decoder --------------------------------------------------
++
++/// Decodes Mapbox Vector Tile (MVT) protobuf bytes into [`VectorTile`] using
++/// `mvt-reader`. Coordinates are requested as `i32` so geometry is kept in
++/// native tile-local integer units.
++#[cfg(feature = "vector")]
++#[derive(Debug, Clone, Copy, Default)]
++pub struct MvtDecoder;
++
++#[cfg(feature = "vector")]
++impl MvtDecoder {
++    pub fn new() -> Self {
++        Self
++    }
++}
++
++#[cfg(feature = "vector")]
++impl TileDecoder for MvtDecoder {
++    fn decode(&self, bytes: Vec<u8>) -> Result<TileContent, DecodeError> {
++        use mvt_reader::Reader;
++
++        let reader = Reader::new(bytes).map_err(|error| DecodeError::Vector(error.to_string()))?;
++        let metadata = reader
++            .get_layer_metadata()
++            .map_err(|error| DecodeError::Vector(error.to_string()))?;
++
++        let mut layers = Vec::with_capacity(metadata.len());
++        for layer in &metadata {
++            let features_raw = reader
++                .get_features_as::<i32>(layer.layer_index)
++                .map_err(|error| DecodeError::Vector(error.to_string()))?;
++            let mut features = Vec::with_capacity(features_raw.len());
++            for feature in features_raw {
++                let Some(geometry) = convert_geometry(&feature.geometry) else {
++                    // Geometry kinds MVT never emits (GeometryCollection, Line,
++                    // Rect, Triangle) are skipped rather than failing the tile.
++                    continue;
++                };
++                features.push(VectorFeature {
++                    id: feature.id,
++                    geometry,
++                    tags: convert_tags(feature.properties),
++                });
++            }
++            layers.push(VectorLayer {
++                name: layer.name.clone(),
++                extent: layer.extent,
++                features,
++            });
++        }
++
++        Ok(TileContent::Vector(VectorTile { layers }))
++    }
++}
++
++#[cfg(feature = "vector")]
++fn convert_geometry(geometry: &geo_types::Geometry<i32>) -> Option<VectorGeometry> {
++    use geo_types::Geometry;
++
++    match geometry {
++        Geometry::Point(point) => Some(VectorGeometry::Points(vec![coord_to_point(&point.0)])),
++        Geometry::MultiPoint(points) => Some(VectorGeometry::Points(
++            points.0.iter().map(|point| coord_to_point(&point.0)).collect(),
++        )),
++        Geometry::LineString(line) => {
++            Some(VectorGeometry::Lines(vec![line_string_to_points(line)]))
++        }
++        Geometry::MultiLineString(lines) => Some(VectorGeometry::Lines(
++            lines.0.iter().map(line_string_to_points).collect(),
++        )),
++        Geometry::Polygon(polygon) => {
++            Some(VectorGeometry::Polygons(vec![polygon_to_tile(polygon)]))
++        }
++        Geometry::MultiPolygon(polygons) => Some(VectorGeometry::Polygons(
++            polygons.0.iter().map(polygon_to_tile).collect(),
++        )),
++        _ => None,
++    }
++}
++
++#[cfg(feature = "vector")]
++fn coord_to_point(coord: &geo_types::Coord<i32>) -> TilePoint {
++    TilePoint {
++        x: coord.x,
++        y: coord.y,
++    }
++}
++
++#[cfg(feature = "vector")]
++fn line_string_to_points(line: &geo_types::LineString<i32>) -> Vec<TilePoint> {
++    line.0.iter().map(coord_to_point).collect()
++}
++
++#[cfg(feature = "vector")]
++fn polygon_to_tile(polygon: &geo_types::Polygon<i32>) -> TilePolygon {
++    TilePolygon {
++        exterior: line_string_to_points(polygon.exterior()),
++        interiors: polygon
++            .interiors()
++            .iter()
++            .map(line_string_to_points)
++            .collect(),
++    }
++}
++
++#[cfg(feature = "vector")]
++fn convert_tags(
++    properties: Option<std::collections::HashMap<String, mvt_reader::feature::Value>>,
++) -> std::collections::HashMap<String, FeatureValue> {
++    use mvt_reader::feature::Value;
++
++    let Some(properties) = properties else {
++        return std::collections::HashMap::new();
++    };
++    properties
++        .into_iter()
++        .map(|(key, value)| {
++            let value = match value {
++                Value::String(text) => FeatureValue::String(text),
++                Value::Float(number) => FeatureValue::Float(f64::from(number)),
++                Value::Double(number) => FeatureValue::Float(number),
++                Value::Int(number) | Value::SInt(number) => FeatureValue::Int(number),
++                Value::UInt(number) => FeatureValue::Uint(number),
++                Value::Bool(flag) => FeatureValue::Bool(flag),
++                Value::Null => FeatureValue::Null,
++            };
++            (key, value)
++        })
++        .collect()
++}
++
++#[cfg(all(test, feature = "vector"))]
++mod tests {
++    use super::*;
++
++    // A minimal hand-crafted MVT: one layer "roads" (extent 4096) with a single
++    // LineString feature (2 points). Built as raw protobuf bytes so no real tile
++    // fixture is committed. Wire format (vector_tile.proto):
++    //   Tile.layers = field 3 (message)
++    //   Layer.version = field 15 (varint), .name = 1 (string),
++    //        .features = 2 (message), .extent = 5 (varint)
++    //   Feature.type = 3 (enum: 2 = LINESTRING), .geometry = 4 (packed uint32)
++    // Geometry for a 2-point line: MoveTo(1) + (dx,dy), LineTo(1) + (dx,dy)
++    //   command = (count << 3) | id; params are zigzag-encoded.
++    fn minimal_line_tile() -> Vec<u8> {
++        // geometry: MoveTo count=1 -> (1<<3)|1 = 9; params zigzag(5)=10, zigzag(6)=12
++        //           LineTo count=1 -> (1<<3)|2 = 10; params zigzag(10)=20, zigzag(0)=0
++        let geometry: [u8; 6] = [9, 10, 12, 10, 20, 0];
++
++        let mut feature = Vec::new();
++        // field 3 (type), varint, LINESTRING = 2
++        feature.push((3 << 3) | 0);
++        feature.push(2);
++        // field 4 (geometry), packed uint32 -> length-delimited
++        feature.push((4 << 3) | 2);
++        feature.push(geometry.len() as u8);
++        feature.extend_from_slice(&geometry);
++
++        let mut layer = Vec::new();
++        // field 15 (version) = 2
++        layer.push((15 << 3) | 0);
++        layer.push(2);
++        // field 1 (name) = "roads"
++        layer.push((1 << 3) | 2);
++        layer.push(5);
++        layer.extend_from_slice(b"roads");
++        // field 2 (features) = feature message
++        layer.push((2 << 3) | 2);
++        layer.push(feature.len() as u8);
++        layer.extend_from_slice(&feature);
++        // field 5 (extent) = 4096
++        layer.push((5 << 3) | 0);
++        // 4096 as varint: 0x80 0x20
++        layer.push(0x80);
++        layer.push(0x20);
++
++        let mut tile = Vec::new();
++        // field 3 (layers) = layer message
++        tile.push((3 << 3) | 2);
++        tile.push(layer.len() as u8);
++        tile.extend_from_slice(&layer);
++        tile
++    }
++
++    #[test]
++    fn mvt_decoder_decodes_layer_features_and_geometry() {
++        let decoder = MvtDecoder::new();
++        let content = decoder.decode(minimal_line_tile()).expect("decode ok");
++
++        let TileContent::Vector(tile) = content else {
++            panic!("expected vector content");
++        };
++        assert_eq!(tile.layers.len(), 1);
++        let layer = &tile.layers[0];
++        assert_eq!(layer.name, "roads");
++        assert_eq!(layer.extent, 4096);
++        assert_eq!(layer.features.len(), 1);
++
++        match &layer.features[0].geometry {
++            VectorGeometry::Lines(lines) => {
++                assert_eq!(lines.len(), 1);
++                // MoveTo (5,6) then LineTo delta (10,0) -> absolute (15,6).
++                assert_eq!(
++                    lines[0],
++                    vec![TilePoint { x: 5, y: 6 }, TilePoint { x: 15, y: 6 }]
++                );
++            }
++            other => panic!("expected line geometry, got {other:?}"),
++        }
++    }
++}
+diff --git a/crates/osm-loader/src/lib.rs b/crates/osm-loader/src/lib.rs
+index 3cb52f3..35b15b4 100644
+--- a/crates/osm-loader/src/lib.rs
++++ b/crates/osm-loader/src/lib.rs
+@@ -1,8 +1,10 @@
+ pub mod cache;
++pub mod content;
+ pub mod error;
+ pub mod source;
+ 
+ pub use cache::FileTileCache;
++pub use content::{DecodeError, TileContent, TileDecoder, TileFormat};
+ pub use error::TileLoadError;
+ pub use osm_core::{CoreError, TileId};
+ pub use source::{CachedTileSource, HttpTileSource, TileSource};
+diff --git a/crates/osm-loader/src/source.rs b/crates/osm-loader/src/source.rs
+index ed62a9c..ab4f638 100644
+--- a/crates/osm-loader/src/source.rs
++++ b/crates/osm-loader/src/source.rs
+@@ -5,10 +5,9 @@ use std::sync::Arc;
+ use std::time::Duration;
+ use tokio::sync::{Mutex, Notify, futures::OwnedNotified};
+ 
+-use crate::{FileTileCache, TileError, TileId};
++use crate::{FileTileCache, TileError, TileFormat, TileId};
+ 
+ const TILE_USER_AGENT: &str = "osm-tile-engine/0.1";
+-const TILE_ACCEPT_HEADER: &str = "image/webp,image/png,image/jpeg,*/*;q=0.8";
+ const TILE_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+ const TILE_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+ 
+@@ -21,10 +20,22 @@ pub trait TileSource: Send + Sync {
+ pub struct HttpTileSource {
+     url_template: String,
+     client: reqwest::Client,
++    // Accept header sent per request; chosen by tile format (raster image/* vs
++    // vector application/x-protobuf).
++    accept: &'static str,
+ }
+ 
+ impl HttpTileSource {
++    /// Creates a raster tile source (raster is the default format).
+     pub fn new(url_template: impl Into<String>) -> Result<Self, TileError> {
++        Self::with_format(url_template, TileFormat::Raster)
++    }
++
++    /// Creates a tile source whose `Accept` header matches the given format.
++    pub fn with_format(
++        url_template: impl Into<String>,
++        format: TileFormat,
++    ) -> Result<Self, TileError> {
+         let url_template = url_template.into();
+ 
+         if !url_template.contains("{z}")
+@@ -41,6 +52,7 @@ impl HttpTileSource {
+                 .connect_timeout(TILE_HTTP_CONNECT_TIMEOUT)
+                 .timeout(TILE_HTTP_REQUEST_TIMEOUT)
+                 .build()?,
++            accept: format.accept_header(),
+         })
+     }
+ 
+@@ -63,7 +75,7 @@ impl TileSource for HttpTileSource {
+         let response = self
+             .client
+             .get(self.tile_url(id))
+-            .header(ACCEPT, HeaderValue::from_static(TILE_ACCEPT_HEADER))
++            .header(ACCEPT, HeaderValue::from_static(self.accept))
+             .send()
+             .await?;
+         let status = response.status();
+diff --git a/crates/osm-renderer/Cargo.toml b/crates/osm-renderer/Cargo.toml
+index 6a25853..bb56cba 100644
+--- a/crates/osm-renderer/Cargo.toml
++++ b/crates/osm-renderer/Cargo.toml
+@@ -5,5 +5,7 @@ edition.workspace = true
+ 
+ [dependencies]
+ osm-core.workspace = true
++# Inherits default-features = false from the workspace, so the raster decoder's
++# `image` dependency never enters osm-renderer's graph.
+ osm-loader.workspace = true
+ thiserror.workspace = true
+diff --git a/crates/osm-tile-engine/Cargo.toml b/crates/osm-tile-engine/Cargo.toml
+index 70715fe..e01c507 100644
+--- a/crates/osm-tile-engine/Cargo.toml
++++ b/crates/osm-tile-engine/Cargo.toml
+@@ -10,16 +10,34 @@ crate-type = ["lib", "cdylib", "staticlib"]
+ [features]
+ default = []
+ mobile = ["dep:uniffi", "uniffi/tokio"]
+-android-renderer = ["dep:image", "dep:jni", "dep:wgpu"]
++# Portable wgpu GPU core without Android FFI (desktop harness, Linux). Raster
++# decoding (and its `image` dep) comes in via osm-loader/raster-decode.
++desktop = ["dep:log", "dep:wgpu", "osm-loader/raster-decode"]
++android-renderer = ["dep:jni", "dep:log", "dep:wgpu", "osm-loader/raster-decode"]
++# Vector (MVT) tile decoding + GPU tessellation render path (lyon).
++vector = ["osm-loader/vector", "dep:lyon"]
+ uniffi-cli = ["dep:uniffi", "uniffi/cli"]
+ 
+ [dependencies]
+-image = { workspace = true, optional = true }
+ jni = { workspace = true, optional = true }
++log = { workspace = true, optional = true }
++lyon = { workspace = true, optional = true }
+ osm-core.workspace = true
++# Inherits default-features = false; the raster/vector decoders are pulled in per
++# engine feature so a mobile-only build stays free of `image`/`mvt-reader`.
+ osm-loader.workspace = true
+ osm-renderer.workspace = true
+ thiserror.workspace = true
+ tokio.workspace = true
+ uniffi = { workspace = true, optional = true }
+ wgpu = { workspace = true, optional = true }
++
++# Desktop harness (winit `desktop` example) only. Kept in dev-dependencies so
++# winit/env_logger never enter the shipped cdylib/staticlib dependency graph.
++[dev-dependencies]
++env_logger = { workspace = true }
++winit = { workspace = true }
++
++[[example]]
++name = "desktop"
++required-features = ["desktop"]
+diff --git a/crates/osm-tile-engine/examples/desktop.rs b/crates/osm-tile-engine/examples/desktop.rs
+new file mode 100644
+index 0000000..88fa45f
+--- /dev/null
++++ b/crates/osm-tile-engine/examples/desktop.rs
+@@ -0,0 +1,243 @@
++//! Linux desktop harness for the raster tile renderer.
++//!
++//! Opens a winit window (X11) and drives the shared GPU renderer through the
++//! public desktop facade (`AndroidMapRenderer::{new, surface_created, resize,
++//! set_camera}`), feeding the same `RenderCommand` channel the Android side
++//! drives via JNI. Renders raster tiles from a local server with mouse-drag pan
++//! and scroll zoom.
++//!
++//! Run with:
++//!   cargo run -p osm-tile-engine --example desktop --features desktop
++
++use std::sync::Arc;
++
++use osm_tile_engine::MapCamera;
++use osm_tile_engine::android_renderer::{AndroidMapRenderer, TileFormat};
++use winit::application::ApplicationHandler;
++use winit::dpi::{LogicalSize, PhysicalPosition};
++use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
++use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
++use winit::window::{Window, WindowId};
++
++// Default local raster tile server (overridable via the TILE_URL env var).
++const TILE_URL_TEMPLATE: &str = "http://localhost:8080/tile/{z}/{x}/{y}.png";
++// Default local vector (MVT) tile server, used when TILE_FORMAT=vector and no
++// TILE_URL is given.
++const VECTOR_TILE_URL_TEMPLATE: &str = "http://localhost:3000/planet_osm_line/{z}/{x}/{y}";
++// Web-Mercator tile size; world width/height in px is TILE_SIZE * 2^zoom.
++const TILE_SIZE_PX: f64 = 256.0;
++// Web-Mercator latitude limit — beyond this the projection is undefined.
++const MAX_MERCATOR_LAT: f64 = 85.051_128_78;
++// Demo zoom range (the local OSM server typically serves up to z19).
++const MIN_ZOOM: f64 = 1.0;
++const MAX_ZOOM: f64 = 19.0;
++
++struct DesktopMap {
++    // Kept alive for the surface lifetime; the renderer also holds a clone.
++    window: Option<Arc<Window>>,
++    renderer: Option<AndroidMapRenderer>,
++    // Camera state, mirrored here so pan/zoom can mutate then re-send it.
++    center_lat: f64,
++    center_lon: f64,
++    zoom: f64,
++    // Pointer state for drag-to-pan (physical pixels).
++    cursor: PhysicalPosition<f64>,
++    dragging: bool,
++}
++
++impl DesktopMap {
++    fn new() -> Self {
++        Self {
++            window: None,
++            renderer: None,
++            center_lat: 0.0,
++            center_lon: 0.0,
++            zoom: 2.0,
++            cursor: PhysicalPosition::new(0.0, 0.0),
++            dragging: false,
++        }
++    }
++
++    // Push the current camera state to the renderer (bearing/pitch fixed at 0;
++    // set_camera coalesces on the worker so per-move sends are cheap).
++    fn send_camera(&self) {
++        let Some(renderer) = self.renderer.as_ref() else {
++            return;
++        };
++        renderer.set_camera(MapCamera {
++            center_lat: self.center_lat,
++            center_lon: self.center_lon,
++            zoom: self.zoom,
++            bearing: 0.0,
++            pitch: 0.0,
++        });
++    }
++}
++
++// --- Approximate screen-delta -> geo mapping (Web Mercator) ---------------
++// One screen pixel maps to one world pixel at the current zoom (the renderer
++// uses the same 1:1 world/screen scale at integer zoom). Longitude is linear;
++// latitude is unprojected through the Mercator y transform. This is an
++// approximation good enough for interactive panning, not a precise inverse of
++// the renderer's sub-tile fractional-zoom scaling.
++fn world_size_px(zoom: f64) -> f64 {
++    TILE_SIZE_PX * 2_f64.powf(zoom)
++}
++
++fn lat_to_world_y(lat: f64, zoom: f64) -> f64 {
++    let lat = lat.clamp(-MAX_MERCATOR_LAT, MAX_MERCATOR_LAT);
++    let lat_rad = lat.to_radians();
++    let y_norm = (1.0 - (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / std::f64::consts::PI) / 2.0;
++    y_norm * world_size_px(zoom)
++}
++
++fn world_y_to_lat(world_y: f64, zoom: f64) -> f64 {
++    let y_norm = world_y / world_size_px(zoom);
++    let n = std::f64::consts::PI * (1.0 - 2.0 * y_norm);
++    n.sinh().atan().to_degrees()
++}
++
++impl ApplicationHandler for DesktopMap {
++    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
++        // Desktop resumes once; guard against re-entry recreating everything.
++        if self.renderer.is_some() {
++            return;
++        }
++
++        let attributes = Window::default_attributes()
++            .with_title("osm-tile-engine — desktop")
++            .with_inner_size(LogicalSize::new(1024.0, 768.0));
++        let window = match event_loop.create_window(attributes) {
++            Ok(window) => Arc::new(window),
++            Err(error) => {
++                log::error!("failed to create window: {error}");
++                event_loop.exit();
++                return;
++            }
++        };
++
++        let size = window.inner_size();
++        let density = window.scale_factor();
++
++        // Format + URL come from the environment so the same harness drives both
++        // paths: TILE_FORMAT=vector selects the MVT path; TILE_URL overrides the
++        // per-format default template.
++        let format = match std::env::var("TILE_FORMAT").as_deref() {
++            Ok("vector") => TileFormat::Vector,
++            _ => TileFormat::Raster,
++        };
++        let default_url = match format {
++            TileFormat::Vector => VECTOR_TILE_URL_TEMPLATE,
++            TileFormat::Raster => TILE_URL_TEMPLATE,
++        };
++        let tile_url = std::env::var("TILE_URL").unwrap_or_else(|_| default_url.to_owned());
++        log::info!("tile source format={format:?} url={tile_url}");
++
++        // The constructor already adds the default "base" tile layer from this
++        // URL template, so no explicit add_tile_layer is needed.
++        let cache_dir = std::env::temp_dir().join("osm-tile-engine-desktop-cache");
++        let renderer = match AndroidMapRenderer::new(
++            tile_url,
++            cache_dir.to_string_lossy().into_owned(),
++            format,
++        ) {
++            Ok(renderer) => renderer,
++            Err(error) => {
++                log::error!("failed to create renderer: {error}");
++                event_loop.exit();
++                return;
++            }
++        };
++
++        // Drive sequence mirrors jni_bridge: surface -> resize -> camera.
++        renderer.surface_created(Box::new(window.clone()));
++        renderer.resize(size.width, size.height, density);
++
++        self.window = Some(window);
++        self.renderer = Some(renderer);
++        self.send_camera();
++    }
++
++    fn window_event(
++        &mut self,
++        event_loop: &ActiveEventLoop,
++        _window_id: WindowId,
++        event: WindowEvent,
++    ) {
++        match event {
++            WindowEvent::CloseRequested => {
++                log::info!("close requested; exiting");
++                event_loop.exit();
++            }
++            WindowEvent::Resized(size) => {
++                let density = self
++                    .window
++                    .as_ref()
++                    .map(|window| window.scale_factor())
++                    .unwrap_or(1.0);
++                if let Some(renderer) = self.renderer.as_ref() {
++                    renderer.resize(size.width, size.height, density);
++                }
++            }
++            WindowEvent::RedrawRequested => {
++                // The renderer worker presents on its own frame timer; nothing to
++                // do here beyond acknowledging the redraw request.
++            }
++            WindowEvent::CursorMoved { position, .. } => {
++                if self.dragging {
++                    let dx = position.x - self.cursor.x;
++                    let dy = position.y - self.cursor.y;
++                    let world = world_size_px(self.zoom);
++                    // Drag right -> reveal area to the west -> center moves west.
++                    self.center_lon -= dx / world * 360.0;
++                    if self.center_lon > 180.0 {
++                        self.center_lon -= 360.0;
++                    } else if self.center_lon < -180.0 {
++                        self.center_lon += 360.0;
++                    }
++                    // Drag down -> reveal area to the north -> center moves north.
++                    let world_y = lat_to_world_y(self.center_lat, self.zoom) - dy;
++                    self.center_lat =
++                        world_y_to_lat(world_y, self.zoom).clamp(-MAX_MERCATOR_LAT, MAX_MERCATOR_LAT);
++                    self.send_camera();
++                }
++                self.cursor = position;
++            }
++            WindowEvent::MouseInput { state, button, .. } => {
++                if button == MouseButton::Left {
++                    self.dragging = state == ElementState::Pressed;
++                }
++            }
++            WindowEvent::MouseWheel { delta, .. } => {
++                // One wheel notch ~= one quarter zoom level; approximate.
++                let steps = match delta {
++                    MouseScrollDelta::LineDelta(_, y) => f64::from(y),
++                    MouseScrollDelta::PixelDelta(pos) => pos.y / 120.0,
++                };
++                self.zoom = (self.zoom + steps * 0.25).clamp(MIN_ZOOM, MAX_ZOOM);
++                self.send_camera();
++            }
++            _ => {}
++        }
++    }
++}
++
++fn main() {
++    // Route the renderer's `log` output (and ours) to the terminal.
++    env_logger::init();
++
++    let event_loop = match EventLoop::new() {
++        Ok(event_loop) => event_loop,
++        Err(error) => {
++            log::error!("failed to create event loop: {error}");
++            return;
++        }
++    };
++    // Redraw only on events; the renderer worker drives frames independently.
++    event_loop.set_control_flow(ControlFlow::Wait);
++
++    let mut app = DesktopMap::new();
++    if let Err(error) = event_loop.run_app(&mut app) {
++        log::error!("event loop terminated with error: {error}");
++    }
++}
+diff --git a/crates/osm-tile-engine/src/android_renderer.rs b/crates/osm-tile-engine/src/android_renderer.rs
+index e098ef7..71335a6 100644
+--- a/crates/osm-tile-engine/src/android_renderer.rs
++++ b/crates/osm-tile-engine/src/android_renderer.rs
+@@ -1,8 +1,10 @@
+ use std::collections::{HashMap, HashSet};
++// Android FFI-only C types (log write + ANativeWindow); unused off-Android.
++#[cfg(target_os = "android")]
+ use std::ffi::{CString, c_char, c_int, c_void};
+ use std::path::PathBuf;
++#[cfg(target_os = "android")]
+ use std::ptr::NonNull;
+-#[cfg(feature = "mobile")]
+ use std::sync::Arc;
+ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+ use std::thread::{self, JoinHandle};
+@@ -15,22 +17,40 @@ use crate::tile_request_queue::{
+     pending_metadata_matches,
+ };
+ use crate::tile_retention::should_evict_for_zoom;
+-use image::GenericImageView;
++// JNI bindings are Android-only; the GPU core compiles without them off-Android.
++#[cfg(target_os = "android")]
+ use jni::JNIEnv;
++#[cfg(target_os = "android")]
+ use jni::objects::{JClass, JObject, JString};
++#[cfg(target_os = "android")]
+ use jni::sys::{jboolean, jdouble, jfloat, jint, jlong};
++// Off-Android the desktop surface is built from any raw-window-handle provider.
++#[cfg(not(target_os = "android"))]
++use wgpu::rwh::{HasDisplayHandle, HasWindowHandle};
+ use osm_core::TileId;
+-use osm_loader::{CachedTileSource, FileTileCache, HttpTileSource, TileSource};
++use osm_loader::content::{RasterDecoder, RasterTile};
++use osm_loader::{
++    CachedTileSource, FileTileCache, HttpTileSource, TileContent, TileDecoder, TileSource,
++};
++// Re-exported so the desktop harness / JNI can name the format on the public
++// constructor without depending on `osm-loader` directly.
++pub use osm_loader::TileFormat;
+ use osm_renderer::{
+     LayerId, MapCamera, MapLayer, RenderState, RenderViewport, TileLayer, TileLoadPlan,
+     TilePlanOptions, TilePlanPriority, plan_tile_loads, position_tile,
+ };
+ 
+ const DEFAULT_TILE_LAYER_ID: &str = "base";
++// Android logcat tag + priority levels — only referenced by the Android log sink.
++#[cfg(target_os = "android")]
+ const LOG_TAG: &str = "OsmTileEngine";
++#[cfg(target_os = "android")]
+ const ANDROID_LOG_DEBUG: c_int = 3;
++#[cfg(target_os = "android")]
+ const ANDROID_LOG_INFO: c_int = 4;
++#[cfg(target_os = "android")]
+ const ANDROID_LOG_WARN: c_int = 5;
++#[cfg(target_os = "android")]
+ const ANDROID_LOG_ERROR: c_int = 6;
+ const CLEAR_COLOR: wgpu::Color = wgpu::Color {
+     r: 0.02,
+@@ -69,6 +89,46 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+ const TEXTURED_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
+     wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2];
+ 
++// Vector render path: draws tessellated geometry with a per-tile transform
++// (normalized tile-local -> clip space) supplied as a dynamic-offset uniform.
++#[cfg(feature = "vector")]
++const VECTOR_SHADER: &str = r#"
++struct TileTransform {
++    scale: vec2<f32>,
++    offset: vec2<f32>,
++}
++
++@group(0) @binding(0)
++var<uniform> tile_transform: TileTransform;
++
++struct VertexOutput {
++    @builtin(position) position: vec4<f32>,
++    @location(0) color: vec4<f32>,
++}
++
++@vertex
++fn vs_main(
++    @location(0) position: vec2<f32>,
++    @location(1) color: vec4<f32>,
++) -> VertexOutput {
++    var out: VertexOutput;
++    out.position = vec4<f32>(position * tile_transform.scale + tile_transform.offset, 0.0, 1.0);
++    out.color = color;
++    return out;
++}
++
++@fragment
++fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
++    return in.color;
++}
++"#;
++#[cfg(feature = "vector")]
++const VECTOR_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
++    wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4];
++// Size of one `TileTransform` uniform (two vec2<f32>); std140-friendly at 16 B.
++#[cfg(feature = "vector")]
++const TILE_TRANSFORM_SIZE: u64 = 16;
++
+ const MB: usize = 1024 * 1024;
+ const DEFAULT_RAM_TILE_CACHE_LIMIT_BYTES: usize = 96 * MB;
+ const DEFAULT_GPU_TILE_CACHE_LIMIT_BYTES: usize = 128 * MB;
+@@ -271,8 +331,16 @@ impl<T> SizedLruCache<T> {
+     }
+ }
+ 
++// ---------------------------------------------------------------------------
++// Android FFI — only compiled when targeting Android. The `#[link]` blocks
++// reference libandroid/liblog, which do not exist on desktop, so they must be
++// gated by `target_os` (not by feature): a Linux smoke build of
++// `--features android-renderer` excludes them and links the GPU core alone.
++// ---------------------------------------------------------------------------
++#[cfg(target_os = "android")]
+ type ANativeWindow = c_void;
+ 
++#[cfg(target_os = "android")]
+ #[link(name = "android")]
+ unsafe extern "C" {
+     fn ANativeWindow_fromSurface(
+@@ -282,11 +350,13 @@ unsafe extern "C" {
+     fn ANativeWindow_release(window: *mut ANativeWindow);
+ }
+ 
++#[cfg(target_os = "android")]
+ #[link(name = "log")]
+ unsafe extern "C" {
+     fn __android_log_write(prio: c_int, tag: *const c_char, text: *const c_char) -> c_int;
+ }
+ 
++#[cfg(target_os = "android")]
+ fn log_android(priority: c_int, message: impl AsRef<str>) {
+     let Ok(tag) = CString::new(LOG_TAG) else {
+         return;
+@@ -301,29 +371,46 @@ fn log_android(priority: c_int, message: impl AsRef<str>) {
+     }
+ }
+ 
++// Logging shim: on Android these route to logcat via `__android_log_write`
++// (original behavior); off-Android they route to the `log` crate facade.
+ fn log_debug(message: impl AsRef<str>) {
++    #[cfg(target_os = "android")]
+     log_android(ANDROID_LOG_DEBUG, message);
++    #[cfg(not(target_os = "android"))]
++    log::debug!("{}", message.as_ref());
+ }
+ 
+ fn log_info(message: impl AsRef<str>) {
++    #[cfg(target_os = "android")]
+     log_android(ANDROID_LOG_INFO, message);
++    #[cfg(not(target_os = "android"))]
++    log::info!("{}", message.as_ref());
+ }
+ 
+ fn log_warn(message: impl AsRef<str>) {
++    #[cfg(target_os = "android")]
+     log_android(ANDROID_LOG_WARN, message);
++    #[cfg(not(target_os = "android"))]
++    log::warn!("{}", message.as_ref());
+ }
+ 
+ fn log_error(message: impl AsRef<str>) {
++    #[cfg(target_os = "android")]
+     log_android(ANDROID_LOG_ERROR, message);
++    #[cfg(not(target_os = "android"))]
++    log::error!("{}", message.as_ref());
+ }
+ 
++#[cfg(target_os = "android")]
+ #[derive(Debug)]
+ struct NativeWindow {
+     ptr: NonNull<ANativeWindow>,
+ }
+ 
++#[cfg(target_os = "android")]
+ unsafe impl Send for NativeWindow {}
+ 
++#[cfg(target_os = "android")]
+ impl NativeWindow {
+     fn from_surface(env: &JNIEnv<'_>, surface: &JObject<'_>) -> Option<Self> {
+         let ptr =
+@@ -336,12 +423,43 @@ impl NativeWindow {
+     }
+ }
+ 
++#[cfg(target_os = "android")]
+ impl Drop for NativeWindow {
+     fn drop(&mut self) {
+         unsafe { ANativeWindow_release(self.ptr.as_ptr()) };
+     }
+ }
+ 
++// ---------------------------------------------------------------------------
++// Window-handle seam: the wgpu surface is created from a platform-specific
++// source. On Android that is the `NativeWindow` built from the JNI Surface; off
++// Android it is any raw-window-handle provider (a winit `Window` is plugged in
++// by the desktop harness in T-2 — no desktop constructor exists yet).
++// ---------------------------------------------------------------------------
++#[cfg(not(target_os = "android"))]
++pub trait DesktopWindowHandle: HasWindowHandle + HasDisplayHandle + Send {}
++
++#[cfg(not(target_os = "android"))]
++impl<T> DesktopWindowHandle for T where T: HasWindowHandle + HasDisplayHandle + Send {}
++
++enum SurfaceSource {
++    #[cfg(target_os = "android")]
++    Android(NativeWindow),
++    #[cfg(not(target_os = "android"))]
++    Desktop(Box<dyn DesktopWindowHandle>),
++}
++
++impl std::fmt::Debug for SurfaceSource {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            #[cfg(target_os = "android")]
++            SurfaceSource::Android(window) => f.debug_tuple("Android").field(window).finish(),
++            #[cfg(not(target_os = "android"))]
++            SurfaceSource::Desktop(_) => f.debug_tuple("Desktop").finish(),
++        }
++    }
++}
++
+ pub struct AndroidMapRenderer {
+     commands: Sender<RenderCommand>,
+     tile_requests: Sender<TileLoaderRequest>,
+@@ -350,25 +468,32 @@ pub struct AndroidMapRenderer {
+ }
+ 
+ impl AndroidMapRenderer {
+-    fn new(tile_url_template: String, cache_dir: String) -> Result<Self, String> {
++    pub fn new(
++        tile_url_template: String,
++        cache_dir: String,
++        format: TileFormat,
++    ) -> Result<Self, String> {
+         log_info(format!(
+-            "creating Android renderer url_template={} cache_dir={}",
+-            tile_url_template, cache_dir
++            "creating Android renderer url_template={} cache_dir={} format={:?}",
++            tile_url_template, cache_dir, format
+         ));
+-        let http_source = HttpTileSource::new(tile_url_template.clone()).map_err(|error| {
+-            let message = error.to_string();
+-            log_error(format!("failed to create HTTP tile source: {message}"));
+-            message
+-        })?;
++        let http_source =
++            HttpTileSource::with_format(tile_url_template.clone(), format).map_err(|error| {
++                let message = error.to_string();
++                log_error(format!("failed to create HTTP tile source: {message}"));
++                message
++            })?;
+         let cache = FileTileCache::new(PathBuf::from(cache_dir));
+         let source = CachedTileSource::new(http_source, cache);
+-        Self::with_source(source, tile_url_template)
++        Self::with_source(source, tile_url_template, format)
+     }
+ 
+     fn with_source(
+         source: CachedTileSource<HttpTileSource>,
+         tile_url_template: String,
++        format: TileFormat,
+     ) -> Result<Self, String> {
++        let decoder = build_decoder(format)?;
+         let mut state = RenderState::new();
+         state
+             .layers_mut()
+@@ -391,6 +516,7 @@ impl AndroidMapRenderer {
+                     tile_loader_source,
+                     tile_loader_commands,
+                     tile_request_receiver,
++                    decoder,
+                 )
+             })
+             .map_err(|error| {
+@@ -403,7 +529,7 @@ impl AndroidMapRenderer {
+             .name("osm-map-renderer".to_owned())
+             .spawn(move || {
+                 log_info("renderer worker thread started");
+-                RendererWorker::new(state, worker_tile_requests).run(receiver)
++                RendererWorker::new(state, worker_tile_requests, format).run(receiver)
+             })
+             .map_err(|error| {
+                 let message = error.to_string();
+@@ -421,7 +547,13 @@ impl AndroidMapRenderer {
+ 
+     #[cfg(feature = "mobile")]
+     fn from_engine(engine: Arc<OsmTileEngine>) -> Result<Self, String> {
+-        Self::with_source(engine.shared_source(), engine.tile_url_template())
++        // The mobile OsmTileEngine is raster-only (raw-bytes tile source), so the
++        // renderer built from it runs the raster path.
++        Self::with_source(
++            engine.shared_source(),
++            engine.tile_url_template(),
++            TileFormat::Raster,
++        )
+     }
+ 
+     fn send(&self, command: RenderCommand) {
+@@ -431,6 +563,34 @@ impl AndroidMapRenderer {
+     }
+ }
+ 
++// Public desktop facade: thin typed wrappers over the internal command channel so
++// an out-of-crate harness (the winit `desktop` example) can drive the renderer
++// without touching the internal `RenderCommand`/`SurfaceSource` types. Off-Android
++// only — the Android path drives the same channel through `jni_bridge`.
++#[cfg(not(target_os = "android"))]
++impl AndroidMapRenderer {
++    /// Attach a desktop window/display handle as the render surface.
++    pub fn surface_created(&self, window: Box<dyn DesktopWindowHandle>) {
++        self.send(RenderCommand::SurfaceCreated {
++            window: SurfaceSource::Desktop(window),
++        });
++    }
++
++    /// Update the surface size (physical pixels) and display density.
++    pub fn resize(&self, width_px: u32, height_px: u32, density: f64) {
++        self.send(RenderCommand::Resize {
++            width_px,
++            height_px,
++            density,
++        });
++    }
++
++    /// Update the map camera (center, zoom, bearing, pitch).
++    pub fn set_camera(&self, camera: MapCamera) {
++        self.send(RenderCommand::SetCamera(camera));
++    }
++}
++
+ impl Drop for AndroidMapRenderer {
+     fn drop(&mut self) {
+         log_info("dropping Android renderer");
+@@ -446,9 +606,12 @@ impl Drop for AndroidMapRenderer {
+ }
+ 
+ #[derive(Debug)]
++// Several variants (layer + surface-lifecycle commands) are constructed only by
++// the Android JNI bridge (target_os = "android"); they are dead on desktop.
++#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+ enum RenderCommand {
+     SurfaceCreated {
+-        window: NativeWindow,
++        window: SurfaceSource,
+     },
+     SurfaceDestroyed,
+     Resize {
+@@ -475,7 +638,7 @@ enum RenderCommand {
+     TileLoaded {
+         id: TileId,
+         metadata: TileRequestMetadata,
+-        tile: Option<LoadedTile>,
++        tile: Option<CpuTile>,
+         error: Option<String>,
+         fetch_elapsed: Duration,
+         decode_elapsed: Duration,
+@@ -510,19 +673,12 @@ struct FetchedTile {
+ struct DecodedTileResult {
+     id: TileId,
+     metadata: TileRequestMetadata,
+-    tile: Option<LoadedTile>,
++    tile: Option<CpuTile>,
+     error: Option<String>,
+     fetch_elapsed: Duration,
+     decode_elapsed: Duration,
+ }
+ 
+-#[derive(Debug, Clone)]
+-struct LoadedTile {
+-    width: u32,
+-    height: u32,
+-    rgba: Vec<u8>,
+-}
+-
+ #[derive(Clone, Copy)]
+ #[repr(C)]
+ struct TexturedVertex {
+@@ -530,70 +686,98 @@ struct TexturedVertex {
+     uv: [f32; 2],
+ }
+ 
+-const RAW_RGBA_CACHE_MAGIC: &[u8; 8] = b"OSMRGBA1";
++/// Upload-ready CPU tile artifact, one variant per tile format. Raster keeps the
++/// decoded RGBA pixels; vector keeps the tessellated mesh (built on the decode
++/// pool, see [`cpu_tile_from_content`]) rather than the raw geometry.
++#[derive(Debug)]
++enum CpuTile {
++    Raster(RasterTile),
++    Vector(crate::vector_mesh::TileMesh),
++}
+ 
+-fn decode_tile_bytes(bytes: Vec<u8>) -> Result<LoadedTile, String> {
+-    if bytes.len() > 16 && &bytes[..8] == RAW_RGBA_CACHE_MAGIC {
+-        let width = u32::from_le_bytes(
+-            bytes[8..12]
+-                .try_into()
+-                .map_err(|_| "raw RGBA tile width header is invalid".to_owned())?,
+-        );
+-        let height = u32::from_le_bytes(
+-            bytes[12..16]
+-                .try_into()
+-                .map_err(|_| "raw RGBA tile height header is invalid".to_owned())?,
+-        );
+-        let rgba = bytes[16..].to_vec();
+-        let expected = width
+-            .checked_mul(height)
+-            .and_then(|pixels| pixels.checked_mul(4))
+-            .ok_or_else(|| "raw RGBA tile dimensions overflow".to_owned())?
+-            as usize;
+-        if rgba.len() == expected {
+-            return Ok(LoadedTile {
+-                width,
+-                height,
+-                rgba,
+-            });
++impl CpuTile {
++    /// Approximate in-memory size in bytes, used for RAM-cache budgeting.
++    fn size_bytes(&self) -> usize {
++        match self {
++            CpuTile::Raster(raster) => raster.rgba.len(),
++            CpuTile::Vector(mesh) => mesh.size_bytes(),
+         }
+-        return Err(format!(
+-            "raw RGBA tile has {} bytes, expected {} for {}x{}",
+-            rgba.len(),
+-            expected,
+-            width,
+-            height
+-        ));
+     }
++}
+ 
+-    let image = image::load_from_memory(&bytes).map_err(|error| {
+-        format!(
+-            "failed to decode tile bytes: {error}; len={} first_bytes={}",
+-            bytes.len(),
+-            first_bytes_hex(&bytes)
+-        )
+-    })?;
+-    let (width, height) = image.dimensions();
+-    Ok(LoadedTile {
+-        width,
+-        height,
+-        rgba: image.to_rgba8().into_raw(),
+-    })
++/// Converts decoded tile content into the upload-ready [`CpuTile`]. For vector
++/// tiles this tessellates on the calling thread — invoked on the decode-worker
++/// pool so meshing never runs on the render thread. The raw `VectorTile`
++/// geometry is dropped after tessellation (V-4 will re-decode from the on-disk
++/// tile cache when re-tessellating on a style change).
++fn cpu_tile_from_content(content: TileContent) -> CpuTile {
++    match content {
++        TileContent::Raster(raster) => CpuTile::Raster(raster),
++        TileContent::Vector(vector_tile) => {
++            #[cfg(feature = "vector")]
++            {
++                CpuTile::Vector(crate::vector_mesh::tessellate(&vector_tile))
++            }
++            #[cfg(not(feature = "vector"))]
++            {
++                // Unreachable: the MVT decoder only exists under `vector`, so a
++                // Vector content never arrives when the feature is off.
++                let _ = vector_tile;
++                CpuTile::Vector(Default::default())
++            }
++        }
++    }
+ }
+ 
+-fn first_bytes_hex(bytes: &[u8]) -> String {
+-    bytes
+-        .iter()
+-        .take(16)
+-        .map(|byte| format!("{byte:02x}"))
+-        .collect::<Vec<_>>()
+-        .join(" ")
++/// Builds the decoder for the configured tile format. Raster decoding is always
++/// available (this module only compiles with `desktop`/`android-renderer`, both
++/// of which enable `osm-loader/raster-decode`); vector decoding needs the
++/// engine's `vector` feature.
++fn build_decoder(format: TileFormat) -> Result<Arc<dyn TileDecoder>, String> {
++    match format {
++        TileFormat::Raster => Ok(Arc::new(RasterDecoder::new())),
++        TileFormat::Vector => {
++            #[cfg(feature = "vector")]
++            {
++                Ok(Arc::new(osm_loader::content::MvtDecoder::new()))
++            }
++            #[cfg(not(feature = "vector"))]
++            {
++                Err("vector tile format requires the `vector` feature".to_owned())
++            }
++        }
++    }
+ }
++
+ struct UploadedTile {
+     _texture: wgpu::Texture,
+     bind_group: wgpu::BindGroup,
+ }
+ 
++/// GPU buffers for one tessellated mesh chunk (triangle-list, u16 indices).
++#[cfg(feature = "vector")]
++struct GpuMeshChunk {
++    vertex_buffer: wgpu::Buffer,
++    index_buffer: wgpu::Buffer,
++    index_count: u32,
++}
++
++/// A vector tile uploaded to the GPU: its mesh chunks. Byte size is tracked by
++/// the enclosing `SizedLruCache`, so it is not duplicated here.
++#[cfg(feature = "vector")]
++struct UploadedVectorTile {
++    chunks: Vec<GpuMeshChunk>,
++}
++
++/// Per-tile vertex transform written into the dynamic-offset uniform buffer.
++#[cfg(feature = "vector")]
++#[derive(Clone, Copy)]
++#[repr(C)]
++struct TileTransform {
++    scale: [f32; 2],
++    offset: [f32; 2],
++}
++
+ struct TileDraw {
+     bind_group: wgpu::BindGroup,
+     uv_left: f32,
+@@ -625,7 +809,8 @@ struct RendererWorker {
+     state: RenderState,
+     surface_width_px: u32,
+     surface_height_px: u32,
+-    loaded_tiles: SizedLruCache<LoadedTile>,
++    loaded_tiles: SizedLruCache<CpuTile>,
++    format: TileFormat,
+     pending_tile_loads: HashSet<TileId>,
+     pending_metadata: HashMap<TileId, TileRequestMetadata>,
+     request_generation: u64,
+@@ -671,17 +856,30 @@ struct GpuSurface {
+     tile_vertex_buffer: wgpu::Buffer,
+     tile_vertex_buffer_capacity_bytes: u64,
+     uploaded_tiles: SizedLruCache<UploadedTile>,
++    #[cfg(feature = "vector")]
++    vector_pipeline: wgpu::RenderPipeline,
++    #[cfg(feature = "vector")]
++    vector_transform_layout: wgpu::BindGroupLayout,
++    #[cfg(feature = "vector")]
++    uploaded_vector_tiles: SizedLruCache<UploadedVectorTile>,
+     config: Option<wgpu::SurfaceConfiguration>,
+-    _native_window: NativeWindow,
++    // Keeps the window/display source alive for as long as the surface exists
++    // (create_surface_unsafe borrows it; Drop releases NativeWindow on Android).
++    _surface_source: SurfaceSource,
+ }
+ 
+ impl RendererWorker {
+-    fn new(state: RenderState, tile_requests: Sender<TileLoaderRequest>) -> Self {
++    fn new(
++        state: RenderState,
++        tile_requests: Sender<TileLoaderRequest>,
++        format: TileFormat,
++    ) -> Self {
+         Self {
+             state,
+             surface_width_px: 0,
+             surface_height_px: 0,
+             loaded_tiles: SizedLruCache::new(TileCacheLimits::default().ram_bytes),
++            format,
+             pending_tile_loads: HashSet::new(),
+             pending_metadata: HashMap::new(),
+             request_generation: 0,
+@@ -846,7 +1044,7 @@ impl RendererWorker {
+                                 ));
+                             }
+                             if let Some(tile) = tile {
+-                                let size_bytes = tile.rgba.len();
++                                let size_bytes = tile.size_bytes();
+                                 self.loaded_tiles.insert(id, tile, size_bytes);
+                                 self.telemetry.decoded_hit += 1;
+                             } else {
+@@ -933,7 +1131,7 @@ impl RendererWorker {
+         }
+     }
+ 
+-    fn create_gpu_surface(&mut self, window: NativeWindow, runtime: &tokio::runtime::Runtime) {
++    fn create_gpu_surface(&mut self, window: SurfaceSource, runtime: &tokio::runtime::Runtime) {
+         self.gpu = None;
+ 
+         let mut gpu = match GpuSurface::new(window, runtime) {
+@@ -990,8 +1188,9 @@ impl RendererWorker {
+                 ..Default::default()
+             })
+             .unwrap_or_default();
++        let mode = self.format;
+         if let Some(gpu) = self.gpu.as_mut()
+-            && let Some(render_stats) = gpu.render(visible_tiles.as_deref(), &stale_tiles)
++            && let Some(render_stats) = gpu.render(visible_tiles.as_deref(), &stale_tiles, mode)
+         {
+             stats = render_stats;
+         }
+@@ -1126,10 +1325,20 @@ impl RendererWorker {
+             }
+             let uploaded = self
+                 .loaded_tiles
+-                .with_ref_touch(&tile_id, |tile_data| {
+-                    gpu.upload_tile(tile_id, tile_data, &mut self.telemetry);
++                .with_ref_touch(&tile_id, |tile_data| match tile_data {
++                    CpuTile::Raster(raster) => {
++                        gpu.upload_tile(tile_id, raster, &mut self.telemetry);
++                        true
++                    }
++                    #[cfg(feature = "vector")]
++                    CpuTile::Vector(mesh) => {
++                        gpu.upload_vector_tile(tile_id, mesh, &mut self.telemetry);
++                        true
++                    }
++                    #[cfg(not(feature = "vector"))]
++                    CpuTile::Vector(_) => false,
+                 })
+-                .is_some();
++                .unwrap_or(false);
+             if uploaded {
+                 uploads_this_frame += 1;
+             }
+@@ -1358,6 +1567,15 @@ impl RendererWorker {
+                 }
+                 self.telemetry.gpu_evictions += 1;
+             }
++            #[cfg(feature = "vector")]
++            while gpu.uploaded_vector_tiles.current_size_bytes
++                > gpu.uploaded_vector_tiles.size_limit_bytes
++            {
++                if gpu.uploaded_vector_tiles.evict_one(&visible_ids).is_none() {
++                    break;
++                }
++                self.telemetry.gpu_evictions += 1;
++            }
+         }
+     }
+ 
+@@ -1414,6 +1632,28 @@ impl RendererWorker {
+                     self.telemetry.gpu_evictions += 1;
+                 }
+             }
++            #[cfg(feature = "vector")]
++            {
++                let stale_vector: Vec<TileId> = gpu
++                    .uploaded_vector_tiles
++                    .entries
++                    .keys()
++                    .copied()
++                    .filter(|tile_id| {
++                        should_evict_for_zoom(
++                            *tile_id,
++                            current_zoom,
++                            max_distance,
++                            &self.protected_tile_ids,
++                        )
++                    })
++                    .collect();
++                for tile_id in stale_vector {
++                    if gpu.uploaded_vector_tiles.remove(&tile_id).is_some() {
++                        self.telemetry.gpu_evictions += 1;
++                    }
++                }
++            }
+         }
+     }
+ 
+@@ -1491,6 +1731,7 @@ fn tile_loader_loop(
+     source: CachedTileSource<HttpTileSource>,
+     commands: Sender<RenderCommand>,
+     receiver: Receiver<TileLoaderRequest>,
++    decoder: Arc<dyn TileDecoder>,
+ ) {
+     const MAX_CONCURRENT_FETCHES: usize = 4;
+     const DECODE_QUEUE_BOUND: usize = 32;
+@@ -1516,6 +1757,7 @@ fn tile_loader_loop(
+     for _ in 0..decode_workers {
+         let rx = decode_rx.clone();
+         let tx = decoded_tx.clone();
++        let decoder = decoder.clone();
+         decode_threads.push(std::thread::spawn(move || {
+             loop {
+                 let fetched = {
+@@ -1524,10 +1766,12 @@ fn tile_loader_loop(
+                 };
+                 let Ok(fetched) = fetched else { break };
+                 let decode_started = Instant::now();
++                // Tessellate (for vector) here on the decode pool, not the
++                // render thread — see `cpu_tile_from_content`.
+                 let (tile, error) = match fetched.bytes {
+-                    Ok(bytes) => match decode_tile_bytes(bytes) {
+-                        Ok(tile) => (Some(tile), None),
+-                        Err(error) => (None, Some(error)),
++                    Ok(bytes) => match decoder.decode(bytes) {
++                        Ok(content) => (Some(cpu_tile_from_content(content)), None),
++                        Err(error) => (None, Some(error.to_string())),
+                     },
+                     Err(error) => (None, Some(error)),
+                 };
+@@ -1691,21 +1935,56 @@ fn tile_loader_loop(
+ }
+ 
+ impl GpuSurface {
+-    fn new(native_window: NativeWindow, runtime: &tokio::runtime::Runtime) -> Result<Self, String> {
++    fn new(source: SurfaceSource, runtime: &tokio::runtime::Runtime) -> Result<Self, String> {
++        // `mut` is only needed on Android, where the backend is overridden below.
++        #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
+         let mut instance_descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+-        instance_descriptor.backends = wgpu::Backends::GL;
+-        let instance = wgpu::Instance::new(instance_descriptor);
+-        log_info("using OpenGL backend for Android wgpu surface");
+-        let raw_window_handle =
+-            wgpu::rwh::AndroidNdkWindowHandle::new(native_window.raw_handle()).into();
+-        let raw_display_handle = wgpu::rwh::AndroidDisplayHandle::new().into();
+-        let surface = unsafe {
+-            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+-                raw_display_handle: Some(raw_display_handle),
+-                raw_window_handle,
+-            })
++        // Android forces the GL backend (kept from the original renderer — the
++        // emulator's Vulkan path was unreliable). Off-Android use wgpu's default
++        // backend selection (Vulkan/Metal/DX12). This is a target split, not a
++        // feature split: a Linux `android-renderer` smoke build must not force GL.
++        #[cfg(target_os = "android")]
++        {
++            instance_descriptor.backends = wgpu::Backends::GL;
+         }
+-        .map_err(|error| error.to_string())?;
++        let instance = wgpu::Instance::new(instance_descriptor);
++        let surface = match &source {
++            #[cfg(target_os = "android")]
++            SurfaceSource::Android(native_window) => {
++                log_info("using OpenGL backend for Android wgpu surface");
++                let raw_window_handle =
++                    wgpu::rwh::AndroidNdkWindowHandle::new(native_window.raw_handle()).into();
++                let raw_display_handle = wgpu::rwh::AndroidDisplayHandle::new().into();
++                unsafe {
++                    instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
++                        raw_display_handle: Some(raw_display_handle),
++                        raw_window_handle,
++                    })
++                }
++                .map_err(|error| error.to_string())?
++            }
++            #[cfg(not(target_os = "android"))]
++            SurfaceSource::Desktop(window) => {
++                // Same unsafe RawHandle path as Android so the surface is
++                // 'static and the window is kept alive via `_surface_source`.
++                // The concrete desktop window is supplied by the T-2 harness.
++                let raw_window_handle = window
++                    .window_handle()
++                    .map_err(|error| error.to_string())?
++                    .as_raw();
++                let raw_display_handle = window
++                    .display_handle()
++                    .map_err(|error| error.to_string())?
++                    .as_raw();
++                unsafe {
++                    instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
++                        raw_display_handle: Some(raw_display_handle),
++                        raw_window_handle,
++                    })
++                }
++                .map_err(|error| error.to_string())?
++            }
++        };
+         let adapter = runtime
+             .block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                 power_preference: wgpu::PowerPreference::HighPerformance,
+@@ -1806,6 +2085,68 @@ impl GpuSurface {
+             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+             mapped_at_creation: false,
+         });
++
++        // Vector render path: a position+color pipeline whose per-tile transform
++        // (normalized tile-local -> clip space) is a dynamic-offset uniform.
++        #[cfg(feature = "vector")]
++        let vector_transform_layout =
++            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
++                label: Some("osm-map-renderer-vector-transform-layout"),
++                entries: &[wgpu::BindGroupLayoutEntry {
++                    binding: 0,
++                    visibility: wgpu::ShaderStages::VERTEX,
++                    ty: wgpu::BindingType::Buffer {
++                        ty: wgpu::BufferBindingType::Uniform,
++                        has_dynamic_offset: true,
++                        min_binding_size: std::num::NonZeroU64::new(TILE_TRANSFORM_SIZE),
++                    },
++                    count: None,
++                }],
++            });
++        #[cfg(feature = "vector")]
++        let vector_pipeline = {
++            let vector_pipeline_layout =
++                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
++                    label: Some("osm-map-renderer-vector-pipeline-layout"),
++                    bind_group_layouts: &[Some(&vector_transform_layout)],
++                    immediate_size: 0,
++                });
++            let vector_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
++                label: Some("osm-map-renderer-vector-shader"),
++                source: wgpu::ShaderSource::Wgsl(VECTOR_SHADER.into()),
++            });
++            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
++                label: Some("osm-map-renderer-vector-pipeline"),
++                layout: Some(&vector_pipeline_layout),
++                vertex: wgpu::VertexState {
++                    module: &vector_shader,
++                    entry_point: Some("vs_main"),
++                    compilation_options: Default::default(),
++                    buffers: &[wgpu::VertexBufferLayout {
++                        array_stride: std::mem::size_of::<crate::vector_mesh::VectorVertex>()
++                            as wgpu::BufferAddress,
++                        step_mode: wgpu::VertexStepMode::Vertex,
++                        attributes: &VECTOR_VERTEX_ATTRIBUTES,
++                    }],
++                },
++                primitive: wgpu::PrimitiveState::default(),
++                depth_stencil: None,
++                multisample: wgpu::MultisampleState::default(),
++                fragment: Some(wgpu::FragmentState {
++                    module: &vector_shader,
++                    entry_point: Some("fs_main"),
++                    compilation_options: Default::default(),
++                    targets: &[Some(wgpu::ColorTargetState {
++                        format: surface_format,
++                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
++                        write_mask: wgpu::ColorWrites::ALL,
++                    })],
++                }),
++                multiview_mask: None,
++                cache: None,
++            })
++        };
++
+         Ok(Self {
+             surface,
+             _instance: instance,
+@@ -1818,8 +2159,14 @@ impl GpuSurface {
+             tile_vertex_buffer,
+             tile_vertex_buffer_capacity_bytes: 1,
+             uploaded_tiles: SizedLruCache::new(TileCacheLimits::default().gpu_bytes),
++            #[cfg(feature = "vector")]
++            vector_pipeline,
++            #[cfg(feature = "vector")]
++            vector_transform_layout,
++            #[cfg(feature = "vector")]
++            uploaded_vector_tiles: SizedLruCache::new(TileCacheLimits::default().gpu_bytes),
+             config: None,
+-            _native_window: native_window,
++            _surface_source: source,
+         })
+     }
+ 
+@@ -1840,7 +2187,7 @@ impl GpuSurface {
+         self.config = Some(config);
+     }
+ 
+-    fn upload_tile(&mut self, tile_id: TileId, tile: &LoadedTile, telemetry: &mut TileTelemetry) {
++    fn upload_tile(&mut self, tile_id: TileId, tile: &RasterTile, telemetry: &mut TileTelemetry) {
+         let upload_started = std::time::Instant::now();
+         let size = wgpu::Extent3d {
+             width: tile.width,
+@@ -1896,10 +2243,56 @@ impl GpuSurface {
+         telemetry.record_upload(upload_started.elapsed());
+     }
+ 
++    /// Uploads a tessellated mesh as per-chunk vertex/index buffers. Uses the
++    /// same `create_buffer` + `write_buffer` pattern as the raster path (no new
++    /// wgpu util feature).
++    #[cfg(feature = "vector")]
++    fn upload_vector_tile(
++        &mut self,
++        tile_id: TileId,
++        mesh: &crate::vector_mesh::TileMesh,
++        telemetry: &mut TileTelemetry,
++    ) {
++        let upload_started = std::time::Instant::now();
++        let mut chunks = Vec::with_capacity(mesh.chunks.len());
++        let mut size_bytes = 0_usize;
++        for chunk in &mesh.chunks {
++            if chunk.vertices.is_empty() || chunk.indices.is_empty() {
++                continue;
++            }
++            let vertex_bytes = bytes_of(&chunk.vertices);
++            let index_bytes = bytes_of(&chunk.indices);
++            let vertex_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
++                label: Some("osm-map-renderer-vector-vertex-buffer"),
++                size: vertex_bytes.len() as u64,
++                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
++                mapped_at_creation: false,
++            });
++            self.queue.write_buffer(&vertex_buffer, 0, vertex_bytes);
++            let index_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
++                label: Some("osm-map-renderer-vector-index-buffer"),
++                size: index_bytes.len() as u64,
++                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
++                mapped_at_creation: false,
++            });
++            self.queue.write_buffer(&index_buffer, 0, index_bytes);
++            size_bytes += vertex_bytes.len() + index_bytes.len();
++            chunks.push(GpuMeshChunk {
++                vertex_buffer,
++                index_buffer,
++                index_count: chunk.indices.len() as u32,
++            });
++        }
++        self.uploaded_vector_tiles
++            .insert(tile_id, UploadedVectorTile { chunks }, size_bytes);
++        telemetry.record_upload(upload_started.elapsed());
++    }
++
+     fn render(
+         &mut self,
+         visible_tiles: Option<&[osm_renderer::VisibleTile]>,
+         stale_tiles: &[osm_renderer::VisibleTile],
++        mode: TileFormat,
+     ) -> Option<RenderStats> {
+         self.config.as_ref()?;
+ 
+@@ -1954,6 +2347,10 @@ impl GpuSurface {
+                 ..Default::default()
+             })
+             .unwrap_or_default();
++
++        match mode {
++            // Raster path — unchanged textured-quad batching and pass.
++            TileFormat::Raster => {
+         let mut batch_vertices = Vec::new();
+         let mut batch_draws = Vec::new();
+         let required_tile_count =
+@@ -2079,12 +2476,153 @@ impl GpuSurface {
+                 render_pass.draw(0..6, 0..1);
+             }
+         }
++            }
++            // Vector path — tessellated geometry with per-tile transform uniforms.
++            // No missing-tile/child fallback (MVP): a tile draws only once its
++            // mesh is uploaded. When `vector` is off there are no vector tiles, so
++            // only the clear pass above runs.
++            TileFormat::Vector => {
++                #[cfg(feature = "vector")]
++                self.render_vector(&view, &mut encoder, visible_tiles, stale_tiles, &mut stats);
++            }
++        }
+ 
+         self.queue.submit(Some(encoder.finish()));
+         frame.present();
+         Some(stats)
+     }
+ 
++    /// Draws the uploaded vector meshes for the current camera. Builds one
++    /// dynamic-offset uniform buffer holding a `TileTransform` per drawn tile
++    /// (per-frame; the visible-tile count is small), then issues one indexed
++    /// draw per mesh chunk. Iterates stale tiles then visible tiles to match the
++    /// raster draw order.
++    #[cfg(feature = "vector")]
++    fn render_vector(
++        &mut self,
++        view: &wgpu::TextureView,
++        encoder: &mut wgpu::CommandEncoder,
++        visible_tiles: Option<&[osm_renderer::VisibleTile]>,
++        stale_tiles: &[osm_renderer::VisibleTile],
++        stats: &mut RenderStats,
++    ) {
++        let Some(config) = self.config.as_ref() else {
++            return;
++        };
++        let width = config.width as f32;
++        let height = config.height as f32;
++
++        // Each transform occupies one dynamic-offset slot, padded to the device's
++        // minimum uniform-buffer offset alignment (typically 256 bytes).
++        let alignment = self
++            .device
++            .limits()
++            .min_uniform_buffer_offset_alignment
++            .max(TILE_TRANSFORM_SIZE as u32) as u64;
++
++        // Collect the tiles that have an uploaded mesh, in draw order, touching
++        // the LRU as we go. `visible` marks the ones that count as drawn.
++        let mut draws: Vec<(TileId, TileTransform, bool)> = Vec::new();
++        let push_tile = |tile: &osm_renderer::VisibleTile, visible: bool| {
++            let transform = TileTransform {
++                scale: [tile.size_px / width * 2.0, -(tile.size_px / height * 2.0)],
++                offset: [
++                    tile.screen_x_px / width * 2.0 - 1.0,
++                    1.0 - tile.screen_y_px / height * 2.0,
++                ],
++            };
++            (tile.id, transform, visible)
++        };
++        for stale_tile in stale_tiles {
++            if self.uploaded_vector_tiles.get_ref_touch(&stale_tile.id).is_some() {
++                draws.push(push_tile(stale_tile, false));
++            }
++        }
++        if let Some(visible_tiles) = visible_tiles {
++            for visible_tile in visible_tiles {
++                if self
++                    .uploaded_vector_tiles
++                    .get_ref_touch(&visible_tile.id)
++                    .is_some()
++                {
++                    draws.push(push_tile(visible_tile, true));
++                }
++            }
++        }
++        if draws.is_empty() {
++            return;
++        }
++
++        // Pack the transforms into one uniform buffer, one aligned slot each.
++        let stride = alignment as usize;
++        let mut uniform_bytes = vec![0_u8; stride * draws.len()];
++        for (index, (_, transform, _)) in draws.iter().enumerate() {
++            let slot = &[*transform];
++            uniform_bytes[index * stride..index * stride + TILE_TRANSFORM_SIZE as usize]
++                .copy_from_slice(bytes_of(slot));
++        }
++        let uniform_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
++            label: Some("osm-map-renderer-vector-transform-buffer"),
++            size: uniform_bytes.len() as u64,
++            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
++            mapped_at_creation: false,
++        });
++        self.queue.write_buffer(&uniform_buffer, 0, &uniform_bytes);
++        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
++            label: Some("osm-map-renderer-vector-transform-bind-group"),
++            layout: &self.vector_transform_layout,
++            entries: &[wgpu::BindGroupEntry {
++                binding: 0,
++                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
++                    buffer: &uniform_buffer,
++                    offset: 0,
++                    size: std::num::NonZeroU64::new(TILE_TRANSFORM_SIZE),
++                }),
++            }],
++        });
++
++        let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
++            label: Some("osm-map-renderer-vector-pass"),
++            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
++                view,
++                resolve_target: None,
++                ops: wgpu::Operations {
++                    load: wgpu::LoadOp::Load,
++                    store: wgpu::StoreOp::Store,
++                },
++                depth_slice: None,
++            })],
++            depth_stencil_attachment: None,
++            timestamp_writes: None,
++            occlusion_query_set: None,
++            multiview_mask: None,
++        });
++        render_pass.set_pipeline(&self.vector_pipeline);
++
++        let mut drawn = 0_usize;
++        for (index, (tile_id, _, visible)) in draws.iter().enumerate() {
++            let Some(uploaded) = self.uploaded_vector_tiles.entries.get(tile_id) else {
++                continue;
++            };
++            if uploaded.value.chunks.is_empty() {
++                continue;
++            }
++            let offset = (index * stride) as u32;
++            render_pass.set_bind_group(0, &bind_group, &[offset]);
++            for chunk in &uploaded.value.chunks {
++                render_pass.set_vertex_buffer(0, chunk.vertex_buffer.slice(..));
++                render_pass
++                    .set_index_buffer(chunk.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
++                render_pass.draw_indexed(0..chunk.index_count, 0, 0..1);
++            }
++            drawn += 1;
++            if *visible {
++                stats.drawn_visible_tile_ids.push(*tile_id);
++            }
++        }
++        stats.drawn_tiles = drawn;
++    }
++
+     fn ensure_tile_vertex_buffer_capacity(&mut self, required_bytes: u64) {
+         if required_bytes > self.tile_vertex_buffer_capacity_bytes {
+             let capacity = required_bytes.next_power_of_two();
+@@ -2285,7 +2823,7 @@ mod tests {
+     #[test]
+     fn remember_drawn_tiles_keeps_recent_partial_history() {
+         let (tx, _rx) = mpsc::channel();
+-        let mut worker = RendererWorker::new(RenderState::new(), tx);
++        let mut worker = RendererWorker::new(RenderState::new(), tx, TileFormat::Raster);
+         worker.last_stable_tile_ids = vec![tile(4, 9, 8), tile(4, 10, 8)];
+ 
+         worker.remember_drawn_tiles(&[tile(4, 8, 8), tile(4, 9, 8)]);
+@@ -2299,7 +2837,7 @@ mod tests {
+     #[test]
+     fn remember_drawn_tiles_limits_recent_history() {
+         let (tx, _rx) = mpsc::channel();
+-        let mut worker = RendererWorker::new(RenderState::new(), tx);
++        let mut worker = RendererWorker::new(RenderState::new(), tx, TileFormat::Raster);
+         let ids = (0..64).map(|x| tile(6, x, 20)).collect::<Vec<_>>();
+ 
+         worker.remember_drawn_tiles(&ids);
+@@ -2311,7 +2849,7 @@ mod tests {
+     #[test]
+     fn zoom_change_clears_stale_tile_history() {
+         let (tx, _rx) = mpsc::channel();
+-        let mut worker = RendererWorker::new(RenderState::new(), tx);
++        let mut worker = RendererWorker::new(RenderState::new(), tx, TileFormat::Raster);
+         worker.last_visible_zoom = Some(4);
+         worker.last_stable_tile_ids = vec![tile(4, 8, 8)];
+         let visible_tiles = [osm_renderer::VisibleTile {
+@@ -2336,7 +2874,7 @@ mod tests {
+         state
+             .set_camera(MapCamera::new(0.0, 0.0, 4.0).unwrap())
+             .unwrap();
+-        let mut worker = RendererWorker::new(state, tx);
++        let mut worker = RendererWorker::new(state, tx, TileFormat::Raster);
+         let visible = tile(4, 8, 8);
+         worker.last_stable_tile_ids = vec![visible];
+ 
+@@ -2383,11 +2921,13 @@ mod tests {
+         state
+             .set_camera(MapCamera::new(0.0, 0.0, 4.25).unwrap())
+             .unwrap();
+-        let worker = RendererWorker::new(state, tx);
++        let worker = RendererWorker::new(state, tx, TileFormat::Raster);
+ 
+         assert!(worker.should_keep_late_tile(tile(3, 4, 4)));
+         assert!(!worker.should_keep_late_tile(tile(8, 0, 0)));
+     }
+ }
+ 
++// JNI entry points are Android-only FFI; excluded from the desktop GPU core.
++#[cfg(target_os = "android")]
+ mod jni_bridge;
+diff --git a/crates/osm-tile-engine/src/android_renderer/jni_bridge.rs b/crates/osm-tile-engine/src/android_renderer/jni_bridge.rs
+index 33c756b..d6c22df 100644
+--- a/crates/osm-tile-engine/src/android_renderer/jni_bridge.rs
++++ b/crates/osm-tile-engine/src/android_renderer/jni_bridge.rs
+@@ -42,7 +42,9 @@ fn native_create_renderer(
+         return 0;
+     };
+ 
+-    match AndroidMapRenderer::new(tile_url_template, cache_dir) {
++    // The current Android entry point serves raster tiles; vector mode is
++    // selected in-process (desktop harness) until a dedicated JNI entry exists.
++    match AndroidMapRenderer::new(tile_url_template, cache_dir, TileFormat::Raster) {
+         Ok(renderer) => Box::into_raw(Box::new(renderer)) as jlong,
+         Err(_) => 0,
+     }
+@@ -66,7 +68,9 @@ fn native_surface_created(env: JNIEnv<'_>, ptr: jlong, surface: JObject<'_>) {
+     };
+ 
+     if let Some(renderer) = renderer_from_ptr(ptr) {
+-        renderer.send(RenderCommand::SurfaceCreated { window });
++        renderer.send(RenderCommand::SurfaceCreated {
++            window: SurfaceSource::Android(window),
++        });
+     }
+ }
+ 
+diff --git a/crates/osm-tile-engine/src/lib.rs b/crates/osm-tile-engine/src/lib.rs
+index b4d7e71..9d7befe 100644
+--- a/crates/osm-tile-engine/src/lib.rs
++++ b/crates/osm-tile-engine/src/lib.rs
+@@ -10,11 +10,24 @@ pub use mobile::{
+     MobileViewport, OsmTileEngine, OsmTileEngineError,
+ };
+ 
+-#[cfg(feature = "android-renderer")]
++// GPU core is shared by the desktop harness and the Android renderer; only the
++// Android FFI inside it is gated by `target_os` (see android_renderer.rs).
++#[cfg(any(feature = "desktop", feature = "android-renderer"))]
+ pub mod android_renderer;
+ 
+-#[cfg(any(feature = "android-renderer", test))]
++// Re-exported so the desktop harness can build a camera against the public facade
++// (`AndroidMapRenderer::set_camera`) without depending on `osm-renderer` directly.
++#[cfg(any(feature = "desktop", feature = "android-renderer"))]
++pub use osm_renderer::MapCamera;
++
++// CPU-side vector tile tessellation (plain mesh types always compile; the lyon
++// path is behind `vector`). Used by the shared GPU core's vector render path.
++#[cfg(any(feature = "desktop", feature = "android-renderer"))]
++mod vector_mesh;
++
++// Pure tile-scheduling logic used by the shared GPU core — gate it alongside.
++#[cfg(any(feature = "desktop", feature = "android-renderer", test))]
+ mod tile_request_queue;
+ 
+-#[cfg(any(feature = "android-renderer", test))]
++#[cfg(any(feature = "desktop", feature = "android-renderer", test))]
+ mod tile_retention;
+diff --git a/crates/osm-tile-engine/src/vector_mesh.rs b/crates/osm-tile-engine/src/vector_mesh.rs
+new file mode 100644
+index 0000000..8567d5e
+--- /dev/null
++++ b/crates/osm-tile-engine/src/vector_mesh.rs
+@@ -0,0 +1,300 @@
++//! CPU-side tessellated geometry for the vector (MVT) render path.
++//!
++//! Tessellation runs on the engine's decode-worker pool (not the render thread):
++//! a decoded [`VectorTile`](osm_loader::content::VectorTile) is turned into a
++//! [`TileMesh`] of triangle-list vertex/index chunks here, and only the
++//! upload-ready mesh reaches the renderer. Positions are stored **normalized
++//! tile-local** (`[0,1]`, y-down); the per-tile transform to screen space is a
++//! GPU uniform built from the camera each frame, never baked into the vertices.
++//! Color is baked per feature for V-3 (V-4 will make it style-driven). A
++//! consequence of normalized units is that apparent line width scales with zoom
++//! — an accepted MVP trade-off; line width is fixed in normalized units.
++//!
++//! The plain data types ([`VectorVertex`], [`MeshChunk`], [`TileMesh`]) are
++//! always compiled — they carry no lyon type. Only [`tessellate`] and its
++//! helpers pull in lyon, behind the `vector` feature.
++
++/// A tessellated vertex: normalized tile-local position (`[0,1]`, y-down) and a
++/// baked RGBA color. `#[repr(C)]` so it maps directly to the GPU vertex layout.
++#[derive(Clone, Copy, Debug)]
++#[repr(C)]
++pub struct VectorVertex {
++    pub position: [f32; 2],
++    pub color: [f32; 4],
++}
++
++/// A single triangle-list chunk: a vertex buffer plus `u16` indices into it.
++/// A tile is split into chunks so every chunk stays within the `u16` index
++/// range (≤ 65_535 vertices).
++#[derive(Debug, Default)]
++pub struct MeshChunk {
++    pub vertices: Vec<VectorVertex>,
++    pub indices: Vec<u16>,
++}
++
++/// A fully tessellated vector tile: zero or more triangle-list chunks.
++#[derive(Debug, Default)]
++pub struct TileMesh {
++    pub chunks: Vec<MeshChunk>,
++}
++
++impl TileMesh {
++    /// Rough heap-size estimate (bytes) for cache accounting: the vertex and
++    /// index storage summed across all chunks.
++    pub fn size_bytes(&self) -> usize {
++        self.chunks
++            .iter()
++            .map(|chunk| {
++                chunk.vertices.len() * std::mem::size_of::<VectorVertex>()
++                    + chunk.indices.len() * std::mem::size_of::<u16>()
++            })
++            .sum()
++    }
++}
++
++// Stroke line width in normalized tile-local units (~1.5px on a 256px tile).
++#[cfg(feature = "vector")]
++const DEFAULT_LINE_WIDTH: f32 = 1.5 / 256.0;
++// Baked line/fill colors for V-3 (V-4 replaces these with a style lookup).
++#[cfg(feature = "vector")]
++const DEFAULT_LINE_COLOR: [f32; 4] = [0.85, 0.87, 0.95, 1.0];
++#[cfg(feature = "vector")]
++const DEFAULT_FILL_COLOR: [f32; 4] = [0.30, 0.45, 0.65, 0.35];
++// Per-chunk vertex ceiling; kept below the u16 index max so appending one
++// feature's tessellation (itself capped at u16 by lyon) never overflows.
++#[cfg(feature = "vector")]
++const MAX_CHUNK_VERTICES: usize = 60_000;
++
++/// Vertex constructor that bakes a fixed color onto every tessellated vertex.
++#[cfg(feature = "vector")]
++struct WithColor([f32; 4]);
++
++#[cfg(feature = "vector")]
++impl lyon::tessellation::FillVertexConstructor<VectorVertex> for WithColor {
++    fn new_vertex(&mut self, vertex: lyon::tessellation::FillVertex) -> VectorVertex {
++        VectorVertex {
++            position: vertex.position().to_array(),
++            color: self.0,
++        }
++    }
++}
++
++#[cfg(feature = "vector")]
++impl lyon::tessellation::StrokeVertexConstructor<VectorVertex> for WithColor {
++    fn new_vertex(&mut self, vertex: lyon::tessellation::StrokeVertex) -> VectorVertex {
++        VectorVertex {
++            position: vertex.position().to_array(),
++            color: self.0,
++        }
++    }
++}
++
++/// Tessellates a decoded vector tile into GPU-ready triangle-list chunks.
++///
++/// Lines become stroked geometry, polygons become filled geometry; points are
++/// skipped (see the `Points` arm). Each feature is tessellated into a temporary
++/// buffer and appended to the current chunk, rebasing indices; a new chunk is
++/// started before the current one would exceed [`MAX_CHUNK_VERTICES`] so `u16`
++/// indices stay valid.
++#[cfg(feature = "vector")]
++pub fn tessellate(tile: &osm_loader::content::VectorTile) -> TileMesh {
++    use lyon::math::point;
++    use lyon::path::Path;
++    use lyon::tessellation::{
++        BuffersBuilder, FillOptions, FillTessellator, StrokeOptions, StrokeTessellator,
++        VertexBuffers,
++    };
++    use osm_loader::content::VectorGeometry;
++
++    let mut mesh = TileMesh::default();
++    let mut current = MeshChunk::default();
++    let mut fill_tessellator = FillTessellator::new();
++    let mut stroke_tessellator = StrokeTessellator::new();
++    let stroke_options = StrokeOptions::default().with_line_width(DEFAULT_LINE_WIDTH);
++    let fill_options = FillOptions::default();
++
++    for layer in &tile.layers {
++        // Guard against a degenerate extent — normalization divides by it.
++        if layer.extent == 0 {
++            continue;
++        }
++        let inv_extent = 1.0 / layer.extent as f32;
++
++        for feature in &layer.features {
++            let mut temp: VertexBuffers<VectorVertex, u16> = VertexBuffers::new();
++
++            match &feature.geometry {
++                VectorGeometry::Lines(lines) => {
++                    let mut builder = Path::builder();
++                    let mut has_segment = false;
++                    for line in lines {
++                        if line.len() < 2 {
++                            continue;
++                        }
++                        let mut points = line
++                            .iter()
++                            .map(|p| point(p.x as f32 * inv_extent, p.y as f32 * inv_extent));
++                        let first = points.next().expect("line has >= 2 points");
++                        builder.begin(first);
++                        for next in points {
++                            builder.line_to(next);
++                        }
++                        builder.end(false);
++                        has_segment = true;
++                    }
++                    let path = builder.build();
++                    if !has_segment {
++                        continue;
++                    }
++                    let _ = stroke_tessellator.tessellate_path(
++                        &path,
++                        &stroke_options,
++                        &mut BuffersBuilder::new(&mut temp, WithColor(DEFAULT_LINE_COLOR)),
++                    );
++                }
++                VectorGeometry::Polygons(polygons) => {
++                    let mut builder = Path::builder();
++                    let mut has_ring = false;
++                    for polygon in polygons {
++                        // Exterior + holes as closed rings; the fill tessellator
++                        // resolves winding/holes across the whole path.
++                        if polygon.exterior.len() >= 3 {
++                            let mut points = polygon.exterior.iter().map(|p| {
++                                point(p.x as f32 * inv_extent, p.y as f32 * inv_extent)
++                            });
++                            let first = points.next().expect("exterior has >= 3 points");
++                            builder.begin(first);
++                            for next in points {
++                                builder.line_to(next);
++                            }
++                            builder.end(true);
++                            has_ring = true;
++                        }
++                        for hole in &polygon.interiors {
++                            if hole.len() < 3 {
++                                continue;
++                            }
++                            let mut points = hole
++                                .iter()
++                                .map(|p| point(p.x as f32 * inv_extent, p.y as f32 * inv_extent));
++                            let first = points.next().expect("hole has >= 3 points");
++                            builder.begin(first);
++                            for next in points {
++                                builder.line_to(next);
++                            }
++                            builder.end(true);
++                        }
++                    }
++                    let path = builder.build();
++                    if !has_ring {
++                        continue;
++                    }
++                    let _ = fill_tessellator.tessellate_path(
++                        &path,
++                        &fill_options,
++                        &mut BuffersBuilder::new(&mut temp, WithColor(DEFAULT_FILL_COLOR)),
++                    );
++                }
++                // V-3: points are skipped — the target layer (planet_osm_line)
++                // has no point geometry, and points need a marker/quad path that
++                // is out of scope here.
++                VectorGeometry::Points(_) => continue,
++            }
++
++            if temp.vertices.is_empty() {
++                continue;
++            }
++            // Flush the current chunk before it would exceed the u16 vertex
++            // budget; `temp` is itself capped at u16 by lyon, so a fresh chunk
++            // can always hold it.
++            if !current.vertices.is_empty()
++                && current.vertices.len() + temp.vertices.len() > MAX_CHUNK_VERTICES
++            {
++                mesh.chunks.push(std::mem::take(&mut current));
++            }
++            let base = current.vertices.len() as u16;
++            current.vertices.extend_from_slice(&temp.vertices);
++            current
++                .indices
++                .extend(temp.indices.iter().map(|index| index + base));
++        }
++    }
++
++    if !current.vertices.is_empty() {
++        mesh.chunks.push(current);
++    }
++    mesh
++}
++
++#[cfg(all(test, feature = "vector"))]
++mod tests {
++    use super::*;
++    use osm_loader::content::{
++        TilePoint, TilePolygon, VectorFeature, VectorGeometry, VectorLayer, VectorTile,
++    };
++    use std::collections::HashMap;
++
++    fn feature(geometry: VectorGeometry) -> VectorFeature {
++        VectorFeature {
++            id: None,
++            geometry,
++            tags: HashMap::new(),
++        }
++    }
++
++    fn tile(geometry: VectorGeometry) -> VectorTile {
++        VectorTile {
++            layers: vec![VectorLayer {
++                name: "roads".to_owned(),
++                extent: 4096,
++                features: vec![feature(geometry)],
++            }],
++        }
++    }
++
++    // Asserts the mesh is drawable: at least one chunk, non-empty geometry,
++    // triangle-list indices, and every index within its chunk's vertex count
++    // (u16 validity).
++    fn assert_drawable(mesh: &TileMesh) {
++        assert!(!mesh.chunks.is_empty(), "expected at least one chunk");
++        for chunk in &mesh.chunks {
++            assert!(!chunk.vertices.is_empty(), "chunk has no vertices");
++            assert!(!chunk.indices.is_empty(), "chunk has no indices");
++            assert_eq!(chunk.indices.len() % 3, 0, "indices are not triangles");
++            let vertex_count = chunk.vertices.len();
++            for &index in &chunk.indices {
++                assert!(
++                    (index as usize) < vertex_count,
++                    "index {index} out of range for {vertex_count} vertices"
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn tessellates_line_feature_into_valid_chunks() {
++        let line = vec![
++            TilePoint { x: 100, y: 100 },
++            TilePoint { x: 2000, y: 500 },
++            TilePoint { x: 3000, y: 3000 },
++        ];
++        let mesh = tessellate(&tile(VectorGeometry::Lines(vec![line])));
++        assert_drawable(&mesh);
++    }
++
++    #[test]
++    fn tessellates_polygon_feature_into_valid_chunks() {
++        let exterior = vec![
++            TilePoint { x: 0, y: 0 },
++            TilePoint { x: 2000, y: 0 },
++            TilePoint { x: 2000, y: 2000 },
++            TilePoint { x: 0, y: 2000 },
++        ];
++        let polygon = TilePolygon {
++            exterior,
++            interiors: Vec::new(),
++        };
++        let mesh = tessellate(&tile(VectorGeometry::Polygons(vec![polygon])));
++        assert_drawable(&mesh);
++    }
++}
