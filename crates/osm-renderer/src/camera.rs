@@ -1,5 +1,5 @@
 use osm_core::{
-    tile_count_per_axis, GeoPoint, MapProjection, TileId, MAX_ZOOM, MIN_ZOOM, TILE_SIZE_PX,
+    GeoPoint, MAX_ZOOM, MIN_ZOOM, MapProjection, TILE_SIZE_PX, TileId, tile_count_per_axis,
 };
 
 use crate::RenderError;
@@ -157,7 +157,9 @@ impl RenderViewport {
         }
 
         let insets = [self.pad_left, self.pad_top, self.pad_right, self.pad_bottom];
-        let insets_valid = insets.iter().all(|value| value.is_finite() && *value >= 0.0)
+        let insets_valid = insets
+            .iter()
+            .all(|value| value.is_finite() && *value >= 0.0)
             && self.pad_left + self.pad_right < self.width_px as f64
             && self.pad_top + self.pad_bottom < self.height_px as f64;
         if !insets_valid {
@@ -326,6 +328,73 @@ pub fn position_tile(
         screen_y_px: ((tile_world_top_px - center_y) * scale + focal_y) as f32,
         size_px: (TILE_SIZE_PX * scale) as f32,
     })
+}
+
+/// Projects a geographic point to its screen-pixel position under the **full**
+/// camera transform — the single source of truth for marker anchor placement and
+/// hit-testing (spec §Technical Approach; AC-3).
+///
+/// Returns `(x, y)` in physical screen pixels with `x` rightward and `y`
+/// downward, consistent with [`VisibleTile::screen_x_px`]/`screen_y_px`. The
+/// point goes through: world-pixel projection (`project_to_world_pixels`) →
+/// continuous-zoom scale → **rotation about `focal_px` by the camera bearing** →
+/// content-inset offset (folded into `focal_px`).
+///
+/// # Convention (matched to `visible_tiles`, do not diverge)
+///
+/// This is the pixel-space representation of the same rotation the engine's NDC
+/// `ViewRotation` is derived from. To keep them numerically in agreement it
+/// reuses the exact conventions already in this file:
+/// * the reference zoom + scale are `lower_tile_zoom()` and
+///   `2^(camera.zoom − lower_tile_zoom)` — identical to `visible_tiles`;
+/// * the unrotated screen offset is `(world − center) · scale`, then translated
+///   by `focal_px` — identical to the per-tile projection in `visible_tiles`
+///   (`screen_x_px = (tile_world_left_px − center_x) · scale + focal_x`) and
+///   `position_tile`;
+/// * the rotation uses the same sign/formula as the inlined rotation in
+///   `visible_tiles` and the `rotate` reference helper — counter-clockwise in a
+///   y-up frame: `x' = x·cos θ − y·sin θ`, `y' = x·sin θ + y·cos θ`, with
+///   `θ = camera.bearing_radians()`. The `bearing == 0` fast path skips the trig
+///   and reduces exactly to the unrotated projection.
+///
+/// Rotation is scale-invariant, so applying it to the post-scale screen offset
+/// (here) is equivalent to the pre-scale world offset `visible_tiles` rotates for
+/// its coverage bbox — same sign, same pivot.
+pub fn project_geo_to_screen(
+    camera: MapCamera,
+    viewport: RenderViewport,
+    point: GeoPoint,
+) -> Result<(f64, f64), RenderError> {
+    let camera = camera.validate()?;
+    let viewport = viewport.validate()?;
+    let point = point.validate()?;
+
+    let zoom = camera.lower_tile_zoom();
+    let scale = 2_f64.powf(camera.zoom - zoom as f64);
+    let center = GeoPoint::new(camera.center_lat, camera.center_lon)?;
+    let (center_x, center_y) = MapProjection::WebMercator.project_to_world_pixels(center, zoom)?;
+    let (world_x, world_y) = MapProjection::WebMercator.project_to_world_pixels(point, zoom)?;
+    let (focal_x, focal_y) = viewport.focal_px();
+
+    // Unrotated screen offset from the focal pivot (same formula as the per-tile
+    // projection in `visible_tiles`/`position_tile`).
+    let offset_x = (world_x - center_x) * scale;
+    let offset_y = (world_y - center_y) * scale;
+
+    // Rotate about the focal pivot by the bearing, matching the sign convention
+    // of the inlined `visible_tiles` rotation and the `rotate` helper.
+    let angle = camera.bearing_radians();
+    let (rotated_x, rotated_y) = if angle == 0.0 {
+        (offset_x, offset_y)
+    } else {
+        let (sin, cos) = angle.sin_cos();
+        (
+            offset_x * cos - offset_y * sin,
+            offset_x * sin + offset_y * cos,
+        )
+    };
+
+    Ok((focal_x + rotated_x, focal_y + rotated_y))
 }
 
 #[cfg(test)]
@@ -536,8 +605,14 @@ mod tests {
             .map(|tile| tile.screen_y_px + tile.size_px)
             .fold(f32::NEG_INFINITY, f32::max);
 
-        assert!(min_x <= 0.0 && max_x >= 400.0, "x coverage {min_x}..{max_x}");
-        assert!(min_y <= 0.0 && max_y >= 400.0, "y coverage {min_y}..{max_y}");
+        assert!(
+            min_x <= 0.0 && max_x >= 400.0,
+            "x coverage {min_x}..{max_x}"
+        );
+        assert!(
+            min_y <= 0.0 && max_y >= 400.0,
+            "y coverage {min_y}..{max_y}"
+        );
     }
 
     #[test]
@@ -553,6 +628,117 @@ mod tests {
             viewport.with_content_insets(0.0, 0.0, -1.0, 0.0),
             Err(RenderError::InvalidContentInsets { .. })
         ));
+    }
+
+    #[test]
+    fn project_geo_to_screen_bearing_zero_matches_unrotated_projection() {
+        // Bearing 0 must reduce exactly to the same `(world − center)·scale + focal`
+        // projection the tile path uses (fast path, no trig).
+        let camera = MapCamera::new(0.0, 0.0, 2.0).unwrap();
+        let viewport = RenderViewport::new(256, 256, 1.0).unwrap();
+        let point = GeoPoint::new(0.0, 45.0).unwrap();
+
+        let zoom = camera.lower_tile_zoom();
+        let scale = 2_f64.powf(camera.zoom - zoom as f64);
+        let (center_x, center_y) = MapProjection::WebMercator
+            .project_to_world_pixels(GeoPoint::new(0.0, 0.0).unwrap(), zoom)
+            .unwrap();
+        let (world_x, world_y) = MapProjection::WebMercator
+            .project_to_world_pixels(point, zoom)
+            .unwrap();
+        let (focal_x, focal_y) = viewport.focal_px();
+        let expected = (
+            (world_x - center_x) * scale + focal_x,
+            (world_y - center_y) * scale + focal_y,
+        );
+
+        let got = project_geo_to_screen(camera, viewport, point).unwrap();
+        assert!(
+            (got.0 - expected.0).abs() < 1e-9,
+            "x {} vs {}",
+            got.0,
+            expected.0
+        );
+        assert!(
+            (got.1 - expected.1).abs() < 1e-9,
+            "y {} vs {}",
+            got.1,
+            expected.1
+        );
+    }
+
+    #[test]
+    fn ac3_bearing_ninety_inset_camera_maps_geo_to_predicted_pixel() {
+        // AC-3 (hardcoded sign anchor). bearing 90° (sin=1, cos=0) sends the +x
+        // world offset onto +screen-y via `y' = x·sin + y·cos`; a bug flipping the
+        // rotation sign would land at 42, not 298, so this pins the convention
+        // against a mirrored-formula regression. lat 0 keeps the mercator-y at the
+        // world center (dy = 0) so the whole expected pixel is exact integers.
+        //
+        // viewport 400×300, insets left 80 / top 40 ⇒ focal = ((80+400)/2,
+        // (40+300)/2) = (240, 170). At z2 (scale 1) center (0,0) → world (512,512),
+        // point (0, 45) → world (640, 512) ⇒ dx = 128, dy = 0. Rotated by 90°:
+        // (rx, ry) = (−dy, dx) = (0, 128) ⇒ screen = (240, 298).
+        let camera = MapCamera {
+            bearing: 90.0,
+            ..MapCamera::new(0.0, 0.0, 2.0).unwrap()
+        };
+        let viewport = RenderViewport::new(400, 300, 1.0)
+            .unwrap()
+            .with_content_insets(80.0, 40.0, 0.0, 0.0)
+            .unwrap();
+        let point = GeoPoint::new(0.0, 45.0).unwrap();
+
+        let (sx, sy) = project_geo_to_screen(camera, viewport, point).unwrap();
+        assert!((sx - 240.0).abs() <= 1.0, "screen x = {sx}, expected 240");
+        assert!((sy - 298.0).abs() <= 1.0, "screen y = {sy}, expected 298");
+    }
+
+    #[test]
+    fn ac3_rotated_inset_camera_maps_geo_to_predicted_pixel() {
+        // AC-3 (load-bearing). A known lat/lon maps to the camera-predicted screen
+        // pixel within ≤1 px under a NON-ZERO bearing AND non-zero content insets.
+        // The expected pixel is derived INDEPENDENTLY — the world-pixel primitive
+        // (`project_to_world_pixels`, a distinct, separately-tested function) plus
+        // hand-applied scale, rotation-about-focal, and focal/inset offset — never
+        // by calling `project_geo_to_screen`. A general 30° bearing keeps both dx
+        // and dy non-zero so the rotation genuinely mixes the axes; this is the
+        // real check of the transform assembly (the single riskiest coupling).
+        let camera = MapCamera {
+            bearing: 30.0,
+            ..MapCamera::new(0.0, 0.0, 2.0).unwrap()
+        };
+        let viewport = RenderViewport::new(400, 300, 1.0)
+            .unwrap()
+            .with_content_insets(80.0, 40.0, 0.0, 0.0)
+            .unwrap();
+        let point = GeoPoint::new(45.0, 45.0).unwrap();
+
+        // --- independent expected-pixel derivation ---
+        let zoom = camera.lower_tile_zoom();
+        let scale = 2_f64.powf(camera.zoom - zoom as f64);
+        let (center_x, center_y) = MapProjection::WebMercator
+            .project_to_world_pixels(GeoPoint::new(0.0, 0.0).unwrap(), zoom)
+            .unwrap();
+        let (world_x, world_y) = MapProjection::WebMercator
+            .project_to_world_pixels(point, zoom)
+            .unwrap();
+        let dx = (world_x - center_x) * scale;
+        let dy = (world_y - center_y) * scale;
+        let angle = 30.0_f64.to_radians();
+        let (sin, cos) = angle.sin_cos();
+        let rx = dx * cos - dy * sin;
+        let ry = dx * sin + dy * cos;
+        let (focal_x, focal_y) = viewport.focal_px();
+        let expected = (focal_x + rx, focal_y + ry);
+
+        let (sx, sy) = project_geo_to_screen(camera, viewport, point).unwrap();
+        assert!(
+            (sx - expected.0).abs() <= 1.0 && (sy - expected.1).abs() <= 1.0,
+            "screen ({sx}, {sy}) vs expected ({}, {})",
+            expected.0,
+            expected.1
+        );
     }
 
     #[test]

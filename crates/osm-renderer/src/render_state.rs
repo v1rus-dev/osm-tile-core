@@ -1,10 +1,13 @@
-use crate::{LayerStack, MapCamera, RenderError, RenderViewport, VisibleTile, visible_tiles};
+use crate::{
+    LayerStack, MapCamera, MarkerStore, RenderError, RenderViewport, VisibleTile, visible_tiles,
+};
 
 #[derive(Debug, Clone)]
 pub struct RenderState {
     camera: MapCamera,
     viewport: Option<RenderViewport>,
     layers: LayerStack,
+    markers: MarkerStore,
 }
 
 impl Default for RenderState {
@@ -19,6 +22,7 @@ impl RenderState {
             camera: MapCamera::default(),
             viewport: None,
             layers: LayerStack::new(),
+            markers: MarkerStore::new(),
         }
     }
 
@@ -46,6 +50,14 @@ impl RenderState {
 
     pub fn layers_mut(&mut self) -> &mut LayerStack {
         &mut self.layers
+    }
+
+    pub fn markers(&self) -> &MarkerStore {
+        &self.markers
+    }
+
+    pub fn markers_mut(&mut self) -> &mut MarkerStore {
+        &mut self.markers
     }
 
     pub fn visible_tiles(&self) -> Result<Vec<VisibleTile>, RenderError> {
@@ -87,6 +99,29 @@ mod tests {
             state.visible_tiles(),
             Err(RenderError::MissingRenderViewport)
         ));
+    }
+
+    #[test]
+    fn marker_mutations_observable_through_render_state() {
+        use crate::{MarkerOptions, marker::Marker};
+        use osm_core::GeoPoint;
+
+        let mut state = RenderState::new();
+        assert!(state.markers().is_empty());
+        let start_gen = state.markers().generation();
+
+        let marker = Marker::new(
+            7,
+            GeoPoint::new(53.9, 27.56).unwrap(),
+            MarkerOptions::default(),
+        )
+        .unwrap();
+        state.markers_mut().upsert(marker);
+        state.markers_mut().select(7);
+
+        assert_eq!(state.markers().len(), 1);
+        assert!(state.markers().is_selected(7));
+        assert!(state.markers().generation() > start_gen);
     }
 
     #[test]

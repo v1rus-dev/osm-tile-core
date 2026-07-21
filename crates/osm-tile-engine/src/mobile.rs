@@ -3,9 +3,11 @@ use std::sync::{Arc, Mutex};
 
 use thiserror::Error;
 
-use osm_core::{CoreError, GeoBounds, TileId, Viewport};
+use osm_core::{CoreError, GeoBounds, GeoPoint, TileId, Viewport};
 use osm_loader::{CachedTileSource, FileTileCache, HttpTileSource, TileLoadError, TileSource};
-use osm_renderer::{MapState, Marker, MarkerCluster, MarkerId, MarkerRenderItem, RenderError};
+use osm_renderer::{
+    MapState, Marker, MarkerCluster, MarkerId, MarkerOptions, MarkerRenderItem, RenderError,
+};
 
 /// The currently visible map rectangle and zoom level.
 ///
@@ -313,13 +315,18 @@ impl MobileViewport {
 
 impl MobileMarker {
     fn try_into_marker(self) -> Result<Marker, OsmTileEngineError> {
+        let options = MarkerOptions {
+            kind: self.kind,
+            min_zoom: i64_to_u32(self.min_zoom, "min_zoom")?,
+            max_zoom: i64_to_u32(self.max_zoom, "max_zoom")?,
+            // Mobile only carries kind + zoom range; every other marker option keeps
+            // its default so behavior stays identical to the pre-`MarkerOptions` facade.
+            ..MarkerOptions::default()
+        };
         Ok(Marker::new(
             i64_to_marker_id(self.id)?,
-            self.lat,
-            self.lon,
-            self.kind,
-            i64_to_u32(self.min_zoom, "min_zoom")?,
-            i64_to_u32(self.max_zoom, "max_zoom")?,
+            GeoPoint::new(self.lat, self.lon)?,
+            options,
         )?)
     }
 
@@ -328,9 +335,11 @@ impl MobileMarker {
             id: marker_id_to_i64(marker.id)?,
             lat: marker.lat,
             lon: marker.lon,
-            kind: marker.kind,
-            min_zoom: u32_to_i64(marker.min_zoom),
-            max_zoom: u32_to_i64(marker.max_zoom),
+            // Only kind + zoom range are surfaced to mobile; the remaining renderer-only
+            // options are intentionally dropped, matching the original facade shape.
+            kind: marker.options.kind,
+            min_zoom: u32_to_i64(marker.options.min_zoom),
+            max_zoom: u32_to_i64(marker.options.max_zoom),
         })
     }
 }
@@ -532,6 +541,29 @@ mod tests {
                     .as_ref()
                     .is_some_and(|cluster| cluster.count == 2 && cluster.marker_ids == vec![1, 2])
         }));
+    }
+
+    #[test]
+    fn mobile_marker_round_trips_kind_both_ways() {
+        let original = MobileMarker {
+            id: 7,
+            lat: 53.9,
+            lon: 27.56,
+            kind: "vehicle".to_owned(),
+            min_zoom: 3,
+            max_zoom: 19,
+        };
+
+        let marker = original.clone().try_into_marker().unwrap();
+        assert_eq!(marker.kind(), "vehicle");
+
+        let round_tripped = MobileMarker::try_from_marker(marker).unwrap();
+        assert_eq!(round_tripped.kind, original.kind);
+        assert_eq!(round_tripped.id, original.id);
+        assert_eq!(round_tripped.lat, original.lat);
+        assert_eq!(round_tripped.lon, original.lon);
+        assert_eq!(round_tripped.min_zoom, original.min_zoom);
+        assert_eq!(round_tripped.max_zoom, original.max_zoom);
     }
 
     #[test]

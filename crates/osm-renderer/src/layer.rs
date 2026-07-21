@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use crate::RenderError;
+use crate::{ClusterOptions, MarkerFilter, RenderError};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LayerId(String);
@@ -72,6 +72,25 @@ impl TileLayer {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MarkerLayer {
     pub common: LayerCommon,
+    pub min_zoom: u32,
+    pub max_zoom: u32,
+    /// Declarative per-layer filter (AC-28) — a plain enum, never a closure, so
+    /// `MarkerLayer`/`MapLayer` keep their `Clone + PartialEq` derives.
+    pub filter: MarkerFilter,
+    /// Per-layer clustering config; `None` disables clustering for this layer.
+    pub cluster: Option<ClusterOptions>,
+}
+
+impl MarkerLayer {
+    pub fn new(id: LayerId, z_index: i32) -> Self {
+        Self {
+            common: LayerCommon::new(id, z_index),
+            min_zoom: 0,
+            max_zoom: 30,
+            filter: MarkerFilter::All,
+            cluster: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -117,6 +136,16 @@ impl MapLayer {
             }
             Self::Marker(mut layer) => {
                 layer.common = layer.common.validate()?;
+                if layer.min_zoom > layer.max_zoom || layer.max_zoom > 30 {
+                    return Err(RenderError::InvalidLayerZoomRange {
+                        min_zoom: layer.min_zoom,
+                        max_zoom: layer.max_zoom,
+                    });
+                }
+                layer.filter = layer.filter.validate()?;
+                if let Some(cluster) = layer.cluster {
+                    layer.cluster = Some(cluster.validate()?);
+                }
                 Ok(Self::Marker(layer))
             }
             Self::Vector(mut layer) => {
@@ -217,6 +246,8 @@ fn validate_opacity(opacity: f32) -> Result<(), RenderError> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     fn id(value: &str) -> LayerId {
@@ -227,9 +258,7 @@ mod tests {
     fn layer_stack_sorts_by_z_index_type_and_id() {
         let mut stack = LayerStack::new();
         stack
-            .add_or_replace(MapLayer::Marker(MarkerLayer {
-                common: LayerCommon::new(id("markers"), 10),
-            }))
+            .add_or_replace(MapLayer::Marker(MarkerLayer::new(id("markers"), 10)))
             .unwrap();
         stack
             .add_or_replace(MapLayer::Tile(TileLayer::new(
@@ -251,6 +280,44 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(ids, vec!["base", "route", "markers"]);
+    }
+
+    #[test]
+    fn coexisting_marker_layers_sort_by_z_index() {
+        let mut stack = LayerStack::new();
+        stack
+            .add_or_replace(MapLayer::Marker(MarkerLayer::new(id("markers-top"), 20)))
+            .unwrap();
+        stack
+            .add_or_replace(MapLayer::Marker(MarkerLayer::new(id("markers-bottom"), 5)))
+            .unwrap();
+
+        let ids = stack
+            .layers()
+            .iter()
+            .map(|layer| layer.common().id.as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(ids, vec!["markers-bottom", "markers-top"]);
+    }
+
+    #[test]
+    fn map_layer_is_clone_and_partial_eq() {
+        fn assert_clone_partialeq<T: Clone + PartialEq>() {}
+        assert_clone_partialeq::<MapLayer>();
+    }
+
+    #[test]
+    fn marker_layer_with_filter_round_trips_clone_and_eq() {
+        let layer = MarkerLayer {
+            filter: MarkerFilter::ByKind(BTreeSet::from(["cafe".to_owned(), "shop".to_owned()])),
+            cluster: Some(ClusterOptions::default()),
+            ..MarkerLayer::new(id("markers"), 0)
+        };
+        assert_eq!(layer.clone(), layer);
+
+        let map_layer = MapLayer::Marker(layer);
+        assert_eq!(map_layer.clone(), map_layer);
     }
 
     #[test]

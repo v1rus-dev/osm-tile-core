@@ -1,42 +1,54 @@
-use osm_core::{GeoPoint, validate_latitude, validate_longitude, validate_zoom_level};
+use osm_core::{GeoPoint, TileId, validate_latitude, validate_longitude, validate_zoom_level};
 
-use crate::TileError;
+use crate::{Anchor, MarkerAnimation, MarkerIcon, MarkerLabel, TileError};
 
 pub type MarkerId = u64;
 
+/// Per-marker configuration carried alongside the geo coordinate.
+///
+/// `kind` lives here (config-carried classification) so `MarkerFilter::ByKind`
+/// and the mobile round-trip keep working; the geo position stays as flat
+/// `lat`/`lon` fields on [`Marker`] itself.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Marker {
-    pub id: MarkerId,
-    pub lat: f64,
-    pub lon: f64,
+pub struct MarkerOptions {
+    /// Domain-specific classification (for example `cafe`, `hotel`, `vehicle`).
     pub kind: String,
+    /// Which normalized point of the marker touches the geo coordinate.
+    pub anchor: Anchor,
+    /// What the marker draws (procedural default point or a registered icon).
+    pub icon: MarkerIcon,
+    /// Optional text label attached to the marker.
+    pub label: Option<MarkerLabel>,
+    /// Whether the marker is pinned (drawn on top, exempt from clustering).
+    pub pinned: bool,
+    /// First zoom level at which the marker is visible.
     pub min_zoom: u32,
+    /// Last zoom level at which the marker is visible.
     pub max_zoom: u32,
+    /// Screen-space rotation applied to the marker in radians.
+    pub screen_rotation: f32,
+    /// Optional animation descriptor (runtime tick is a later phase).
+    pub animation: Option<MarkerAnimation>,
 }
 
-impl Marker {
-    pub fn new(
-        id: MarkerId,
-        lat: f64,
-        lon: f64,
-        kind: impl Into<String>,
-        min_zoom: u32,
-        max_zoom: u32,
-    ) -> Result<Self, TileError> {
+impl Default for MarkerOptions {
+    fn default() -> Self {
         Self {
-            id,
-            lat,
-            lon,
-            kind: kind.into(),
-            min_zoom,
-            max_zoom,
+            kind: String::new(),
+            anchor: Anchor::default(),
+            icon: MarkerIcon::default(),
+            label: None,
+            pinned: false,
+            min_zoom: 0,
+            max_zoom: TileId::MAX_ZOOM,
+            screen_rotation: 0.0,
+            animation: None,
         }
-        .validate()
     }
+}
 
+impl MarkerOptions {
     pub fn validate(self) -> Result<Self, TileError> {
-        validate_latitude(self.lat)?;
-        validate_longitude(self.lon)?;
         validate_marker_zoom(self.min_zoom)?;
         validate_marker_zoom(self.max_zoom)?;
 
@@ -47,7 +59,86 @@ impl Marker {
             });
         }
 
-        Ok(self)
+        if !self.screen_rotation.is_finite() {
+            return Err(TileError::InvalidMarkerRotation {
+                rotation: self.screen_rotation,
+            });
+        }
+
+        let Self {
+            kind,
+            anchor,
+            icon,
+            label,
+            pinned,
+            min_zoom,
+            max_zoom,
+            screen_rotation,
+            animation,
+        } = self;
+
+        let anchor = anchor.validate()?;
+        let icon = icon.validate()?;
+        let label = label.map(MarkerLabel::validate).transpose()?;
+        let animation = animation.map(MarkerAnimation::validate).transpose()?;
+
+        Ok(Self {
+            kind,
+            anchor,
+            icon,
+            label,
+            pinned,
+            min_zoom,
+            max_zoom,
+            screen_rotation,
+            animation,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Marker {
+    pub id: MarkerId,
+    pub lat: f64,
+    pub lon: f64,
+    pub options: MarkerOptions,
+}
+
+impl Marker {
+    pub fn new(id: MarkerId, point: GeoPoint, options: MarkerOptions) -> Result<Self, TileError> {
+        let point = point.validate()?;
+        let options = options.validate()?;
+
+        Ok(Self {
+            id,
+            lat: point.lat,
+            lon: point.lon,
+            options,
+        })
+    }
+
+    pub fn validate(self) -> Result<Self, TileError> {
+        validate_latitude(self.lat)?;
+        validate_longitude(self.lon)?;
+
+        let Self {
+            id,
+            lat,
+            lon,
+            options,
+        } = self;
+        let options = options.validate()?;
+
+        Ok(Self {
+            id,
+            lat,
+            lon,
+            options,
+        })
+    }
+
+    pub fn kind(&self) -> &str {
+        &self.options.kind
     }
 
     pub fn point(&self) -> GeoPoint {
@@ -58,7 +149,7 @@ impl Marker {
     }
 
     pub fn is_visible_at_zoom(&self, zoom: u32) -> bool {
-        self.min_zoom <= zoom && zoom <= self.max_zoom
+        self.options.min_zoom <= zoom && zoom <= self.options.max_zoom
     }
 }
 
@@ -86,11 +177,27 @@ mod tests {
     use super::*;
     use osm_core::TileId;
 
+    fn options(kind: &str, min_zoom: u32, max_zoom: u32) -> MarkerOptions {
+        MarkerOptions {
+            kind: kind.to_owned(),
+            min_zoom,
+            max_zoom,
+            ..MarkerOptions::default()
+        }
+    }
+
     #[test]
     fn validates_marker_fields() {
-        let marker = Marker::new(1, 53.9023, 27.5619, "cafe", 10, 18).unwrap();
+        let marker = Marker::new(
+            1,
+            GeoPoint::new(53.9023, 27.5619).unwrap(),
+            options("cafe", 10, 18),
+        )
+        .unwrap();
 
         assert_eq!(marker.id, 1);
+        assert_eq!(marker.kind(), "cafe");
+        assert_eq!(marker.point(), GeoPoint::new(53.9023, 27.5619).unwrap());
         assert!(marker.is_visible_at_zoom(12));
         assert!(!marker.is_visible_at_zoom(9));
     }
@@ -98,11 +205,19 @@ mod tests {
     #[test]
     fn rejects_invalid_marker_zoom_range() {
         assert!(matches!(
-            Marker::new(1, 53.0, 27.0, "cafe", 18, 10),
+            Marker::new(
+                1,
+                GeoPoint::new(53.0, 27.0).unwrap(),
+                options("cafe", 18, 10)
+            ),
             Err(TileError::InvalidMarkerZoomRange { .. })
         ));
         assert!(matches!(
-            Marker::new(1, 53.0, 27.0, "cafe", 0, TileId::MAX_ZOOM + 1),
+            Marker::new(
+                1,
+                GeoPoint::new(53.0, 27.0).unwrap(),
+                options("cafe", 0, TileId::MAX_ZOOM + 1),
+            ),
             Err(TileError::InvalidZoom { .. })
         ));
     }

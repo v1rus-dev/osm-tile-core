@@ -229,7 +229,17 @@ mod tests {
     use super::*;
 
     fn marker(id: MarkerId, lat: f64, lon: f64, min_zoom: u32, max_zoom: u32) -> Marker {
-        Marker::new(id, lat, lon, "poi", min_zoom, max_zoom).unwrap()
+        Marker::new(
+            id,
+            crate::GeoPoint::new(lat, lon).unwrap(),
+            crate::MarkerOptions {
+                kind: "poi".to_owned(),
+                min_zoom,
+                max_zoom,
+                ..Default::default()
+            },
+        )
+        .unwrap()
     }
 
     fn minsk_viewport(zoom: u32) -> Viewport {

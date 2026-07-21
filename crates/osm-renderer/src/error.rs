@@ -32,6 +32,27 @@ pub enum RenderError {
     #[error("invalid cluster radius {radius}; expected a positive finite value")]
     InvalidClusterRadius { radius: f64 },
 
+    #[error("invalid cluster min_points {min_points}; expected at least 2")]
+    InvalidClusterMinPoints { min_points: usize },
+
+    #[error("invalid marker size {size}; expected a positive finite value")]
+    InvalidMarkerSize { size: f32 },
+
+    #[error("invalid marker stroke width {width}; expected a non-negative finite value")]
+    InvalidStrokeWidth { width: f32 },
+
+    #[error("invalid anchor: normalized=({x}, {y}); expected finite point in 0.0..=1.0")]
+    InvalidAnchor { x: f32, y: f32 },
+
+    #[error("invalid text style {field} {value}")]
+    InvalidTextStyle { field: &'static str, value: f32 },
+
+    #[error("invalid animation duration {duration_ms}ms; expected a positive value")]
+    InvalidAnimationDuration { duration_ms: u32 },
+
+    #[error("invalid marker screen rotation {rotation}; expected a finite value")]
+    InvalidMarkerRotation { rotation: f32 },
+
     #[error("invalid camera zoom {zoom}; max supported zoom is {max}")]
     InvalidCameraZoom { zoom: f64, max: u32 },
 
