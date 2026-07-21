@@ -11,11 +11,13 @@
 //! (shape/color/size/stroke, antialiased, premultiplied alpha) — no atlas, no
 //! rasterizer (AC-7).
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use osm_renderer::{
-    DefaultPointStyle, MapLayer, MapProjection, Marker, MarkerIcon, MarkerLayer, MarkerShape,
-    RenderState, RgbaColor, StackingEntry, stacking_order,
+    ClusterOptions, ClusterParams, ClusterPoint, ClusterStyle, DefaultPointStyle, MapLayer,
+    MapProjection, Marker, MarkerIcon, MarkerId, MarkerLayer, MarkerShape, MarkerStore,
+    RenderState, RgbaColor, StackingEntry, TileId, cluster, stacking_cmp,
 };
 
 /// Reinterpret a slice of plain `Copy`, `#[repr(C)]` data as raw bytes for
@@ -233,6 +235,24 @@ fn marker_to_instance(
     layer_opacity: f32,
     origin_z0: (f64, f64),
 ) -> Option<MarkerInstance> {
+    let world_z0 = MapProjection::WebMercator
+        .project_to_world_pixels(marker.point(), 0)
+        .ok()?;
+    Some(instance_from_z0(marker, world_z0, layer_opacity, origin_z0))
+}
+
+/// Build one [`MarkerInstance`] from a marker and its **precomputed** z0 world-pixel
+/// position (`project_to_world_pixels(marker.point(), 0)`). Factored out of
+/// [`marker_to_instance`] so the clustering singleton path can reuse a z0 it already
+/// projected instead of re-projecting the same marker (a WebMercator projection per
+/// singleton). The `Icon`→default-point fallback + once-only warning live here so
+/// both callers share them.
+fn instance_from_z0(
+    marker: &Marker,
+    world_z0: (f64, f64),
+    layer_opacity: f32,
+    origin_z0: (f64, f64),
+) -> MarkerInstance {
     let style = match marker.options.icon {
         MarkerIcon::Default(style) => style,
         MarkerIcon::Icon(_) => {
@@ -240,16 +260,13 @@ fn marker_to_instance(
             DefaultPointStyle::default()
         }
     };
-    let (world_x, world_y) = MapProjection::WebMercator
-        .project_to_world_pixels(marker.point(), 0)
-        .ok()?;
     let anchor = marker.options.anchor;
-    Some(MarkerInstance {
+    MarkerInstance {
         // f64 subtraction; only the small residual is cast to f32 (avoids the
         // shader-side catastrophic cancellation that broke AC-3 above ~z16).
         rel_offset_z0: [
-            (world_x - origin_z0.0) as f32,
-            (world_y - origin_z0.1) as f32,
+            (world_z0.0 - origin_z0.0) as f32,
+            (world_z0.1 - origin_z0.1) as f32,
         ],
         size_px: style.size_px,
         screen_rotation: marker.options.screen_rotation,
@@ -263,7 +280,7 @@ fn marker_to_instance(
         max_zoom: marker.options.max_zoom as f32,
         shape: shape_to_u32(style.shape),
         _pad: [0, 0, 0],
-    })
+    }
 }
 
 /// Build the marker instance list from the shared [`MarkerStore`], resolving the
@@ -287,6 +304,16 @@ fn marker_to_instance(
 /// 0, opacity 1.0, filter `All`). This is the least-surprising fallback: a consumer
 /// that only `upsert`s markers without registering a `MarkerLayer` still sees them
 /// (and it preserves T-9's original single-default-layer behavior + tests).
+///
+/// **Clustering (AC-14/16).** A claiming layer with `cluster: Some(opts)` AND
+/// `snapped_zoom <= opts.max_zoom` collapses its clusterable claimed markers
+/// (`clusterable && !pinned && !selected`) that fall within `radius_px` (world-px
+/// at the snapped zoom) into ONE cluster-representative instance per group, styled
+/// from `cluster_style` (see [`push_clustered_layer`]). A layer with `cluster:
+/// None`, or a snapped zoom past `opts.max_zoom`, renders every claimed marker
+/// individually. Both real markers and cluster reps flow through the same
+/// `(StackingEntry, MarkerInstance)` pair list, so the pass keeps its single
+/// `draw_indexed` — a cluster rep is just one more instance in the buffer.
 ///
 /// **AC-25 note — the snapped zoom is sampled at rebuild time, not per frame.**
 /// Layer-level gating (including a `ByZoom` filter or the layer zoom range) is
@@ -323,49 +350,231 @@ pub(crate) fn build_marker_instances(
         })
         .collect();
 
-    // Resolve each marker to its claiming layer's `(z_index, opacity)`, or drop it
-    // when no layer accepts it. The claiming layer's opacity is carried on the
-    // `StackingEntry` itself, so it survives the stacking sort (which reorders by
-    // id) with no side lookup afterward.
-    let mut entries = Vec::new();
-    for marker in store.iter() {
-        let resolved = if marker_layers.is_empty() {
-            Some((DEFAULT_LAYER_Z, DEFAULT_LAYER_OPACITY))
-        } else {
-            marker_layers.iter().find_map(|layer| {
+    // Each renderable — a real marker OR a cluster representative — is carried as a
+    // `(StackingEntry, MarkerInstance)` pair so the AC-29 sort can reorder by the
+    // stacking key WITHOUT a post-sort `store.get(id)`: a cluster rep is not a store
+    // `Marker`, so a store-keyed re-lookup would silently drop it.
+    let mut pairs: Vec<(StackingEntry, MarkerInstance)> = Vec::with_capacity(state.markers().len());
+
+    if marker_layers.is_empty() {
+        // No marker layers ⇒ implicit default layer (never clusters — no config).
+        for marker in store.iter() {
+            if let Some(instance) = marker_to_instance(marker, DEFAULT_LAYER_OPACITY, origin_z0) {
+                let entry = StackingEntry::new(
+                    marker,
+                    DEFAULT_LAYER_Z,
+                    DEFAULT_LAYER_OPACITY,
+                    store.is_selected(marker.id),
+                );
+                pairs.push((entry, instance));
+            }
+        }
+    } else {
+        // Group each marker under its FIRST-match-wins claiming layer (lowest
+        // `z_index` accepting layer, ascending walk), so a whole layer's claimed set
+        // can be clustered together before ordering.
+        let mut claimed: Vec<Vec<&Marker>> = vec![Vec::new(); marker_layers.len()];
+        for marker in store.iter() {
+            let claiming = marker_layers.iter().position(|layer| {
                 let common = &layer.common;
                 let in_zoom_range =
                     layer.min_zoom <= snapped_zoom && snapped_zoom <= layer.max_zoom;
-                (common.visible
-                    && in_zoom_range
-                    && layer.filter.matches(marker.kind(), snapped_zoom))
-                .then_some((common.z_index, common.opacity))
-            })
-        };
-        if let Some((z_index, opacity)) = resolved {
-            entries.push(StackingEntry::new(
-                marker,
-                z_index,
-                opacity,
-                store.is_selected(marker.id),
-            ));
+                common.visible && in_zoom_range && layer.filter.matches(marker.kind(), snapped_zoom)
+            });
+            if let Some(index) = claiming {
+                claimed[index].push(marker);
+            }
+        }
+
+        for (layer, markers) in marker_layers.iter().zip(claimed) {
+            if markers.is_empty() {
+                continue;
+            }
+            let z_index = layer.common.z_index;
+            let opacity = layer.common.opacity;
+            // `clusters_at` is the shared "layer clusters at this zoom" predicate
+            // (the layer is already visible + in-range here, having claimed markers,
+            // so this reduces to `cluster.is_some() && snapped <= opts.max_zoom`).
+            if layer.clusters_at(snapped_zoom) {
+                // Clustering active for this layer at this zoom: collapse groups.
+                let opts = layer
+                    .cluster
+                    .expect("clusters_at true implies cluster.is_some()");
+                push_clustered_layer(
+                    &markers,
+                    &layer.cluster_style,
+                    opts,
+                    z_index,
+                    opacity,
+                    snapped_zoom,
+                    origin_z0,
+                    store,
+                    &mut pairs,
+                );
+            } else {
+                // `cluster: None`, or snapped zoom past `max_zoom`: every marker
+                // renders individually (the unchanged per-marker path).
+                for marker in markers {
+                    if let Some(instance) = marker_to_instance(marker, opacity, origin_z0) {
+                        let entry = StackingEntry::new(
+                            marker,
+                            z_index,
+                            opacity,
+                            store.is_selected(marker.id),
+                        );
+                        pairs.push((entry, instance));
+                    }
+                }
+            }
         }
     }
 
-    let ordered = stacking_order(entries);
-    let mut instances = Vec::with_capacity(ordered.len());
-    for entry in ordered {
-        let Some(marker) = store.get(entry.id) else {
+    // AC-29 stacking order over the pairs (later paints on top); emit the built
+    // instances directly — no store-keyed re-lookup (see the pairs comment above).
+    // The stacking key's final tiebreak is a unique marker/stacking id, so a stable
+    // sort adds nothing over an unstable one.
+    pairs.sort_unstable_by(|a, b| stacking_cmp(&a.0, &b.0));
+    pairs.into_iter().map(|(_, instance)| instance).collect()
+}
+
+/// Pick a cluster representative's `size_px` from the style's size buckets by
+/// member `count`: the bucket with the greatest `min_count` that is still
+/// `<= count` (larger clusters render larger). Falls back to the backing point's
+/// `size_px` when no bucket matches (AC-16).
+fn cluster_size_px(style: &ClusterStyle, count: usize) -> f32 {
+    style
+        .size_buckets
+        .iter()
+        .filter(|bucket| bucket.min_count <= count)
+        .max_by_key(|bucket| bucket.min_count)
+        .map_or(style.point.size_px, |bucket| bucket.size_px)
+}
+
+/// Cluster one claiming layer's markers and push a `(StackingEntry,
+/// MarkerInstance)` pair per resulting group: a `len == 1` group emits its member
+/// as a normal marker (the unchanged path), a `len >= 2` group emits ONE synthetic
+/// cluster-representative pair.
+///
+/// Projection space matches [`marker_to_instance`]: each marker is projected to z0
+/// world pixels and scaled to the snapped zoom (`z0 · 2^snapped_zoom`) for the
+/// grouping distance test; the representative's position is converted back to a z0
+/// `rel_offset_z0` by averaging the members' z0 world positions and subtracting
+/// `origin_z0` — the exact offset convention `marker_to_instance` uses.
+#[allow(clippy::too_many_arguments)]
+fn push_clustered_layer(
+    markers: &[&Marker],
+    cluster_style: &ClusterStyle,
+    opts: ClusterOptions,
+    z_index: i32,
+    opacity: f32,
+    snapped_zoom: u32,
+    origin_z0: (f64, f64),
+    store: &MarkerStore,
+    pairs: &mut Vec<(StackingEntry, MarkerInstance)>,
+) {
+    // world(p, z) = world(p, 0) · 2^z, so scale the z0 projection by the integer
+    // factor (snapped_zoom ≤ MAX_ZOOM = 30 ⇒ fits an f64 exactly).
+    let zoom_scale = (1u64 << snapped_zoom) as f64;
+    let mut points: Vec<ClusterPoint> = Vec::with_capacity(markers.len());
+    // z0 world position + the `&Marker` for each id that projected, in ONE map (one
+    // alloc / one hash per marker) — keyed lookups for centroid/lat averaging and
+    // singleton re-emit.
+    let mut by_id: HashMap<MarkerId, (f64, f64, &Marker)> = HashMap::with_capacity(markers.len());
+    for &marker in markers {
+        // Defensive: validated markers always project, so a failure just drops it
+        // (same as `marker_to_instance` returning `None`).
+        let Ok((z0_x, z0_y)) =
+            MapProjection::WebMercator.project_to_world_pixels(marker.point(), 0)
+        else {
             continue;
         };
-        // The claiming layer's opacity (from the entry); multiplied with any
-        // per-marker alpha inside `marker_to_instance` (per-marker alpha is 1.0
-        // until animation, Phase 4).
-        if let Some(instance) = marker_to_instance(marker, entry.opacity, origin_z0) {
-            instances.push(instance);
-        }
+        points.push(ClusterPoint {
+            id: marker.id,
+            world_px: (z0_x * zoom_scale, z0_y * zoom_scale),
+            clusterable: marker.is_clusterable(store.is_selected(marker.id)),
+        });
+        by_id.insert(marker.id, (z0_x, z0_y, marker));
     }
-    instances
+
+    let groups = cluster(
+        &points,
+        &ClusterParams {
+            radius_px: opts.radius_px,
+            min_points: opts.min_points,
+            algorithm: opts.algorithm,
+        },
+    );
+
+    for group in groups {
+        if group.member_ids.len() == 1 {
+            // Singleton (incl. every non-clusterable / pinned / selected marker):
+            // emit as a normal marker with its real stacking entry. Reuse the z0
+            // projected above — the marker is already in `by_id` (projection
+            // succeeded), so no re-projection (FIX 2).
+            let (z0_x, z0_y, marker) = by_id[&group.member_ids[0]];
+            let instance = instance_from_z0(marker, (z0_x, z0_y), opacity, origin_z0);
+            let entry = StackingEntry::new(marker, z_index, opacity, store.is_selected(marker.id));
+            pairs.push((entry, instance));
+            continue;
+        }
+
+        // Cluster representative (≥ 2 members). Centroid = mean of member z0 world
+        // positions; stacking `lat` = mean of member `Marker.lat` computed
+        // INDEPENDENTLY — reusing the world-Y mean would invert north/south in
+        // `stacking_cmp` (higher lat → smaller screen-Y). Plan §3.
+        let count = group.member_ids.len();
+        let n = count as f64;
+        let (mut sum_x, mut sum_y, mut sum_lat) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for &id in &group.member_ids {
+            let (z0_x, z0_y, marker) = by_id[&id];
+            sum_x += z0_x;
+            sum_y += z0_y;
+            sum_lat += marker.lat;
+        }
+        let centroid_z0 = (sum_x / n, sum_y / n);
+        let lat = sum_lat / n;
+        let min_id = group
+            .member_ids
+            .iter()
+            .copied()
+            .min()
+            .expect("group has ≥ 2 members");
+
+        // Appearance from `cluster_style.point` — the same DefaultPointStyle→instance
+        // field mapping `marker_to_instance` uses for a Default-point marker — but
+        // centre-anchored/unoffset/unrotated, size from the count bucket, and
+        // UNCONDITIONALLY shader-visible (`[0, MAX_ZOOM]`): the CPU already gated
+        // whether this cluster exists at this zoom.
+        let point = &cluster_style.point;
+        let instance = MarkerInstance {
+            rel_offset_z0: [
+                (centroid_z0.0 - origin_z0.0) as f32,
+                (centroid_z0.1 - origin_z0.1) as f32,
+            ],
+            size_px: cluster_size_px(cluster_style, count),
+            screen_rotation: 0.0,
+            color: rgba_to_f32(point.color),
+            stroke_color: rgba_to_f32(point.stroke_color),
+            anchor_norm: [0.5, 0.5],
+            pixel_offset: [0.0, 0.0],
+            stroke_width_px: point.stroke_width_px,
+            alpha: opacity,
+            min_zoom: 0.0,
+            max_zoom: TileId::MAX_ZOOM as f32,
+            shape: shape_to_u32(point.shape),
+            _pad: [0, 0, 0],
+        };
+        // Synthetic entry: a cluster only ever absorbs non-pinned/non-selected
+        // markers, so `on_top = false`; `id = min(member_ids)` (never a store key).
+        let entry = StackingEntry {
+            z_index,
+            on_top: false,
+            opacity,
+            lat,
+            id: min_id,
+        };
+        pairs.push((entry, instance));
+    }
 }
 
 /// CPU mirror of the vertex shader's world→screen **anchor** projection, used by
@@ -828,7 +1037,9 @@ mod tests {
 
     use super::*;
     use osm_core::GeoPoint;
-    use osm_renderer::{IconId, LayerId, MapCamera, MarkerFilter, MarkerIcon, MarkerOptions};
+    use osm_renderer::{
+        ClusterSizeBucket, IconId, LayerId, MapCamera, MarkerFilter, MarkerIcon, MarkerOptions,
+    };
 
     fn marker_with(id: u64, icon: MarkerIcon) -> Marker {
         Marker::new(
@@ -1061,6 +1272,311 @@ mod tests {
             .set_camera(MapCamera::new(0.0, 0.0, 15.0).unwrap())
             .unwrap();
         assert_eq!(build_marker_instances(&state, (0.0, 0.0)).len(), 1);
+    }
+
+    // --- T-6: GPU cluster collapse (pure builder, no GPU adapter needed) ------
+
+    /// A default marker at `(lat, lon)`, clusterable, not pinned. Distinct
+    /// positions let a test control whether markers fall within `radius_px`.
+    fn marker_at(id: u64, lat: f64, lon: f64) -> Marker {
+        cluster_marker(id, lat, lon, false, true)
+    }
+
+    /// A marker at `(lat, lon)` with explicit `pinned`/`clusterable` flags.
+    fn cluster_marker(id: u64, lat: f64, lon: f64, pinned: bool, clusterable: bool) -> Marker {
+        Marker::new(
+            id,
+            GeoPoint::new(lat, lon).unwrap(),
+            MarkerOptions {
+                pinned,
+                clusterable,
+                ..MarkerOptions::default()
+            },
+        )
+        .unwrap()
+    }
+
+    /// A `ClusterStyle` whose backing point uses a distinctive `size_px`, so a
+    /// cluster-representative instance is identifiable in the built list (real
+    /// markers keep the default 16.0).
+    fn cluster_style_sized(size_px: f32) -> ClusterStyle {
+        ClusterStyle {
+            point: DefaultPointStyle {
+                size_px,
+                ..DefaultPointStyle::default()
+            },
+            ..ClusterStyle::default()
+        }
+    }
+
+    fn add_cluster_layer(
+        state: &mut RenderState,
+        id: &str,
+        cluster: Option<ClusterOptions>,
+        cluster_style: ClusterStyle,
+    ) {
+        let mut layer = MarkerLayer::new(LayerId::new(id).unwrap(), 0);
+        layer.cluster = cluster;
+        layer.cluster_style = cluster_style;
+        state
+            .layers_mut()
+            .add_or_replace(MapLayer::Marker(layer))
+            .unwrap();
+    }
+
+    #[test]
+    fn cluster_size_px_picks_largest_matching_bucket() {
+        let style = ClusterStyle {
+            point: DefaultPointStyle {
+                size_px: 12.0,
+                ..DefaultPointStyle::default()
+            },
+            size_buckets: vec![
+                ClusterSizeBucket {
+                    min_count: 2,
+                    size_px: 30.0,
+                },
+                ClusterSizeBucket {
+                    min_count: 10,
+                    size_px: 60.0,
+                },
+            ],
+            ..ClusterStyle::default()
+        };
+        assert_eq!(
+            cluster_size_px(&style, 1),
+            12.0,
+            "below all buckets → point"
+        );
+        assert_eq!(cluster_size_px(&style, 5), 30.0, "≥2 but <10");
+        assert_eq!(cluster_size_px(&style, 10), 60.0, "≥10 wins over ≥2");
+        assert_eq!(cluster_size_px(&style, 100), 60.0);
+        // Empty buckets → the backing point size.
+        let empty = ClusterStyle::default();
+        assert_eq!(cluster_size_px(&empty, 50), empty.point.size_px);
+    }
+
+    #[test]
+    fn cluster_layer_collapses_group_and_keeps_leftover() {
+        let mut state = RenderState::new();
+        add_cluster_layer(
+            &mut state,
+            "c",
+            Some(ClusterOptions::default()),
+            cluster_style_sized(40.0),
+        );
+        // Five markers packed together (well within the 60px radius at snapped
+        // zoom 0) → one cluster; a sixth far away stays individual.
+        for id in 1..=5u64 {
+            state
+                .markers_mut()
+                .upsert(marker_at(id, 10.0, 20.0 + (id as f64) * 0.0001));
+        }
+        state.markers_mut().upsert(marker_at(6, 10.0, 150.0));
+
+        let instances = build_marker_instances(&state, (0.0, 0.0));
+        // One cluster rep + one leftover individual — the cluster is NOT dropped.
+        assert_eq!(instances.len(), 2);
+        assert_eq!(
+            instances.iter().filter(|i| i.size_px == 40.0).count(),
+            1,
+            "exactly one cluster-representative instance"
+        );
+        assert_eq!(
+            instances.iter().filter(|i| i.size_px == 16.0).count(),
+            1,
+            "the far marker stays individual"
+        );
+    }
+
+    #[test]
+    fn cluster_none_layer_renders_every_marker_individually() {
+        let mut state = RenderState::new();
+        add_cluster_layer(&mut state, "c", None, cluster_style_sized(40.0));
+        for id in 1..=5u64 {
+            state
+                .markers_mut()
+                .upsert(marker_at(id, 10.0, 20.0 + (id as f64) * 0.0001));
+        }
+
+        let instances = build_marker_instances(&state, (0.0, 0.0));
+        // No clustering → N instances, none using the cluster style size.
+        assert_eq!(instances.len(), 5);
+        assert!(instances.iter().all(|i| i.size_px == 16.0));
+    }
+
+    #[test]
+    fn snapped_zoom_above_cluster_max_zoom_disables_clustering() {
+        let mut state = RenderState::new();
+        // Clustering only up to zoom 5; the layer itself spans 0..=30.
+        let opts = ClusterOptions {
+            max_zoom: 5,
+            ..ClusterOptions::default()
+        };
+        add_cluster_layer(&mut state, "c", Some(opts), cluster_style_sized(40.0));
+        // Two markers close enough to cluster at zoom 10 if clustering were active.
+        state.markers_mut().upsert(marker_at(1, 0.0, 20.0));
+        state.markers_mut().upsert(marker_at(2, 0.0, 20.0005));
+
+        // Snapped zoom 10 > max_zoom 5 → clustering off → both individual.
+        state
+            .set_camera(MapCamera::new(0.0, 0.0, 10.0).unwrap())
+            .unwrap();
+        let above = build_marker_instances(&state, (0.0, 0.0));
+        assert_eq!(above.len(), 2, "no clustering past opts.max_zoom");
+        assert!(above.iter().all(|i| i.size_px == 16.0));
+
+        // Contrast: raise the clustering ceiling → the same pair collapses.
+        let opts_hi = ClusterOptions {
+            max_zoom: 16,
+            ..ClusterOptions::default()
+        };
+        add_cluster_layer(&mut state, "c", Some(opts_hi), cluster_style_sized(40.0));
+        let within = build_marker_instances(&state, (0.0, 0.0));
+        assert_eq!(within.len(), 1, "clustering active at/below max_zoom");
+        assert_eq!(within[0].size_px, 40.0);
+    }
+
+    #[test]
+    fn pinned_selected_and_opted_out_markers_excluded_from_cluster() {
+        let mut state = RenderState::new();
+        add_cluster_layer(
+            &mut state,
+            "c",
+            Some(ClusterOptions::default()),
+            cluster_style_sized(40.0),
+        );
+        // Two clusterable markers close together → one cluster.
+        state.markers_mut().upsert(marker_at(1, 10.0, 20.0));
+        state.markers_mut().upsert(marker_at(2, 10.0, 20.0001));
+        // Right on top of them but excluded: pinned, selected, and opt-out.
+        state
+            .markers_mut()
+            .upsert(cluster_marker(3, 10.0, 20.0, true, true)); // pinned
+        state
+            .markers_mut()
+            .upsert(cluster_marker(4, 10.0, 20.0, false, true)); // selected below
+        state
+            .markers_mut()
+            .upsert(cluster_marker(5, 10.0, 20.0, false, false)); // !clusterable
+        state.markers_mut().select(4);
+
+        let instances = build_marker_instances(&state, (0.0, 0.0));
+        // 1 cluster (ids 1,2) + 3 excluded individuals = 4 instances.
+        assert_eq!(instances.len(), 4);
+        assert_eq!(
+            instances.iter().filter(|i| i.size_px == 40.0).count(),
+            1,
+            "only the two clusterable markers collapse"
+        );
+        assert_eq!(
+            instances.iter().filter(|i| i.size_px == 16.0).count(),
+            3,
+            "pinned + selected + !clusterable each rendered individually"
+        );
+    }
+
+    #[test]
+    fn cluster_size_bucket_selected_by_member_count() {
+        let mut state = RenderState::new();
+        let style = ClusterStyle {
+            size_buckets: vec![
+                ClusterSizeBucket {
+                    min_count: 2,
+                    size_px: 30.0,
+                },
+                ClusterSizeBucket {
+                    min_count: 5,
+                    size_px: 60.0,
+                },
+            ],
+            ..ClusterStyle::default()
+        };
+        add_cluster_layer(&mut state, "c", Some(ClusterOptions::default()), style);
+        // Group A: 3 markers near lon -100 → bucket (min_count 2) → 30px.
+        for id in 1..=3u64 {
+            state
+                .markers_mut()
+                .upsert(marker_at(id, 10.0, -100.0 + (id as f64) * 0.0001));
+        }
+        // Group B: 5 markers near lon 100 (far from A) → bucket (min_count 5) → 60px.
+        for id in 4..=8u64 {
+            state
+                .markers_mut()
+                .upsert(marker_at(id, 10.0, 100.0 + (id as f64) * 0.0001));
+        }
+
+        let instances = build_marker_instances(&state, (0.0, 0.0));
+        assert_eq!(instances.len(), 2, "two separate clusters");
+        assert!(
+            instances.iter().any(|i| i.size_px == 30.0),
+            "count-3 cluster uses the min_count=2 bucket"
+        );
+        assert!(
+            instances.iter().any(|i| i.size_px == 60.0),
+            "count-5 cluster uses the min_count=5 bucket"
+        );
+    }
+
+    #[test]
+    fn cluster_rep_is_unconditionally_shader_visible() {
+        let mut state = RenderState::new();
+        add_cluster_layer(
+            &mut state,
+            "c",
+            Some(ClusterOptions::default()),
+            cluster_style_sized(40.0),
+        );
+        // Members carry a RESTRICTED zoom range; the cluster rep must still span
+        // the full range (the CPU already gated whether it exists).
+        for id in 1..=2u64 {
+            let marker = Marker::new(
+                id,
+                GeoPoint::new(10.0, 20.0 + (id as f64) * 0.0001).unwrap(),
+                MarkerOptions {
+                    min_zoom: 10,
+                    max_zoom: 15,
+                    ..MarkerOptions::default()
+                },
+            )
+            .unwrap();
+            state.markers_mut().upsert(marker);
+        }
+
+        let instances = build_marker_instances(&state, (0.0, 0.0));
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].min_zoom, 0.0);
+        assert_eq!(instances[0].max_zoom, TileId::MAX_ZOOM as f32);
+    }
+
+    #[test]
+    fn cluster_orders_by_centroid_latitude_not_world_y() {
+        let mut state = RenderState::new();
+        add_cluster_layer(
+            &mut state,
+            "c",
+            Some(ClusterOptions::default()),
+            cluster_style_sized(40.0),
+        );
+        // A lone northern real marker (lat 80) and a southern cluster (lat 20).
+        // Descending-latitude stacking → the northern marker draws FIRST (bottom),
+        // the southern cluster draws LAST (on top). In Web Mercator a higher
+        // latitude maps to a SMALLER world-Y, so a bug that fed world-Y into the
+        // stacking `lat` would reverse this order.
+        state.markers_mut().upsert(marker_at(1, 80.0, 20.0));
+        state.markers_mut().upsert(marker_at(2, 20.0, 150.0));
+        state.markers_mut().upsert(marker_at(3, 20.0, 150.0001));
+
+        let instances = build_marker_instances(&state, (0.0, 0.0));
+        assert_eq!(instances.len(), 2);
+        assert_eq!(
+            instances[0].size_px, 16.0,
+            "northern real marker (higher lat) drawn first"
+        );
+        assert_eq!(
+            instances[1].size_px, 40.0,
+            "southern cluster (lower lat) drawn on top — lat-ordered, not world-Y"
+        );
     }
 
     // AC-2: a SINGLE instanced draw regardless of marker count, exercised on a

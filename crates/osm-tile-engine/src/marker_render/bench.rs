@@ -24,7 +24,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use osm_renderer::{
-    GeoPoint, MapCamera, MapProjection, Marker, MarkerOptions, RenderState, RenderViewport,
+    ClusterOptions, ClusterPoint, GeoPoint, LayerId, MapCamera, MapLayer, MapProjection, Marker,
+    MarkerId, MarkerLayer, MarkerOptions, RenderState, RenderViewport,
 };
 
 use super::{
@@ -59,6 +60,24 @@ const BOX_CENTER_LON: f64 = 13.405_0;
 const SPREAD_HALF_DEG: f64 = 0.08;
 /// Half-extent (deg) of the DENSE distribution box (heavy overdraw hotspot).
 const DENSE_HALF_DEG: f64 = 0.0015;
+
+// --- AC-18 clustering-recompute bench constants ----------------------------
+
+/// Cluster radius (world px) used by the CPU-recompute clustering bench. Matches
+/// `ClusterOptions`' default `radius_px` (60) so the numbers reflect the shipped
+/// default. The spatial-hash cell size equals this radius (see `clustering.rs`).
+pub const CLUSTER_RADIUS_PX: f64 = 60.0;
+
+/// AC-18 budget: a `cluster()` recompute of the point set completes in ≤4 ms p95.
+pub const CLUSTER_CPU_BUDGET_MS: f64 = 4.0;
+
+/// AC-18 budget: no frame that recomputes clustering + rebuilds + uploads +
+/// renders exceeds the 16 ms frame budget.
+pub const INFRAME_BUDGET_MS: f64 = 16.0;
+
+/// Local mirror of `clustering::DENSE_CELL_CAP` (private to that module). The
+/// adversarial-dense fixture packs a cell past this so the cap fallback fires.
+const DENSE_CELL_CAP: usize = 256;
 
 /// Which timing path was used (recorded in the committed output).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -401,6 +420,67 @@ impl MarkerBench {
         let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
         start.elapsed()
     }
+
+    /// Set up the in-frame clustering-recompute scenario (AC-18 part 2): a single
+    /// clustering-enabled marker layer (`cluster: Some(ClusterOptions::default())`,
+    /// filter `All`) claiming `count` markers in `distribution`.
+    ///
+    /// Unlike [`prepare`], this does NOT pre-build/upload the instance buffer —
+    /// [`timed_frame_recompute`](Self::timed_frame_recompute) rebuilds it every
+    /// measured frame so the recompute cost is inside the timing bracket.
+    pub fn prepare_clustered(&mut self, count: usize, distribution: Distribution) {
+        self.state.markers_mut().clear();
+        // One clustering layer claiming every marker (`MarkerFilter::All` default).
+        let mut layer = MarkerLayer::new(
+            LayerId::new("cluster-bench").expect("static bench layer id is valid"),
+            0,
+        );
+        layer.cluster = Some(ClusterOptions::default());
+        let _ = self
+            .state
+            .layers_mut()
+            .add_or_replace(MapLayer::Marker(layer));
+        if count > 0 {
+            self.state
+                .markers_mut()
+                .upsert_many(generate_markers(count, distribution));
+        }
+        self.frame_index = 0;
+    }
+
+    /// Advance the scripted camera one step and time the FULL recompute in-frame:
+    /// `build_marker_instances` (clustering + projection + centroid + stacking +
+    /// instance build), the instance upload, the per-frame uniform write, and the
+    /// render pass — all inside one wall-clock bracket fenced on GPU completion.
+    ///
+    /// Wall-clock (not GPU-timestamp) because the timestamp query brackets only the
+    /// GPU pass; the CPU recompute + upload must be inside the measured interval, so
+    /// this is timed the same way regardless of `TIMESTAMP_QUERY` support.
+    pub fn timed_frame_recompute(&mut self) -> Duration {
+        let camera = camera_at(self.frame_index);
+        self.frame_index = self.frame_index.wrapping_add(1);
+        let _ = self.state.set_camera(camera);
+        let uniform = build_uniform(camera, self.origin_z0);
+
+        let start = Instant::now();
+        // FULL recompute: clustering runs inside `build_marker_instances`.
+        let instances = build_marker_instances(&self.state, self.origin_z0);
+        self.pipeline
+            .upload_instances(&self.gpu.device, &self.gpu.queue, &instances);
+        self.pipeline.write_uniform(&self.gpu.queue, &uniform);
+
+        let mut encoder = self
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("osm-marker-bench-frame-recompute"),
+            });
+        self.pipeline.encode(&mut encoder, &self.target_view);
+        self.gpu.queue.submit(Some(encoder.finish()));
+        // Fence on GPU completion so the interval covers real render work too.
+        let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        start.elapsed()
+    }
 }
 
 /// Scripted camera at frame `i`: a pan (circular), zoom (10..14), and continuous
@@ -695,6 +775,311 @@ pub fn render_not_measured() -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// AC-18 clustering recompute bench — CPU fixtures + Phase-2 report section.
+// ---------------------------------------------------------------------------
+
+/// `splitmix64` — a tiny, dependency-free deterministic PRNG. Used to derive the
+/// uniform fixture's positions from the point index (NO `rand` dependency, per
+/// task constraints); the same seed always yields the same layout.
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Which CPU clustering fixture a `cluster()` recompute is measured against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClusterFixture {
+    /// Deterministic pseudo-random spread over a wide world-px area (~2 points
+    /// per spatial-hash cell) — the realistic recompute workload.
+    Uniform,
+    /// Adversarial: a dense hotspot cell packed past `DENSE_CELL_CAP` (forces the
+    /// cap fallback) plus a large grid at spacing 0.75·radius (many pairs straddle
+    /// the radius → the greedy pairwise scans run under genuine pressure).
+    AdversarialDense,
+    /// Red-team worst case for the greedy pairwise scan: a block of MANY *adjacent*
+    /// radius-sized cells, each packed just UNDER `DENSE_CELL_CAP` so the O(1)
+    /// wholesale-bucket fast path never fires and every surviving seed scans a full
+    /// 3×3 neighbourhood of ~9·245 candidates. See
+    /// [`adjacent_dense_cluster_points`].
+    AdjacentDenseGrid,
+}
+
+impl ClusterFixture {
+    pub fn label(self) -> &'static str {
+        match self {
+            ClusterFixture::Uniform => "uniform",
+            ClusterFixture::AdversarialDense => "dense",
+            ClusterFixture::AdjacentDenseGrid => "adjacent-dense",
+        }
+    }
+
+    /// Build `count` `ClusterPoint`s in world pixels directly (no projection).
+    pub fn points(self, count: usize) -> Vec<ClusterPoint> {
+        match self {
+            ClusterFixture::Uniform => uniform_cluster_points(count),
+            ClusterFixture::AdversarialDense => adversarial_dense_cluster_points(count),
+            ClusterFixture::AdjacentDenseGrid => adjacent_dense_cluster_points(count),
+        }
+    }
+}
+
+/// Uniform (deterministic pseudo-random) spread of `count` clusterable points over
+/// a square world-px area sized for ~2 points per `radius_px` cell — dense enough
+/// to form real groups, sparse enough to exercise many spatial-hash cells.
+pub fn uniform_cluster_points(count: usize) -> Vec<ClusterPoint> {
+    if count == 0 {
+        return Vec::new();
+    }
+    // area_side² / radius² cells, ~2 points/cell ⇒ side = sqrt(count/2)·radius.
+    let side = (count as f64 / 2.0).max(1.0).sqrt() * CLUSTER_RADIUS_PX;
+    let mut seed = 0xC0FF_EE00_u64 ^ (count as u64).wrapping_mul(0x9E37_79B9);
+    (0..count)
+        .map(|i| {
+            let hx = splitmix64(&mut seed);
+            let hy = splitmix64(&mut seed);
+            let x = (hx as f64 / u64::MAX as f64) * side;
+            let y = (hy as f64 / u64::MAX as f64) * side;
+            ClusterPoint {
+                id: i as MarkerId,
+                world_px: (x, y),
+                clusterable: true,
+            }
+        })
+        .collect()
+}
+
+/// Adversarial-dense fixture (red-team, perf-critical). Two regions in ONE point
+/// set so BOTH `Radial` hot paths run under pressure:
+///
+/// - **Dense hotspot** — `DENSE_CELL_CAP + 100` points packed into a single
+///   `radius_px`-sized cell (spacing radius/20), so the cell's live count exceeds
+///   the cap and the O(1) grid-bucket **cap fallback** fires (the safety valve
+///   that guarantees the O(n) ceiling on a genuine hotspot).
+/// - **Straddle grid** — the remaining points on a square grid at spacing
+///   0.75·`radius_px`, placed far from the hotspot. At that spacing a seed's
+///   radius-disc catches its immediate neighbours while diagonal pairs fall just
+///   outside, so **many pairs straddle the radius** and the greedy pairwise scans
+///   run at full 3×3-neighbourhood cost — the worst case for the pairwise path.
+///
+/// Note on the spec's "spacing 0.6–0.9·radius packed past DENSE_CELL_CAP": those
+/// two clauses cannot co-hold in one cell — the spatial-hash cell IS `radius_px`
+/// wide, so at 0.75·radius spacing a cell holds at most ~4 points, never >256.
+/// The fixture therefore splits them: the hotspot region (tight spacing) trips the
+/// cap, the straddle region (0.75·radius) drives the pairwise scans. Both branches
+/// are exercised by one 1k / 10k recompute.
+pub fn adversarial_dense_cluster_points(count: usize) -> Vec<ClusterPoint> {
+    let mut points: Vec<ClusterPoint> = Vec::with_capacity(count);
+
+    // Dense hotspot: > DENSE_CELL_CAP points inside a single (0,0) cell.
+    let core = (DENSE_CELL_CAP + 100).min(count);
+    let core_spacing = CLUSTER_RADIUS_PX / 20.0; // 3 px ⇒ 20 columns fit in a 60 px cell
+    let core_cols = 20usize;
+    for i in 0..core {
+        let col = i % core_cols;
+        let row = i / core_cols;
+        // Offset by +1 px so every point stays strictly inside cell (0,0).
+        let x = 1.0 + col as f64 * core_spacing;
+        let y = 1.0 + row as f64 * core_spacing;
+        points.push(ClusterPoint {
+            id: i as MarkerId,
+            world_px: (x, y),
+            clusterable: true,
+        });
+    }
+
+    // Straddle/pairwise grid for the remainder, offset far from the hotspot so it
+    // occupies disjoint cells.
+    let rest = count - core;
+    if rest > 0 {
+        let spacing = 0.75 * CLUSTER_RADIUS_PX; // 45 px
+        let side = (rest as f64).sqrt().ceil().max(1.0) as usize;
+        let (ox, oy) = (100_000.0_f64, 100_000.0_f64);
+        for i in 0..rest {
+            let col = i % side;
+            let row = i / side;
+            let x = ox + col as f64 * spacing;
+            let y = oy + row as f64 * spacing;
+            points.push(ClusterPoint {
+                id: (core + i) as MarkerId,
+                world_px: (x, y),
+                clusterable: true,
+            });
+        }
+    }
+
+    points
+}
+
+/// Points per cell for [`adjacent_dense_cluster_points`] — just UNDER
+/// `DENSE_CELL_CAP` (256) so the `> cap` wholesale-bucket fast path never triggers
+/// and the cell is instead driven through the full greedy pairwise scan.
+const ADJACENT_DENSE_PER_CELL: usize = 245;
+
+/// Adjacent-dense worst-case fixture (red-team, `NEEDS-VERIFICATION`). Targets the
+/// exact gap the single-hotspot `AdversarialDense` fixture leaves un-benched: MANY
+/// *adjacent* spatial-hash cells each packed just under `DENSE_CELL_CAP`, so the
+/// O(1) wholesale-bucket fast path does NOT fire for any of them, and every seed
+/// that runs must iterate its full 3×3 neighbourhood — up to ~9·245 ≈ 2200
+/// candidates. This maximises the greedy pairwise path's per-seed candidate scan
+/// across the whole block (`AdversarialDense` has ONE over-cap cell that IS
+/// wholesale-bucketed, surrounded by empty space, so its 3×3 scans stay cheap).
+///
+/// Layout: a √×√ block of adjacent `radius_px`-sized cells so every interior cell
+/// has a fully-populated 3×3 neighbourhood; inside each cell the points sit on a
+/// fine sub-grid (`sub × sub ≥ 245`, step `radius_px / (sub + 1)`) placed strictly
+/// inside the cell, so `cell_of` maps every one of a cell's points to that single
+/// cell and the live count lands at 245 (< 256 → fast path stays OFF).
+///
+/// Note on "points mutually > radius apart": that clause of the red-team scenario
+/// is geometrically unrealisable *together with* near-cap density — a cell is only
+/// `radius_px` wide, so 245 points inside it are necessarily mostly within radius of
+/// one another (max in-cell separation is the diagonal ≈ 1.41·radius). Any two
+/// *seeds* are provably > radius apart (an earlier seed absorbs every unassigned
+/// point within radius), so dense cells force heavy collapse → few seeds. This
+/// fixture therefore drives the *other* lever the concern names — maximal per-seed
+/// 3×3 candidate iteration at just-under-cap density — which is the realisable worst
+/// case for the pairwise scan.
+pub fn adjacent_dense_cluster_points(count: usize) -> Vec<ClusterPoint> {
+    if count == 0 {
+        return Vec::new();
+    }
+    // √×√ block of adjacent cells so interior cells have full 3×3 neighbourhoods.
+    let cells = count.div_ceil(ADJACENT_DENSE_PER_CELL);
+    let block = (cells as f64).sqrt().ceil().max(1.0) as usize;
+    // Sub-grid inside each cell: sub×sub ≥ PER_CELL slots (16×16 = 256 ≥ 245).
+    let sub = (ADJACENT_DENSE_PER_CELL as f64).sqrt().ceil() as usize;
+    // +1 in the denominator keeps every point strictly inside [0, radius_px) so it
+    // stays in its own cell (no point lands on the cell boundary).
+    let step = CLUSTER_RADIUS_PX / (sub as f64 + 1.0);
+
+    let mut points = Vec::with_capacity(count);
+    let mut id: MarkerId = 0;
+    'outer: for cy in 0..block {
+        for cx in 0..block {
+            let cell_ox = cx as f64 * CLUSTER_RADIUS_PX;
+            let cell_oy = cy as f64 * CLUSTER_RADIUS_PX;
+            for k in 0..ADJACENT_DENSE_PER_CELL {
+                if id as usize >= count {
+                    break 'outer;
+                }
+                let sx = (k % sub) as f64;
+                let sy = (k / sub) as f64;
+                let x = cell_ox + (sx + 1.0) * step;
+                let y = cell_oy + (sy + 1.0) * step;
+                points.push(ClusterPoint {
+                    id,
+                    world_px: (x, y),
+                    clusterable: true,
+                });
+                id += 1;
+            }
+        }
+    }
+
+    points
+}
+
+/// One CPU clustering-recompute outcome (manual p95 over wall-clock samples).
+#[derive(Debug, Clone)]
+pub struct ClusterCpuOutcome {
+    pub fixture: ClusterFixture,
+    pub count: usize,
+    pub p95: Duration,
+    pub sample_count: usize,
+}
+
+/// The in-frame recompute outcome (full clustering + build + upload + render).
+#[derive(Debug, Clone)]
+pub struct InFrameOutcome {
+    pub count: usize,
+    pub distribution: Distribution,
+    pub p95: Duration,
+    pub sample_count: usize,
+}
+
+/// Render the Phase-2 clustering section appended after the Phase-0 AC-6 report.
+/// The CPU section is always populated (it runs with no GPU); `inframe` is `None`
+/// when no GPU adapter was present so only the CPU recompute could be measured.
+pub fn render_cluster_section(
+    cpu: &[ClusterCpuOutcome],
+    inframe: Option<&InFrameOutcome>,
+) -> String {
+    let mut out = String::new();
+    out.push_str("\n---\n\n# Marker Phase 2 — AC-18 clustering benchmark results\n\n");
+    out.push_str(
+        "Clustering recompute cost (p95). AC-18: a recompute of 10,000 points completes in \
+         **≤4 ms p95**, and no frame that recomputes clustering in-frame exceeds the **16 ms** \
+         budget. Regenerate with:\n\n",
+    );
+    out.push_str("```\ncargo bench -p osm-tile-engine --features desktop\n```\n\n");
+
+    out.push_str("## (1) CPU-only `clustering::cluster` recompute (Radial)\n\n");
+    out.push_str(&format!(
+        "- Pure CPU: wall-clock `Instant` around the `cluster()` call (NO GPU / no \
+         `TIMESTAMP_QUERY`), radius = {radius} px, `min_points = 2`, `algorithm = Radial`. \
+         Manual p95 over ≥{measured} samples after {warmup} warm-up recomputes.\n",
+        radius = CLUSTER_RADIUS_PX,
+        measured = DEFAULT_MEASURED_FRAMES,
+        warmup = DEFAULT_WARMUP_FRAMES,
+    ));
+    out.push_str(
+        "- **uniform** = deterministic pseudo-random spread (~2 points / spatial-hash cell). \
+         **dense** = adversarial: a hotspot cell packed past `DENSE_CELL_CAP` (256) firing the \
+         cap fallback, plus a 0.75·radius grid whose pairs straddle the radius (greedy pairwise \
+         scans under genuine pressure). **adjacent-dense** = red-team worst case: a block of MANY \
+         *adjacent* cells each packed just UNDER the cap (245 pts) so the wholesale-bucket fast \
+         path never fires and every seed scans a full 3×3 ≈ 9·245 candidate neighbourhood. Runs \
+         on ANY machine — no GPU adapter required.\n\n",
+    );
+    out.push_str("| Fixture | Points | p95 recompute | Budget | Verdict |\n");
+    out.push_str("|---|---:|---:|---:|---|\n");
+    for o in cpu {
+        out.push_str(&format!(
+            "| `{}` | {} | {:.4} ms | ≤{:.0} ms | {} |\n",
+            o.fixture.label(),
+            o.count,
+            ms(o.p95),
+            CLUSTER_CPU_BUDGET_MS,
+            threshold_verdict(ms(o.p95), CLUSTER_CPU_BUDGET_MS),
+        ));
+    }
+    out.push('\n');
+
+    out.push_str("## (2) In-frame recompute (clustering + build + upload + render pass)\n\n");
+    match inframe {
+        Some(o) => {
+            out.push_str(
+                "- Full recompute timed INSIDE the frame: `build_marker_instances` (clustering + \
+                 projection + centroid + stacking + instance build) + instance upload + uniform \
+                 write + render pass, one wall-clock bracket fenced on GPU completion, every \
+                 measured frame (a clustering-enabled layer over the marker set).\n\n",
+            );
+            out.push_str("| Scenario | Markers | Distribution | p95 frame | Budget | Verdict |\n");
+            out.push_str("|---|---:|---|---:|---:|---|\n");
+            out.push_str(&format!(
+                "| `inframe_recompute` | {} | {} | {:.4} ms | ≤{:.0} ms | {} |\n\n",
+                o.count,
+                o.distribution.label(),
+                ms(o.p95),
+                INFRAME_BUDGET_MS,
+                threshold_verdict(ms(o.p95), INFRAME_BUDGET_MS),
+            ));
+        }
+        None => {
+            out.push_str(
+                "**NOT MEASURED — no GPU adapter in this environment.** The in-frame recompute \
+                 bench needs a GPU; the CPU recompute above still ran. Re-run on the reference \
+                 machine to fill this in.\n\n",
+            );
+        }
+    }
+    out
+}
+
 fn detect_cpu() -> String {
     // Linux: parse /proc/cpuinfo "model name"; otherwise report the arch.
     #[cfg(target_os = "linux")]
@@ -740,6 +1125,72 @@ mod tests {
     #[test]
     fn scenarios_start_with_zero_marker_baseline() {
         assert_eq!(SCENARIOS[0].count, 0);
+    }
+
+    #[test]
+    fn cluster_fixtures_produce_requested_count() {
+        for &n in &[1_000usize, 10_000] {
+            assert_eq!(uniform_cluster_points(n).len(), n);
+            assert_eq!(adversarial_dense_cluster_points(n).len(), n);
+            assert_eq!(adjacent_dense_cluster_points(n).len(), n);
+        }
+        assert!(uniform_cluster_points(0).is_empty());
+    }
+
+    #[test]
+    fn adversarial_dense_packs_a_cell_past_the_cap() {
+        // The hotspot region must exceed DENSE_CELL_CAP inside a single radius-cell
+        // so the cap fallback path is genuinely exercised by the bench.
+        let points = adversarial_dense_cluster_points(10_000);
+        let mut in_hot_cell = 0usize;
+        for p in &points {
+            let cx = (p.world_px.0 / CLUSTER_RADIUS_PX).floor() as i64;
+            let cy = (p.world_px.1 / CLUSTER_RADIUS_PX).floor() as i64;
+            if cx == 0 && cy == 0 {
+                in_hot_cell += 1;
+            }
+        }
+        assert!(
+            in_hot_cell > DENSE_CELL_CAP,
+            "hotspot cell holds {in_hot_cell} points, expected > {DENSE_CELL_CAP}"
+        );
+    }
+
+    #[test]
+    fn adjacent_dense_stays_under_cap_and_fills_adjacent_cells() {
+        // Every cell must hold ≤ DENSE_CELL_CAP live points (so the wholesale-bucket
+        // fast path never fires), and the populated cells must form a contiguous
+        // adjacent block (so interior seeds scan full 3×3 neighbourhoods).
+        let points = adjacent_dense_cluster_points(10_000);
+        assert_eq!(points.len(), 10_000);
+
+        let mut per_cell: std::collections::HashMap<(i64, i64), usize> =
+            std::collections::HashMap::new();
+        for p in &points {
+            let cx = (p.world_px.0 / CLUSTER_RADIUS_PX).floor() as i64;
+            let cy = (p.world_px.1 / CLUSTER_RADIUS_PX).floor() as i64;
+            *per_cell.entry((cx, cy)).or_default() += 1;
+        }
+        // No cell exceeds the cap → the fast path is provably never taken.
+        for (&cell, &n) in &per_cell {
+            assert!(
+                n <= DENSE_CELL_CAP,
+                "cell {cell:?} holds {n} points, must stay ≤ {DENSE_CELL_CAP}"
+            );
+        }
+        // The block spans many adjacent cells (not one hotspot): every non-edge cell
+        // has at least one populated 4-neighbour, so 3×3 scans are dense.
+        assert!(
+            per_cell.len() > 30,
+            "expected many adjacent cells, got {}",
+            per_cell.len()
+        );
+        assert!(per_cell.contains_key(&(0, 0)) && per_cell.contains_key(&(1, 0)));
+    }
+
+    #[test]
+    fn uniform_fixture_is_deterministic() {
+        assert_eq!(uniform_cluster_points(500), uniform_cluster_points(500));
     }
 
     #[test]

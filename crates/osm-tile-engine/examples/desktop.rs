@@ -30,8 +30,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use osm_renderer::{
-    DefaultPointStyle, GeoPoint, LayerId, Marker, MarkerFilter, MarkerIcon, MarkerLayer,
-    MarkerOptions, MarkerShape, RgbaColor,
+    ClusterOptions, DefaultPointStyle, GeoPoint, LayerId, Marker, MarkerFilter, MarkerIcon,
+    MarkerLayer, MarkerOptions, MarkerShape, RgbaColor,
 };
 use osm_tile_engine::MapCamera;
 use osm_tile_engine::android_renderer::{
@@ -917,6 +917,11 @@ struct MarkerGroupConfig {
     visible: bool,
     opacity: f32,
     z_index: i32,
+    // Clustering (AC-14/AC-16 visual check): when enabled the group's layer carries
+    // `cluster: Some(ClusterOptions{ radius_px, .. })`, collapsing nearby markers to
+    // one cluster representative; disabled ⇒ `cluster: None` (every marker drawn).
+    cluster_enabled: bool,
+    cluster_radius_px: f64,
     // --- runtime state ---
     // The group's currently-live markers: the source of truth for its positions
     // and ids. Operations on OTHER groups never recompute these against the
@@ -942,6 +947,8 @@ impl MarkerGroupConfig {
             visible: true,
             opacity: 1.0,
             z_index: ordinal as i32,
+            cluster_enabled: false,
+            cluster_radius_px: 60.0,
             spawned: Vec::new(),
         }
     }
@@ -962,6 +969,15 @@ impl MarkerGroupConfig {
         layer.common.visible = self.visible;
         layer.common.opacity = self.opacity;
         layer.filter = MarkerFilter::ByKind(BTreeSet::from([self.name.clone()]));
+        // Clustering toggle (AC-14/AC-16 visual check). `max_zoom` is lifted to the
+        // demo's zoom ceiling so the collapse stays visible across the whole range.
+        if self.cluster_enabled {
+            layer.cluster = Some(ClusterOptions {
+                radius_px: self.cluster_radius_px,
+                max_zoom: MARKER_ZOOM_MAX,
+                ..ClusterOptions::default()
+            });
+        }
         Some(layer)
     }
 }
@@ -1284,14 +1300,30 @@ impl DesktopMap {
 
                         // --- Layer row (applies immediately) ---------------
                         ui.horizontal(|ui| {
-                            layers_changed |=
-                                ui.checkbox(&mut group.visible, "visible").changed();
+                            layers_changed |= ui.checkbox(&mut group.visible, "visible").changed();
                             layers_changed |= ui
                                 .add(egui::DragValue::new(&mut group.z_index).prefix("z "))
                                 .changed();
                             layers_changed |= ui
-                                .add(egui::Slider::new(&mut group.opacity, 0.0..=1.0).text("opacity"))
+                                .add(
+                                    egui::Slider::new(&mut group.opacity, 0.0..=1.0)
+                                        .text("opacity"),
+                                )
                                 .changed();
+                        });
+
+                        // --- Clustering (AC-14/AC-16) — applies immediately ----
+                        ui.horizontal(|ui| {
+                            layers_changed |=
+                                ui.checkbox(&mut group.cluster_enabled, "cluster").changed();
+                            let radius_changed = ui
+                                .add_enabled(
+                                    group.cluster_enabled,
+                                    egui::Slider::new(&mut group.cluster_radius_px, 8.0..=160.0)
+                                        .text("radius px"),
+                                )
+                                .changed();
+                            layers_changed |= radius_changed && group.cluster_enabled;
                         });
 
                         // --- Count -----------------------------------------
@@ -1333,7 +1365,8 @@ impl DesktopMap {
                             ui.color_edit_button_srgb(&mut group.color);
                         });
                         ui.add(
-                            egui::Slider::new(&mut group.size_px, MARKER_SIZE_RANGE).text("size px"),
+                            egui::Slider::new(&mut group.size_px, MARKER_SIZE_RANGE)
+                                .text("size px"),
                         );
                         ui.add(
                             egui::Slider::new(&mut group.stroke_px, MARKER_STROKE_RANGE)
@@ -1973,7 +2006,11 @@ impl ApplicationHandler for DesktopMap {
         // requested one. Everything goes through the public marker facade — the
         // same path a consumer would use. Interactive control is in the HUD.
         self.sync_marker_layers();
-        if self.marker_groups.first().is_some_and(|group| group.count > 0) {
+        if self
+            .marker_groups
+            .first()
+            .is_some_and(|group| group.count > 0)
+        {
             self.respawn_group(0);
         }
     }

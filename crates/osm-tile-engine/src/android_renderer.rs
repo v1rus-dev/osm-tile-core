@@ -1332,6 +1332,24 @@ struct RendererWorker {
     // rebuild so `R` follows the camera; an ordinary move does not (AC-25).
     #[cfg(feature = "marker-render")]
     marker_origin_z0: (f64, f64),
+    // Snapped integer zoom the CURRENT marker instance buffer's clustering was
+    // computed at (AC-18/AC-25). Cluster output depends on the snapped zoom (T-6
+    // projects to world-px at `lower_tile_zoom()`), so a snapped-zoom crossing
+    // while clustering is active must arm a rebuild — but ONLY then. `None` until
+    // the first rebuild (or after a forced resync); recorded on every rebuild so a
+    // steady frame at the same snapped zoom does not re-cluster (AC-25). A
+    // camera-only zoom that does not change `lower_tile_zoom()`, or a crossing
+    // where no layer clusters at that zoom, leaves this untouched → zero rebuilds.
+    #[cfg(feature = "marker-render")]
+    last_cluster_zoom: Option<u32>,
+    // Whether the CURRENTLY-built marker instance buffer is a clustered one (some
+    // layer clustered at `last_cluster_zoom`). Needed to arm a rebuild when zooming
+    // OUT of the clustering band: at the new snapped zoom no layer clusters, so
+    // `clustering_active_at(new)` is false and would not arm — but the buffer still
+    // holds zoom-`last_cluster_zoom` cluster reps that must be de-clustered (AC-14).
+    // Init `false`; recorded on every rebuild; reset by `force_marker_resync`.
+    #[cfg(feature = "marker-render")]
+    buffer_is_clustered: bool,
     // Shared, last-writer-wins telemetry snapshot published once per frame.
     stats: Arc<Mutex<TelemetrySnapshot>>,
     // Cross-thread pipeline telemetry written by the tile-loader thread; sampled
@@ -1497,6 +1515,10 @@ impl RendererWorker {
             marker_rebuild_count: 0,
             #[cfg(feature = "marker-render")]
             marker_origin_z0: (0.0, 0.0),
+            #[cfg(feature = "marker-render")]
+            last_cluster_zoom: None,
+            #[cfg(feature = "marker-render")]
+            buffer_is_clustered: false,
             stats,
             pipeline,
             prefetch_enabled: true,
@@ -1810,6 +1832,10 @@ impl RendererWorker {
     fn force_marker_resync(&mut self) {
         self.markers_dirty = true;
         self.last_marker_generation = u64::MAX;
+        // Drop the recorded cluster zoom so the forced rebuild re-clusters from
+        // scratch and re-anchors it (the rebuild block records it again).
+        self.last_cluster_zoom = None;
+        self.buffer_is_clustered = false;
     }
 
     /// The camera center in the zoom-0 world-pixel space (the space
@@ -1849,6 +1875,28 @@ impl RendererWorker {
         dirty
     }
 
+    /// Whether any marker layer actually produces clusters at `snapped_zoom` —
+    /// full parity with `build_marker_instances`' clustering gate: the layer has
+    /// `cluster: Some(opts)` AND `snapped_zoom <= opts.max_zoom` AND the layer is
+    /// contributing (`common.visible` AND `layer.min_zoom <= snapped_zoom <=
+    /// layer.max_zoom`). Used to decide whether a snapped-zoom crossing must arm a
+    /// cluster recompute (AC-18) WITHOUT arming a wasted rebuild when output would
+    /// be byte-identical (no clustering layer, layer hidden, or snapped outside a
+    /// layer's / the cluster's zoom range) — that is what keeps AC-25 intact.
+    ///
+    /// It deliberately does NOT evaluate `layer.filter.matches` (whether a filter
+    /// excludes every marker is a harder per-marker problem), so a crossing above a
+    /// fully-filtered-out clustering layer can still arm one wasted — but correct —
+    /// rebuild: an accepted, narrower scope than full per-marker parity.
+    #[cfg(feature = "marker-render")]
+    fn clustering_active_at(&self, snapped_zoom: u32) -> bool {
+        self.state
+            .layers()
+            .layers()
+            .iter()
+            .any(|layer| matches!(layer, MapLayer::Marker(m) if m.clusters_at(snapped_zoom)))
+    }
+
     /// Per-frame marker instance-buffer gate (AC-25). When `take_markers_dirty`
     /// reports a change, rebuild the instance list from the shared store, bump the
     /// instrumentation counter, and re-upload to the GPU (if a surface exists). A
@@ -1874,12 +1922,38 @@ impl RendererWorker {
             }
         }
 
+        // Clustering output depends on the SNAPPED integer zoom (T-6 projects to
+        // world-px at `lower_tile_zoom()`), so a snapped-zoom crossing while a layer
+        // is actually clustering at that zoom must arm a recompute. This sees the
+        // already-coalesced camera (a fast multi-level zoom between frames lands on
+        // one snapped value here → one rebuild), and stays AC-25-safe: a camera-only
+        // zoom that does not move `lower_tile_zoom()`, or a crossing where nothing
+        // clusters, arms nothing.
+        // Arm on a snapped-zoom change whenever clustering affects EITHER the new
+        // snapped zoom OR the currently-built buffer. The `buffer_is_clustered`
+        // clause is what handles zooming OUT of the band: at the new zoom nothing
+        // clusters (so `clustering_active_at` is false), but the buffer still holds
+        // stale cluster reps built at the old zoom that must be de-clustered (AC-14).
+        let snapped = self.state.camera().lower_tile_zoom();
+        if self.last_cluster_zoom != Some(snapped)
+            && (self.clustering_active_at(snapped) || self.buffer_is_clustered)
+        {
+            self.markers_dirty = true;
+        }
+
         if !self.take_markers_dirty() {
             return;
         }
         // Re-base `R` to the current camera center for this rebuild, so the freshly
         // built offsets are all measured from near the camera.
         self.marker_origin_z0 = center_z0;
+        // Anchor the cluster zoom to this rebuild so the next frame at the same
+        // snapped zoom does not double-rebuild; any rebuild (marker-set change too)
+        // re-clusters at `snapped`, so recording it here is always correct.
+        self.last_cluster_zoom = Some(snapped);
+        // Record whether the buffer just built is a clustered one, so a later
+        // crossing back out of the band still arms a de-cluster rebuild (see above).
+        self.buffer_is_clustered = self.clustering_active_at(snapped);
         self.marker_rebuild_count = self.marker_rebuild_count.saturating_add(1);
         let instances =
             crate::marker_render::build_marker_instances(&self.state, self.marker_origin_z0);
@@ -4969,6 +5043,232 @@ mod tests {
         assert_eq!(
             worker.marker_rebuild_count, 2,
             "a layer change triggers exactly one rebuild"
+        );
+    }
+
+    // --- T-7: AC-25-safe snapped-zoom cluster-recompute trigger ------------
+    //
+    // Clustering output depends on the snapped integer zoom (T-6 projects to
+    // world-px at `lower_tile_zoom()`), so a snapped crossing while a layer
+    // actually clusters at that zoom must arm exactly one rebuild — and nothing
+    // else may (AC-25). All worker-level with `gpu: None` (the rebuild DECISION is
+    // pure). Each test first establishes a baseline rebuild + consumes its
+    // dirtiness, then measures the zoom/pan crossing in isolation.
+
+    // A visible marker layer with clustering enabled. `cluster_max_zoom` sets the
+    // cluster's own `max_zoom` (the zoom at/above which clustering stops); the
+    // layer's own range stays full (0..=30) and visible so the gate is driven by
+    // the cluster `max_zoom` unless a test mutates the returned layer.
+    #[cfg(feature = "marker-render")]
+    fn clustering_layer(cluster_max_zoom: u32) -> MarkerLayer {
+        let mut layer = MarkerLayer::new(LayerId::new("pins").unwrap(), 0);
+        layer.cluster = Some(osm_renderer::ClusterOptions {
+            max_zoom: cluster_max_zoom,
+            ..osm_renderer::ClusterOptions::default()
+        });
+        layer
+    }
+
+    // Set the camera at `zoom` keeping lat/lon fixed at (0,0) so a zoom change
+    // never moves the z0 origin (no floating-origin rebase interference — its
+    // budget is 2^21 px and unreachable at these zooms anyway).
+    #[cfg(feature = "marker-render")]
+    fn set_zoom(worker: &mut RendererWorker, zoom: f64) {
+        worker
+            .state
+            .set_camera(MapCamera::new(0.0, 0.0, zoom).unwrap())
+            .unwrap();
+    }
+
+    // Build a worker with a clustering layer + two markers, camera at zoom 4, and
+    // one baseline rebuild already consumed (so `last_cluster_zoom == Some(4)` and
+    // the gate is clean). Returns the worker ready to measure a crossing.
+    #[cfg(feature = "marker-render")]
+    fn clustered_baseline_worker(layer: MarkerLayer) -> RendererWorker {
+        let mut worker = marker_worker();
+        worker.apply_set_marker_layer(layer);
+        worker.apply_upsert_markers(vec![test_marker(1), test_marker(2)]);
+        set_zoom(&mut worker, 4.0);
+        worker.prepare_marker_instances();
+        assert_eq!(worker.marker_rebuild_count, 1, "baseline rebuild");
+        worker
+    }
+
+    // (a) Pan at a fixed snapped zoom → snapped unchanged → 0 further rebuilds,
+    // even with clustering active.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn cluster_pan_only_causes_zero_rebuilds() {
+        let mut worker = clustered_baseline_worker(clustering_layer(16));
+
+        // Pan (change lon) but keep zoom 4.0 → snapped stays 4.
+        worker
+            .state
+            .set_camera(MapCamera::new(0.0, 5.0, 4.0).unwrap())
+            .unwrap();
+        worker.prepare_marker_instances();
+
+        assert_eq!(
+            worker.marker_rebuild_count, 1,
+            "a pan at fixed snapped zoom must not re-cluster"
+        );
+    }
+
+    // (b) Sub-integer zoom that stays within one integer (4.2, 4.8 → snapped 4) →
+    // 0 further rebuilds.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn cluster_sub_integer_zoom_causes_zero_rebuilds() {
+        let mut worker = clustered_baseline_worker(clustering_layer(16));
+
+        for zoom in [4.2, 4.8, 4.999] {
+            set_zoom(&mut worker, zoom);
+            worker.prepare_marker_instances();
+        }
+
+        assert_eq!(
+            worker.marker_rebuild_count, 1,
+            "sub-integer zoom within one integer must not re-cluster"
+        );
+    }
+
+    // (c) Zoom across an integer with NO clustering layer present → 0 rebuilds.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn cluster_zoom_crossing_without_clustering_layer_causes_zero_rebuilds() {
+        // Plain layer, `cluster: None`.
+        let mut worker =
+            clustered_baseline_worker(MarkerLayer::new(LayerId::new("pins").unwrap(), 0));
+
+        set_zoom(&mut worker, 5.0);
+        worker.prepare_marker_instances();
+
+        assert_eq!(
+            worker.marker_rebuild_count, 1,
+            "a crossing with no clustering layer must not re-cluster"
+        );
+    }
+
+    // (d) Zoom across an integer while the ONLY clustering layer's cluster
+    // `max_zoom` is below both zooms (snapped > opts.max_zoom at both) → 0.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn cluster_zoom_crossing_above_cluster_max_zoom_causes_zero_rebuilds() {
+        // cluster max_zoom = 3; crossing 4 → 5 is above it at both ends.
+        let mut worker = clustered_baseline_worker(clustering_layer(3));
+
+        set_zoom(&mut worker, 5.0);
+        worker.prepare_marker_instances();
+
+        assert_eq!(
+            worker.marker_rebuild_count, 1,
+            "a crossing above the cluster max_zoom must not re-cluster"
+        );
+    }
+
+    // (e) Zoom across an integer while the only clustering layer is hidden
+    // (`visible=false`), OR snapped is outside the layer's own zoom range → 0.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn cluster_zoom_crossing_hidden_or_out_of_range_layer_causes_zero_rebuilds() {
+        // Hidden layer.
+        let mut hidden = clustering_layer(16);
+        hidden.common.visible = false;
+        let mut worker = clustered_baseline_worker(hidden);
+        set_zoom(&mut worker, 5.0);
+        worker.prepare_marker_instances();
+        assert_eq!(
+            worker.marker_rebuild_count, 1,
+            "a crossing under a hidden clustering layer must not re-cluster"
+        );
+
+        // Layer whose own zoom range (10..=30) excludes the crossed zooms 4 and 5.
+        let mut out_of_range = clustering_layer(16);
+        out_of_range.min_zoom = 10;
+        let mut worker = clustered_baseline_worker(out_of_range);
+        set_zoom(&mut worker, 5.0);
+        worker.prepare_marker_instances();
+        assert_eq!(
+            worker.marker_rebuild_count, 1,
+            "a crossing outside the layer's own zoom range must not re-cluster"
+        );
+    }
+
+    // (f) Zoom across an integer with clustering active → exactly 1 rebuild.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn cluster_zoom_crossing_with_clustering_active_causes_one_rebuild() {
+        let mut worker = clustered_baseline_worker(clustering_layer(16));
+
+        // Cross 4 → 5: clustering is active at snapped 5, and it differs from the
+        // recorded `last_cluster_zoom` (4) → exactly one recompute.
+        set_zoom(&mut worker, 5.0);
+        worker.prepare_marker_instances();
+        assert_eq!(
+            worker.marker_rebuild_count, 2,
+            "a snapped crossing with clustering active re-clusters exactly once"
+        );
+
+        // A steady frame at the same snapped zoom does not re-cluster again.
+        worker.prepare_marker_instances();
+        assert_eq!(
+            worker.marker_rebuild_count, 2,
+            "the recorded cluster zoom prevents a double rebuild"
+        );
+    }
+
+    // (g) Fast multi-level zoom coalesced into one camera step (4 → 10 in one set)
+    // with clustering active → exactly 1 rebuild (the compare sees the already
+    // coalesced camera).
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn cluster_fast_multi_level_zoom_coalesces_to_one_rebuild() {
+        let mut worker = clustered_baseline_worker(clustering_layer(16));
+
+        // Jump multiple integer levels in ONE camera update, then a single frame.
+        set_zoom(&mut worker, 10.0);
+        worker.prepare_marker_instances();
+
+        assert_eq!(
+            worker.marker_rebuild_count, 2,
+            "a fast multi-level zoom coalesces to exactly one recompute"
+        );
+    }
+
+    // (h) Zoom OUT of the clustering band: a clustered buffer built inside the band
+    // must be rebuilt (de-clustered) when the snapped zoom crosses ABOVE the
+    // cluster's `max_zoom`, even though clustering is inactive at the new zoom —
+    // otherwise stale cluster reps persist above the band (AC-14 regression). The
+    // `buffer_is_clustered` flag arms this crossing; exactly one de-cluster rebuild,
+    // then zero further at the new steady zoom.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn cluster_zoom_out_of_band_causes_one_decluster_rebuild() {
+        // Baseline: clustered buffer at snapped 4, cluster max_zoom 16.
+        let mut worker = clustered_baseline_worker(clustering_layer(16));
+        assert!(
+            worker.buffer_is_clustered,
+            "baseline buffer built inside the band is clustered"
+        );
+
+        // Cross to snapped 17 — above the cluster's max_zoom 16, so clustering is
+        // INACTIVE at the new zoom. The stale clustered buffer must still be rebuilt.
+        set_zoom(&mut worker, 17.0);
+        worker.prepare_marker_instances();
+        assert_eq!(
+            worker.marker_rebuild_count, 2,
+            "zooming out of the clustering band de-clusters exactly once"
+        );
+        assert!(
+            !worker.buffer_is_clustered,
+            "the rebuilt buffer above the band is not clustered"
+        );
+
+        // A following steady frame at the new zoom → no further rebuild.
+        worker.prepare_marker_instances();
+        assert_eq!(
+            worker.marker_rebuild_count, 2,
+            "a steady frame above the band must not rebuild again"
         );
     }
 
