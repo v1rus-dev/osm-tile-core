@@ -13,6 +13,10 @@ edition = "2024"
 
 [workspace.dependencies]
 async-trait = "0.1"
+# Statistics-driven micro-benchmark harness for the AC-6 marker-pass bench
+# (dev-dependency of osm-tile-engine only; `harness = false` on the `[[bench]]`
+# target, so criterion never enters the shipped cdylib/staticlib graph — AC-26).
+criterion = "0.8.2"
 # egui debug overlay for the desktop harness (dev-dependency of osm-tile-engine
 # only; never enters the shipped cdylib/staticlib graph). The overlay is drawn by
 # an in-house wgpu renderer (examples/desktop.rs) built on the engine's own wgpu,

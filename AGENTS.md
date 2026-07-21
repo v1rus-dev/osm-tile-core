@@ -6,7 +6,7 @@
 
 - `crates/osm-core` contains base types and math: `TileId`, `GeoPoint`, `GeoBounds`/`BoundingBox`, `Viewport`, and `MapProjection`. It must not know about networking, disk cache, Android, or GPU rendering.
 - `crates/osm-loader` contains tile loading concerns: HTTP sources, cache-first sources, and file cache.
-- `crates/osm-renderer` contains map state, marker models, clustering, and viewport/camera-facing logic. It currently prepares render items for platform UIs; native Rust GPU rendering can live here later.
+- `crates/osm-renderer` contains map state, marker models, clustering, and viewport/camera-facing logic. It stays **pure and wgpu-free** (usable from the mobile facade over UniFFI): it prepares render items and the geo↔screen transform for platform UIs but never renders. Native GPU rendering (tiles, vector meshes, the instanced marker pass) lives in `crates/osm-tile-engine` behind the GPU features — it does **not** move into `osm-renderer`.
 - `crates/osm-tile-engine` contains the UniFFI-facing adapter and mobile binding generator entry points. It should stay thin and depend on lower layers for logic.
 - `crates/osm-loader/examples/fetch_tile.rs` is a runnable cache and tile-fetch example.
 - `mobile/android` and `mobile/ios` contain generated binding targets and platform package files.

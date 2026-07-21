@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+use osm_renderer::{GeoPoint, Marker, MarkerOptions};
 use osm_tile_engine::MapCamera;
 use osm_tile_engine::android_renderer::{
     AndroidMapRenderer, FrameOverlay, TelemetrySnapshot, TileEvent, TileFormat, TilePipelineStage,
@@ -1339,6 +1340,67 @@ fn world_size_px(zoom: f64) -> f64 {
     TILE_SIZE_PX * 2_f64.powf(zoom)
 }
 
+// --- Optional marker demo (MARKER_COUNT env var) -------------------------
+// Half-extent (deg) of the demo marker spread around the camera center — wide
+// enough that the grid is visible at the initial zoom.
+const MARKER_DEMO_HALF_DEG: f64 = 12.0;
+
+// Parse MARKER_COUNT; `None` (unset / invalid / 0) means the demo is off.
+fn marker_demo_count() -> Option<usize> {
+    std::env::var("MARKER_COUNT")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+}
+
+// Spawn `count` default-point markers on a near-square grid centered on
+// (center_lat, center_lon) through the public `upsert_markers` facade. Uses
+// default `MarkerOptions` (full zoom range, default point style) so every marker
+// draws through the instanced SDF path.
+fn spawn_demo_markers(
+    renderer: &AndroidMapRenderer,
+    count: usize,
+    center_lat: f64,
+    center_lon: f64,
+) {
+    let cols = (count as f64).sqrt().ceil().max(1.0) as usize;
+    let rows = count.div_ceil(cols).max(1);
+    let mut markers = Vec::with_capacity(count);
+    for index in 0..count {
+        let col = index % cols;
+        let row = index / cols;
+        let fx = if cols > 1 {
+            col as f64 / (cols - 1) as f64
+        } else {
+            0.5
+        };
+        let fy = if rows > 1 {
+            row as f64 / (rows - 1) as f64
+        } else {
+            0.5
+        };
+        let lon = (center_lon + (fx * 2.0 - 1.0) * MARKER_DEMO_HALF_DEG).clamp(-180.0, 180.0);
+        let lat = (center_lat + (fy * 2.0 - 1.0) * MARKER_DEMO_HALF_DEG)
+            .clamp(-MAX_MERCATOR_LAT, MAX_MERCATOR_LAT);
+        let point = match GeoPoint::new(lat, lon) {
+            Ok(point) => point,
+            Err(error) => {
+                log::warn!("skipping demo marker {index}: {error}");
+                continue;
+            }
+        };
+        match Marker::new(index as u64, point, MarkerOptions::default()) {
+            Ok(marker) => markers.push(marker),
+            Err(error) => log::warn!("skipping demo marker {index}: {error}"),
+        }
+    }
+    log::info!(
+        "MARKER_COUNT demo: spawning {} default-point markers",
+        markers.len()
+    );
+    renderer.upsert_markers(markers);
+}
+
 fn lat_to_world_y(lat: f64, zoom: f64) -> f64 {
     let lat = lat.clamp(-MAX_MERCATOR_LAT, MAX_MERCATOR_LAT);
     let lat_rad = lat.to_radians();
@@ -1443,6 +1505,14 @@ impl ApplicationHandler for DesktopMap {
         self.egui_state = Some(egui_state);
         self.egui_paint_tx = Some(paint_tx);
         self.send_camera();
+
+        // Optional marker demo (off by default): `MARKER_COUNT=1000` (or 10000)
+        // spawns that many default-point markers around the initial center so the
+        // instanced marker pass is visible for the AC-1/AC-4 visual check. Uses the
+        // public `upsert_markers` facade — the same path a consumer would use.
+        if let (Some(count), Some(renderer)) = (marker_demo_count(), self.renderer.as_ref()) {
+            spawn_demo_markers(renderer, count, self.center_lat, self.center_lon);
+        }
     }
 
     fn window_event(

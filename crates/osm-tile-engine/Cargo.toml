@@ -12,8 +12,15 @@ default = []
 mobile = ["dep:uniffi", "uniffi/tokio"]
 # Portable wgpu GPU core without Android FFI (desktop harness, Linux). Raster
 # decoding (and its `image` dep) comes in via osm-loader/raster-decode.
-desktop = ["dep:log", "dep:wgpu", "osm-loader/raster-decode"]
-android-renderer = ["dep:jni", "dep:log", "dep:wgpu", "osm-loader/raster-decode"]
+desktop = ["dep:log", "dep:wgpu", "marker-render", "osm-loader/raster-decode"]
+android-renderer = ["dep:jni", "dep:log", "dep:wgpu", "marker-render", "osm-loader/raster-decode"]
+# Instanced GPU marker pass (Phase 0: procedural SDF default points, no atlas).
+# Leaf feature every GPU build opts into via `desktop`/`android-renderer`; it is
+# never referenced by `mobile`, so the mobile normal-edge graph stays free of
+# `wgpu` (AC-26). Pulls the crates the module itself needs (`wgpu` for the
+# device/pipeline, `log` for the smoke-test skip diagnostic) so enabling it alone
+# still compiles — the two GPU features already bring both.
+marker-render = ["dep:wgpu", "dep:log"]
 # Vector (MVT) tile decoding + GPU tessellation render path (lyon).
 vector = ["osm-loader/vector", "dep:lyon"]
 uniffi-cli = ["dep:uniffi", "uniffi/cli"]
@@ -35,6 +42,10 @@ wgpu = { workspace = true, optional = true }
 # Desktop harness (winit `desktop` example) only. Kept in dev-dependencies so
 # winit/env_logger never enter the shipped cdylib/staticlib dependency graph.
 [dev-dependencies]
+# Benchmark harness for the AC-6 marker-pass bench (`benches/marker_pass.rs`).
+# Dev-only + `harness = false` on the gated `[[bench]]`, so it never enters the
+# shipped cdylib/staticlib dependency graph (AC-26).
+criterion = { workspace = true }
 egui = { workspace = true }
 egui-winit = { workspace = true }
 env_logger = { workspace = true }
@@ -47,4 +58,12 @@ wgpu = { workspace = true }
 
 [[example]]
 name = "desktop"
+required-features = ["desktop"]
+
+# AC-6 marker-pass benchmark (offscreen + GPU-timestamp / CPU-poll fallback +
+# iter_custom manual p95). Gated behind `desktop` so it only builds when the GPU
+# marker path (and `marker-render`) is compiled in; never touches a mobile build.
+[[bench]]
+name = "marker_pass"
+harness = false
 required-features = ["desktop"]

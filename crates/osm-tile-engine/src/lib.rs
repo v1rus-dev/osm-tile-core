@@ -25,6 +25,20 @@ pub use osm_renderer::MapCamera;
 #[cfg(any(feature = "desktop", feature = "android-renderer"))]
 mod vector_mesh;
 
+// Instanced GPU marker pass (Phase 0: procedural SDF default points, no atlas).
+// Gated on the leaf `marker-render` feature, which `desktop`/`android-renderer`
+// enable and `mobile` never does (AC-26).
+#[cfg(feature = "marker-render")]
+mod marker_render;
+
+// AC-6 marker-pass benchmark harness (offscreen render target, GPU-timestamp or
+// CPU-poll timing, scripted pan/zoom/rotate path). Public so the out-of-crate
+// `benches/marker_pass.rs` target can drive the instanced marker pass through a
+// stable API without reaching into the engine's private GPU internals. Gated on
+// `marker-render` (which the GPU builds enable); never part of a mobile build.
+#[cfg(feature = "marker-render")]
+pub use marker_render::bench as marker_bench;
+
 // Pure tile-scheduling logic used by the shared GPU core — gate it alongside.
 #[cfg(any(feature = "desktop", feature = "android-renderer", test))]
 mod tile_request_queue;

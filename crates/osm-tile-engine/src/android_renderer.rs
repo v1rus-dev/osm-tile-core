@@ -42,6 +42,10 @@ use osm_renderer::{
     LayerId, MapCamera, MapLayer, RenderState, RenderViewport, TileLayer, TileLoadPlan,
     TilePlanOptions, TilePlanPriority, plan_tile_loads, position_tile,
 };
+// Marker command payloads — only reachable behind the GPU marker pass, so gated
+// with the `marker-render` feature (never in a `mobile`-only graph).
+#[cfg(feature = "marker-render")]
+use osm_renderer::{Marker, MarkerId, MarkerLayer};
 
 const DEFAULT_TILE_LAYER_ID: &str = "base";
 // Android logcat tag + priority levels — only referenced by the Android log sink.
@@ -831,6 +835,28 @@ impl AndroidMapRenderer {
     }
 }
 
+// Marker facade: typed wrappers over the command channel, mirroring `set_camera`.
+// Gated on `marker-render` (not `not(target_os = "android")`) so markers are
+// drivable on BOTH GPU builds — desktop and android-renderer — and absent from a
+// `mobile`-only build.
+#[cfg(feature = "marker-render")]
+impl AndroidMapRenderer {
+    /// Insert-or-replace markers in the shared marker store.
+    pub fn upsert_markers(&self, markers: Vec<Marker>) {
+        self.send(RenderCommand::UpsertMarkers(markers));
+    }
+
+    /// Add or replace a marker layer (matched by its `LayerId`).
+    pub fn set_marker_layer(&self, layer: MarkerLayer) {
+        self.send(RenderCommand::SetMarkerLayer(layer));
+    }
+
+    /// Select or deselect a marker by id.
+    pub fn set_marker_selected(&self, id: MarkerId, selected: bool) {
+        self.send(RenderCommand::Select { id, selected });
+    }
+}
+
 impl Drop for AndroidMapRenderer {
     fn drop(&mut self) {
         log_info("dropping Android renderer");
@@ -907,6 +933,19 @@ enum RenderCommand {
         top: f64,
         right: f64,
         bottom: f64,
+    },
+    // Marker commands mirror `SetCamera`: typed payloads pushed over the same
+    // channel. Gated on `marker-render` (enabled by `desktop` and
+    // `android-renderer`, never `mobile`) rather than `not(android)` — markers
+    // render on both GPU builds, so these are NOT desktop-only.
+    #[cfg(feature = "marker-render")]
+    UpsertMarkers(Vec<Marker>),
+    #[cfg(feature = "marker-render")]
+    SetMarkerLayer(MarkerLayer),
+    #[cfg(feature = "marker-render")]
+    Select {
+        id: MarkerId,
+        selected: bool,
     },
     Shutdown,
 }
@@ -1001,6 +1040,20 @@ impl std::fmt::Debug for RenderCommand {
                 .field("top", top)
                 .field("right", right)
                 .field("bottom", bottom)
+                .finish(),
+            #[cfg(feature = "marker-render")]
+            RenderCommand::UpsertMarkers(markers) => {
+                f.debug_tuple("UpsertMarkers").field(markers).finish()
+            }
+            #[cfg(feature = "marker-render")]
+            RenderCommand::SetMarkerLayer(layer) => {
+                f.debug_tuple("SetMarkerLayer").field(layer).finish()
+            }
+            #[cfg(feature = "marker-render")]
+            RenderCommand::Select { id, selected } => f
+                .debug_struct("Select")
+                .field("id", id)
+                .field("selected", selected)
                 .finish(),
             RenderCommand::Shutdown => f.write_str("Shutdown"),
         }
@@ -1237,6 +1290,29 @@ struct RendererWorker {
     pending_camera: Option<MapCamera>,
     needs_render: bool,
     render_in_flight: bool,
+    // Marker instance-buffer idle-cost gate (AC-25), distinct from `needs_render`:
+    // it decides whether the marker instance buffer must be rebuilt, not whether a
+    // frame is drawn. Armed two ways — (1) a marker command arm sets it directly
+    // for immediacy, and (2) `take_markers_dirty` re-derives it from the marker
+    // store's `generation()` delta, so a mutation made straight through
+    // `markers_mut()` (bypassing the command path) still triggers exactly one
+    // rebuild. T-9 consumes it in the render path (rebuild + record generation +
+    // clear); an unrelated frame leaves it clear → zero marker work.
+    #[cfg(feature = "marker-render")]
+    markers_dirty: bool,
+    // Marker-store `generation()` last consumed by a marker instance-buffer
+    // rebuild; the baseline for the bypass-proof generation-delta derivation in
+    // `take_markers_dirty`. Starts at 0 (a fresh store's generation), so any
+    // pre-populated markers correctly read as dirty on the first consume.
+    #[cfg(feature = "marker-render")]
+    last_marker_generation: u64,
+    // AC-25 instrumentation: how many times the marker instance buffer has been
+    // (re)built. A frame with `markers_dirty` clear performs ZERO rebuilds, so N
+    // unrelated frames leave this at its prior value; each marker change bumps it
+    // exactly once. Asserted at the worker level (no GPU needed — the rebuild
+    // DECISION is `take_markers_dirty`).
+    #[cfg(feature = "marker-render")]
+    marker_rebuild_count: u64,
     // Shared, last-writer-wins telemetry snapshot published once per frame.
     stats: Arc<Mutex<TelemetrySnapshot>>,
     // Cross-thread pipeline telemetry written by the tile-loader thread; sampled
@@ -1308,6 +1384,11 @@ struct GpuSurface {
     vector_transform_bind_group: wgpu::BindGroup,
     #[cfg(feature = "vector")]
     uploaded_vector_tiles: SizedLruCache<UploadedVectorTile>,
+    // Instanced marker pass (Phase 0 SDF default points). Its instance buffer is
+    // rebuilt only when `markers_dirty` (AC-25); the per-frame camera uniform is
+    // written every frame from the shared `ViewRotation` terms.
+    #[cfg(feature = "marker-render")]
+    markers: crate::marker_render::MarkerPipeline,
     config: Option<wgpu::SurfaceConfiguration>,
     // Optional per-frame overlay composited into the map frame (desktop HUD).
     #[cfg(not(target_os = "android"))]
@@ -1368,6 +1449,12 @@ impl RendererWorker {
             pending_camera: None,
             needs_render: false,
             render_in_flight: false,
+            #[cfg(feature = "marker-render")]
+            markers_dirty: false,
+            #[cfg(feature = "marker-render")]
+            last_marker_generation: 0,
+            #[cfg(feature = "marker-render")]
+            marker_rebuild_count: 0,
             stats,
             pipeline,
             prefetch_enabled: true,
@@ -1568,6 +1655,18 @@ impl RendererWorker {
                         self.prefetch_enabled = enabled;
                         self.mark_needs_render();
                     }
+                    #[cfg(feature = "marker-render")]
+                    RenderCommand::UpsertMarkers(markers) => {
+                        self.apply_upsert_markers(markers);
+                    }
+                    #[cfg(feature = "marker-render")]
+                    RenderCommand::SetMarkerLayer(layer) => {
+                        self.apply_set_marker_layer(layer);
+                    }
+                    #[cfg(feature = "marker-render")]
+                    RenderCommand::Select { id, selected } => {
+                        self.apply_select(id, selected);
+                    }
                     RenderCommand::Shutdown => {
                         log_info("renderer worker shutting down");
                         break;
@@ -1585,6 +1684,105 @@ impl RendererWorker {
 
     fn mark_needs_render(&mut self) {
         self.needs_render = true;
+    }
+
+    // --- Marker commands + `markers_dirty` gate (AC-25) --------------------
+    //
+    // Each arm mutates the marker store (or the layer stack) owned by
+    // `RenderState`, arms the marker dirty gate, and requests a frame. The
+    // instance-buffer rebuild that consumes the gate lands in T-9; T-8 only wires
+    // the command → state → flag plumbing.
+
+    /// Insert-or-replace markers into the shared store. The store bump plus the
+    /// direct `mark_markers_dirty` both arm the gate (belt and suspenders — one
+    /// for immediacy, one bypass-proof).
+    #[cfg(feature = "marker-render")]
+    fn apply_upsert_markers(&mut self, markers: Vec<Marker>) {
+        self.state.markers_mut().upsert_many(markers);
+        self.mark_markers_dirty();
+        self.mark_needs_render();
+    }
+
+    /// Add or replace a marker layer (matched by `LayerId`). A layer change does
+    /// NOT touch the marker-store generation, so the direct `mark_markers_dirty`
+    /// is what arms the gate here — exactly the case the generation-delta
+    /// derivation alone would miss.
+    #[cfg(feature = "marker-render")]
+    fn apply_set_marker_layer(&mut self, layer: MarkerLayer) {
+        match self
+            .state
+            .layers_mut()
+            .add_or_replace(MapLayer::Marker(layer))
+        {
+            Ok(()) => {
+                log_info("marker layer added or replaced");
+                self.mark_markers_dirty();
+                self.mark_needs_render();
+            }
+            Err(error) => log_warn(format!("failed to add marker layer: {error}")),
+        }
+    }
+
+    /// Select or deselect a marker by id (selection carries pinned-for-ordering
+    /// semantics — AC-29). Both paths bump the store generation on a real change.
+    #[cfg(feature = "marker-render")]
+    fn apply_select(&mut self, id: MarkerId, selected: bool) {
+        if selected {
+            self.state.markers_mut().select(id);
+        } else {
+            self.state.markers_mut().deselect(id);
+        }
+        self.mark_markers_dirty();
+        self.mark_needs_render();
+    }
+
+    /// Arm the marker instance-buffer dirty gate directly (command-arm path).
+    #[cfg(feature = "marker-render")]
+    fn mark_markers_dirty(&mut self) {
+        self.markers_dirty = true;
+    }
+
+    /// Consume the marker dirty gate: return whether the instance buffer must be
+    /// rebuilt and, if so, record the generation just consumed and clear the flag.
+    ///
+    /// Bypass-proof: before reading the flag it re-derives dirtiness from the
+    /// store's `generation()` delta, so a mutation made straight through
+    /// `markers_mut()` (outside a command arm, which would not have set the flag)
+    /// still reports dirty exactly once. After a `true` result the recorded
+    /// generation advances, so an unrelated frame that follows observes no delta
+    /// and reports clean → zero rebuilds (AC-25). T-9 calls this in the render
+    /// path; it is unused in T-8 outside tests.
+    #[cfg(feature = "marker-render")]
+    fn take_markers_dirty(&mut self) -> bool {
+        let generation = self.state.markers().generation();
+        if generation != self.last_marker_generation {
+            self.markers_dirty = true;
+        }
+        let dirty = self.markers_dirty;
+        if dirty {
+            self.last_marker_generation = generation;
+            self.markers_dirty = false;
+        }
+        dirty
+    }
+
+    /// Per-frame marker instance-buffer gate (AC-25). When `take_markers_dirty`
+    /// reports a change, rebuild the instance list from the shared store, bump the
+    /// instrumentation counter, and re-upload to the GPU (if a surface exists). A
+    /// frame with no pending marker change does NOTHING here — zero rebuilds — so
+    /// an unrelated trigger (tile prefetch) never touches the marker buffer. Kept
+    /// separate from the per-frame uniform write (which is cheap and always runs in
+    /// the marker pass), so a camera-only move is a pure uniform update.
+    #[cfg(feature = "marker-render")]
+    fn prepare_marker_instances(&mut self) {
+        if !self.take_markers_dirty() {
+            return;
+        }
+        self.marker_rebuild_count = self.marker_rebuild_count.saturating_add(1);
+        let instances = crate::marker_render::build_marker_instances(&self.state);
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.upload_marker_instances(&instances);
+        }
     }
 
     fn time_until_next_frame(&self) -> Option<Duration> {
@@ -1759,7 +1957,21 @@ impl RendererWorker {
             })
             .unwrap_or_default();
         let mode = self.format;
-        let bearing_rad = self.state.camera().bearing_radians();
+        let camera = self.state.camera();
+        let bearing_rad = camera.bearing_radians();
+        // Marker per-frame camera inputs: continuous zoom + camera center in the
+        // zoom-0 world-pixel space (the space `MarkerInstance::world_pos_z0` is
+        // stored in). Computed unconditionally (one projection); the marker pass is
+        // the only consumer. Rebuild the instance buffer first, but only if a marker
+        // change is pending (AC-25) — a camera-only frame does no marker CPU work.
+        #[cfg(feature = "marker-render")]
+        self.prepare_marker_instances();
+        let zoom = camera.zoom;
+        let center_z0 = osm_renderer::GeoPoint::new(camera.center_lat, camera.center_lon)
+            .and_then(|center| {
+                osm_renderer::MapProjection::WebMercator.project_to_world_pixels(center, 0)
+            })
+            .unwrap_or((0.0, 0.0));
         // Focal point in NDC = center of the visible region (surface minus content
         // insets). Rotation pivots here so the map centers/rotates about the
         // visible area, not the full-surface center. `(0, 0)` (surface center) at
@@ -1782,6 +1994,8 @@ impl RendererWorker {
                 mode,
                 bearing_rad,
                 focal_ndc,
+                zoom,
+                center_z0,
             )
         {
             stats = render_stats;
@@ -3238,6 +3452,11 @@ impl GpuSurface {
             &vector_transform_buffer,
         );
 
+        // The instanced marker pipeline shares the swapchain format so its pass
+        // composites over the tile/vector passes with `LoadOp::Load`.
+        #[cfg(feature = "marker-render")]
+        let markers = crate::marker_render::MarkerPipeline::new(&device, surface_format);
+
         Ok(Self {
             surface,
             _instance: instance,
@@ -3265,6 +3484,8 @@ impl GpuSurface {
             vector_transform_bind_group,
             #[cfg(feature = "vector")]
             uploaded_vector_tiles: SizedLruCache::new(TileCacheLimits::default().gpu_bytes),
+            #[cfg(feature = "marker-render")]
+            markers,
             config: None,
             #[cfg(not(target_os = "android"))]
             overlay: None,
@@ -3441,6 +3662,9 @@ impl GpuSurface {
         telemetry.record_upload(upload_started.elapsed());
     }
 
+    // The map render entry point: tile/vector/marker passes share one encoder +
+    // per-frame camera scalars, so a wide parameter list is inherent here.
+    #[allow(clippy::too_many_arguments)]
     fn render(
         &mut self,
         visible_tiles: Option<&[osm_renderer::VisibleTile]>,
@@ -3448,6 +3672,12 @@ impl GpuSurface {
         mode: TileFormat,
         bearing_rad: f64,
         focal_ndc: (f32, f32),
+        // Continuous camera zoom + camera center in the zoom-0 world-pixel space:
+        // the marker pass needs them to build its per-frame uniform (the tile/vector
+        // paths pre-bake positions CPU-side and don't). Cheap to thread even when
+        // the marker pass is inactive.
+        zoom: f64,
+        center_z0: (f64, f64),
     ) -> Option<RenderStats> {
         self.config.as_ref()?;
 
@@ -3672,6 +3902,15 @@ impl GpuSurface {
             }
         }
 
+        // Marker pass — an explicit step after the tile/vector pass (`LoadOp::Load`,
+        // same encoder, before overlay + the single submit). This interim explicit
+        // ordering IS the Phase-0 form (spec §Layer-stack integration); the full
+        // data-driven `Tile < Vector < Marker` layer walk is T-10. The instance
+        // buffer was (re)uploaded before this call only if `markers_dirty`; here we
+        // just refresh the per-frame camera uniform and issue the single draw.
+        #[cfg(feature = "marker-render")]
+        self.render_markers(&view, &mut encoder, rotation, zoom, center_z0);
+
         // Composite the desktop overlay (if any) into the same frame, using the
         // same encoder + swapchain view, so it lands in the single submit below.
         // Take/put-back avoids borrowing `self.overlay` while also borrowing
@@ -3711,6 +3950,53 @@ impl GpuSurface {
         // wgpu 30 moved SurfaceTexture::present() onto the queue.
         self.queue.present(frame);
         Some(stats)
+    }
+
+    /// Rebuild + re-upload the marker instance buffer. Called only when
+    /// `markers_dirty` is set (AC-25) — a camera-only move never reaches here.
+    #[cfg(feature = "marker-render")]
+    fn upload_marker_instances(&mut self, instances: &[crate::marker_render::MarkerInstance]) {
+        self.markers
+            .upload_instances(&self.device, &self.queue, instances);
+    }
+
+    /// Encode the marker pass into the shared frame encoder. Refreshes the per-frame
+    /// camera uniform from the SHARED `ViewRotation` (one rotation impl — the vertex
+    /// shader reproduces `project_geo_to_screen` from these terms, guarded by the
+    /// pure↔`ViewRotation` equivalence test), then issues the single instanced draw.
+    #[cfg(feature = "marker-render")]
+    fn render_markers(
+        &mut self,
+        view: &wgpu::TextureView,
+        encoder: &mut wgpu::CommandEncoder,
+        rotation: ViewRotation,
+        zoom: f64,
+        center_z0: (f64, f64),
+    ) {
+        let Some(config) = self.config.as_ref() else {
+            return;
+        };
+        let width = config.width as f32;
+        let height = config.height as f32;
+        // The rotation pivot IS the focal point (NDC); recover focal px from it,
+        // matching the value `project_geo_to_screen` uses (`viewport.focal_px()`).
+        let focal_ndc = (rotation.pivot_x, rotation.pivot_y);
+        let focal_px = (
+            (focal_ndc.0 + 1.0) * 0.5 * width,
+            (1.0 - focal_ndc.1) * 0.5 * height,
+        );
+        let uniform = crate::marker_render::MarkerUniform {
+            center_z0: [center_z0.0 as f32, center_z0.1 as f32],
+            focal_px: [focal_px.0, focal_px.1],
+            viewport_px: [width, height],
+            focal_ndc: [focal_ndc.0, focal_ndc.1],
+            rot: [rotation.a, rotation.b, rotation.d, rotation.e],
+            scale: 2.0_f32.powf(zoom as f32),
+            zoom: zoom as f32,
+            _pad: [0.0, 0.0],
+        };
+        self.markers.write_uniform(&self.queue, &uniform);
+        self.markers.encode(encoder, view);
     }
 
     /// Draws the uploaded vector meshes for the current camera. Packs one
@@ -4348,6 +4634,266 @@ mod tests {
 
         assert!(worker.should_keep_late_tile(tile(3, 4, 4)));
         assert!(!worker.should_keep_late_tile(tile(8, 0, 0)));
+    }
+
+    // --- Marker commands + `markers_dirty` gate (AC-25) --------------------
+
+    #[cfg(feature = "marker-render")]
+    fn marker_worker() -> RendererWorker {
+        // The tile-request receiver is intentionally leaked so the worker's
+        // sender stays live for the worker's lifetime; these tests never send
+        // tile requests, so nothing is lost by not draining it.
+        let (tx, rx) = mpsc::channel();
+        std::mem::forget(rx);
+        RendererWorker::new(
+            RenderState::new(),
+            tx,
+            TileFormat::Raster,
+            Arc::new(Mutex::new(TelemetrySnapshot::default())),
+            PipelineTelemetry::new(),
+        )
+    }
+
+    #[cfg(feature = "marker-render")]
+    fn test_marker(id: MarkerId) -> Marker {
+        use osm_core::GeoPoint;
+        use osm_renderer::MarkerOptions;
+        Marker::new(
+            id,
+            GeoPoint::new(53.9, 27.56).unwrap(),
+            MarkerOptions::default(),
+        )
+        .unwrap()
+    }
+
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn upsert_markers_command_arms_dirty_and_bumps_generation() {
+        let mut worker = marker_worker();
+        assert!(!worker.markers_dirty);
+        let gen_before = worker.state.markers().generation();
+
+        worker.apply_upsert_markers(vec![test_marker(1), test_marker(2)]);
+
+        assert!(worker.markers_dirty, "a marker command must arm the gate");
+        assert!(
+            worker.state.markers().generation() > gen_before,
+            "upsert must bump the store generation"
+        );
+        assert_eq!(worker.state.markers().len(), 2);
+    }
+
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn select_command_arms_markers_dirty() {
+        let mut worker = marker_worker();
+        worker.apply_upsert_markers(vec![test_marker(1)]);
+        // Consume the upsert's dirtiness so the select is measured in isolation.
+        assert!(worker.take_markers_dirty());
+        assert!(!worker.markers_dirty);
+
+        worker.apply_select(1, true);
+
+        assert!(worker.markers_dirty);
+        assert!(worker.state.markers().is_selected(1));
+    }
+
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn unrelated_camera_change_leaves_markers_clean() {
+        let mut worker = marker_worker();
+
+        // A camera update is the archetypal unrelated command: no marker-store
+        // mutation, no direct arm — the marker gate must stay clear.
+        worker
+            .state
+            .set_camera(MapCamera::new(0.0, 10.0, 4.0).unwrap())
+            .unwrap();
+
+        assert!(!worker.markers_dirty);
+        assert!(
+            !worker.take_markers_dirty(),
+            "an unrelated command must not arm the marker gate"
+        );
+    }
+
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn set_marker_layer_command_arms_dirty_without_store_bump() {
+        let mut worker = marker_worker();
+        let gen_before = worker.state.markers().generation();
+
+        worker.apply_set_marker_layer(MarkerLayer::new(LayerId::new("pins").unwrap(), 0));
+
+        // A layer change does not touch the marker-store generation...
+        assert_eq!(worker.state.markers().generation(), gen_before);
+        // ...so the direct command-arm arm is what the gate relies on here.
+        assert!(worker.markers_dirty);
+        assert!(worker.take_markers_dirty());
+    }
+
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn direct_store_mutation_flips_dirty_via_generation_delta() {
+        let mut worker = marker_worker();
+        assert!(!worker.take_markers_dirty());
+
+        // Bypass the command arms entirely: mutate the store straight through
+        // `markers_mut()`. The direct flag is NOT set — only the generation bumps.
+        worker.state.markers_mut().upsert(test_marker(1));
+        assert!(
+            !worker.markers_dirty,
+            "a direct mutation does not touch the flag field"
+        );
+
+        // The generation-delta derivation catches the bypass...
+        assert!(worker.take_markers_dirty());
+        // ...and consumes it exactly once — the next unrelated frame is clean.
+        assert!(!worker.take_markers_dirty());
+    }
+
+    // AC-25: the marker instance buffer is rebuilt ONLY on a marker change; an
+    // unrelated frame performs zero rebuilds. Tested at the worker with `gpu: None`
+    // — the rebuild DECISION (`take_markers_dirty`) is pure and needs no device.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn unrelated_frames_cause_zero_marker_rebuilds() {
+        let mut worker = marker_worker();
+
+        // N unrelated frames over an empty store: zero rebuilds.
+        for _ in 0..8 {
+            worker.prepare_marker_instances();
+        }
+        assert_eq!(worker.marker_rebuild_count, 0);
+
+        // One marker command → exactly one rebuild on the next frame.
+        worker.apply_upsert_markers(vec![test_marker(1), test_marker(2)]);
+        worker.prepare_marker_instances();
+        assert_eq!(worker.marker_rebuild_count, 1);
+
+        // Further unrelated frames → still one (no camera-driven re-rebuild).
+        for _ in 0..8 {
+            worker.prepare_marker_instances();
+        }
+        assert_eq!(worker.marker_rebuild_count, 1);
+
+        // A selection change is a marker change → exactly one more rebuild.
+        worker.apply_select(1, true);
+        worker.prepare_marker_instances();
+        assert_eq!(worker.marker_rebuild_count, 2);
+    }
+
+    // AC-25 × AC-27: layer-level gating is CPU-side and rebuilds the instance
+    // buffer, but a camera/zoom-only move never does (per-marker zoom visibility
+    // is the shader's job). Worker-level, `gpu: None` — the rebuild decision is
+    // pure.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn layer_change_rebuilds_but_camera_zoom_does_not() {
+        let mut worker = marker_worker();
+        worker.apply_upsert_markers(vec![test_marker(1)]);
+        worker.prepare_marker_instances();
+        assert_eq!(worker.marker_rebuild_count, 1);
+
+        // Camera/zoom-only changes: zero further rebuilds.
+        for zoom in [3.0, 6.0, 9.0] {
+            worker
+                .state
+                .set_camera(MapCamera::new(0.0, 0.0, zoom).unwrap())
+                .unwrap();
+            worker.prepare_marker_instances();
+        }
+        assert_eq!(
+            worker.marker_rebuild_count, 1,
+            "a camera/zoom-only change must not rebuild the instance buffer"
+        );
+
+        // A marker-layer change (new filter/visibility) → exactly one rebuild.
+        worker.apply_set_marker_layer(MarkerLayer::new(LayerId::new("pins").unwrap(), 0));
+        worker.prepare_marker_instances();
+        assert_eq!(
+            worker.marker_rebuild_count, 2,
+            "a layer change triggers exactly one rebuild"
+        );
+    }
+
+    // The single riskiest coupling (plan risk-table, High): the marker vertex
+    // shader's world→screen transform (reusing `ViewRotation`) must land on the
+    // SAME screen pixel as the pure `osm_renderer::project_geo_to_screen`, under a
+    // non-zero bearing AND non-zero content insets. `project_marker_anchor_px` is
+    // the CPU mirror of the shader's anchor math; both are built from the same
+    // scalars (center_z0/scale/focal + the shared `ViewRotation` terms).
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn marker_transform_matches_project_geo_to_screen() {
+        use osm_renderer::{GeoPoint, MapProjection, project_geo_to_screen};
+
+        let camera = MapCamera {
+            bearing: 37.0,
+            ..MapCamera::new(40.0, -3.0, 5.5).unwrap()
+        };
+        let viewport = RenderViewport::new(800, 600, 1.0)
+            .unwrap()
+            .with_content_insets(120.0, 60.0, 0.0, 40.0)
+            .unwrap();
+
+        let w = viewport.width_px as f64;
+        let h = viewport.height_px as f64;
+        let (focal_x, focal_y) = viewport.focal_px();
+        let focal_ndc = (focal_x / w * 2.0 - 1.0, 1.0 - focal_y / h * 2.0);
+
+        // Build the SAME ViewRotation the marker uniform is built from.
+        let rotation = ViewRotation::new(
+            camera.bearing_radians(),
+            w as f32,
+            h as f32,
+            focal_ndc.0 as f32,
+            focal_ndc.1 as f32,
+        );
+        let rot = (
+            rotation.a as f64,
+            rotation.b as f64,
+            rotation.d as f64,
+            rotation.e as f64,
+        );
+
+        let center = GeoPoint::new(camera.center_lat, camera.center_lon).unwrap();
+        let center_z0 = MapProjection::WebMercator
+            .project_to_world_pixels(center, 0)
+            .unwrap();
+        let scale = 2_f64.powf(camera.zoom);
+
+        for &(lat, lon) in &[
+            (41.0, -3.2),
+            (39.5, -2.0),
+            (45.0, 5.0),
+            (20.0, -30.0),
+            (0.0, 0.0),
+        ] {
+            let point = GeoPoint::new(lat, lon).unwrap();
+            let expected = project_geo_to_screen(camera, viewport, point).unwrap();
+            let world_pos_z0 = MapProjection::WebMercator
+                .project_to_world_pixels(point, 0)
+                .unwrap();
+            let got = crate::marker_render::project_marker_anchor_px(
+                world_pos_z0,
+                center_z0,
+                scale,
+                (focal_x, focal_y),
+                (w, h),
+                focal_ndc,
+                rot,
+            );
+            assert!(
+                (got.0 - expected.0).abs() <= 1.0 && (got.1 - expected.1).abs() <= 1.0,
+                "geo ({lat}, {lon}): marker transform ({:.4}, {:.4}) vs \
+                 project_geo_to_screen ({:.4}, {:.4})",
+                got.0,
+                got.1,
+                expected.0,
+                expected.1
+            );
+        }
     }
 }
 
