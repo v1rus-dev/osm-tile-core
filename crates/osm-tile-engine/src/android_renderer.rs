@@ -4022,7 +4022,7 @@ impl GpuSurface {
         // buffer was (re)uploaded before this call only if `markers_dirty`; here we
         // just refresh the per-frame camera uniform and issue the single draw.
         #[cfg(feature = "marker-render")]
-        self.render_markers(&view, &mut encoder, rotation, zoom, center_z0);
+        self.render_markers(&view, &mut encoder, rotation, focal_ndc, zoom, center_z0);
 
         // Composite the desktop overlay (if any) into the same frame, using the
         // same encoder + swapchain view, so it lands in the single submit below.
@@ -4090,6 +4090,14 @@ impl GpuSurface {
         view: &wgpu::TextureView,
         encoder: &mut wgpu::CommandEncoder,
         rotation: ViewRotation,
+        // Inset-aware focal point (NDC) that `render` computed from
+        // `viewport.focal_px()` — the SAME anchor the tile/vector paths and
+        // `project_geo_to_screen` use. Threaded in directly instead of recovered
+        // from `rotation.pivot`: at bearing 0 `ViewRotation::new` returns identity
+        // with `pivot = (0, 0)` (full-surface center), which discards the content
+        // insets and offsets markers from their geo point. `rotation` is used only
+        // for the linear terms (a, b, d, e); its pivot must not drive the anchor.
+        focal_ndc: (f32, f32),
         zoom: f64,
         center_z0: (f64, f64),
     ) {
@@ -4098,20 +4106,43 @@ impl GpuSurface {
         };
         let width = config.width as f32;
         let height = config.height as f32;
-        // The rotation pivot IS the focal point (NDC); recover focal px from it,
-        // matching the value `project_geo_to_screen` uses (`viewport.focal_px()`).
-        let focal_ndc = (rotation.pivot_x, rotation.pivot_y);
-        let focal_px = (
-            (focal_ndc.0 + 1.0) * 0.5 * width,
-            (1.0 - focal_ndc.1) * 0.5 * height,
-        );
         // Floating-origin residual: `R − camera_center` in f64, cast small. Summed
         // with each instance's `rel_offset_z0` in the shader (see MarkerUniform).
         let origin_minus_center = (
             self.marker_origin_z0.0 - center_z0.0,
             self.marker_origin_z0.1 - center_z0.1,
         );
-        let uniform = crate::marker_render::MarkerUniform {
+        let uniform = Self::build_marker_uniform(
+            rotation,
+            focal_ndc,
+            width,
+            height,
+            origin_minus_center,
+            zoom,
+        );
+        self.markers.write_uniform(&self.queue, &uniform);
+        self.markers.encode(encoder, view);
+    }
+
+    /// Pure builder for the per-frame `MarkerUniform` (no GPU/`self`), extracted so
+    /// the anchor math is unit-testable without a device. `focal_ndc` is the
+    /// inset-aware focal `render` passes through; `focal_px` is derived from it (NOT
+    /// from `rotation.pivot`, which is `(0, 0)` at bearing 0 and would ignore content
+    /// insets). `rotation` contributes only the linear terms `(a, b, d, e)`.
+    #[cfg(feature = "marker-render")]
+    fn build_marker_uniform(
+        rotation: ViewRotation,
+        focal_ndc: (f32, f32),
+        width: f32,
+        height: f32,
+        origin_minus_center: (f64, f64),
+        zoom: f64,
+    ) -> crate::marker_render::MarkerUniform {
+        let focal_px = (
+            (focal_ndc.0 + 1.0) * 0.5 * width,
+            (1.0 - focal_ndc.1) * 0.5 * height,
+        );
+        crate::marker_render::MarkerUniform {
             origin_minus_center: [origin_minus_center.0 as f32, origin_minus_center.1 as f32],
             focal_px: [focal_px.0, focal_px.1],
             viewport_px: [width, height],
@@ -4120,9 +4151,7 @@ impl GpuSurface {
             scale: 2.0_f32.powf(zoom as f32),
             zoom: zoom as f32,
             _pad: [0.0, 0.0],
-        };
-        self.markers.write_uniform(&self.queue, &uniform);
-        self.markers.encode(encoder, view);
+        }
     }
 
     /// Draws the uploaded vector meshes for the current camera. Packs one
@@ -5024,6 +5053,123 @@ mod tests {
                 expected.0,
                 expected.1
             );
+        }
+    }
+
+    // Regression guard for the content-inset anchor bug: markers must respect
+    // content insets at bearing 0. The uniform is built via the REAL production
+    // path (`GpuSurface::build_marker_uniform`, what `render_markers` delegates to),
+    // so it exercises how the engine derives the marker focal — not an inline
+    // re-derivation. At bearing 0 `ViewRotation::new` returns identity with
+    // `pivot = (0, 0)`; the old code recovered the focal from that pivot, anchoring
+    // markers at the full-surface center and offsetting them from their geo point by
+    // ~half the inset (the HUD panel width). With a non-zero right inset this test
+    // FAILS on the old code (focal (0, 0) instead of the inset focal) and passes
+    // once `build_marker_uniform` uses the inset-aware `focal_ndc` it is handed.
+    // Both bearings are checked: bearing≠0 already stored the focal in the pivot, so
+    // it was correct before and stays correct.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn marker_transform_respects_content_insets() {
+        use osm_renderer::{GeoPoint, MapProjection, project_geo_to_screen};
+
+        // Right + bottom insets like the dev HUD panel — the case the old code got
+        // wrong at bearing 0 (see examples/desktop.rs right-inset harness).
+        let viewport = RenderViewport::new(800, 600, 1.0)
+            .unwrap()
+            .with_content_insets(0.0, 240.0, 40.0, 0.0)
+            .unwrap();
+        let w = viewport.width_px as f64;
+        let h = viewport.height_px as f64;
+        let (focal_x, focal_y) = viewport.focal_px();
+        let focal_ndc = (focal_x / w * 2.0 - 1.0, 1.0 - focal_y / h * 2.0);
+
+        for &bearing in &[0.0_f64, 37.0] {
+            for &zoom in &[3.0_f64, 12.0] {
+                let camera = MapCamera {
+                    bearing,
+                    ..MapCamera::new(40.0, -3.0, zoom).unwrap()
+                };
+                let rotation = ViewRotation::new(
+                    camera.bearing_radians(),
+                    w as f32,
+                    h as f32,
+                    focal_ndc.0 as f32,
+                    focal_ndc.1 as f32,
+                );
+                let center_z0 = MapProjection::WebMercator
+                    .project_to_world_pixels(
+                        GeoPoint::new(camera.center_lat, camera.center_lon).unwrap(),
+                        0,
+                    )
+                    .unwrap();
+                // Floating origin rebased to the camera center (what a rebuild
+                // picks): `origin_minus_center` is (0, 0), `rel_offset_z0` = world −
+                // center.
+                let origin_z0 = center_z0;
+
+                // Build the uniform exactly as `render_markers` does — this is the
+                // code path under test. The focal must come from the inset-aware
+                // `focal_ndc`, NOT from `rotation.pivot` (which is (0, 0) at bearing
+                // 0). Passing the correct focal in and asserting the uniform anchors
+                // correctly catches any re-derivation from the pivot.
+                let uniform = GpuSurface::build_marker_uniform(
+                    rotation,
+                    (focal_ndc.0 as f32, focal_ndc.1 as f32),
+                    w as f32,
+                    h as f32,
+                    (origin_z0.0 - center_z0.0, origin_z0.1 - center_z0.1),
+                    camera.zoom,
+                );
+
+                let u_focal_px = (uniform.focal_px[0] as f64, uniform.focal_px[1] as f64);
+                let u_focal_ndc = (uniform.focal_ndc[0] as f64, uniform.focal_ndc[1] as f64);
+                let rot = (
+                    uniform.rot[0] as f64,
+                    uniform.rot[1] as f64,
+                    uniform.rot[2] as f64,
+                    uniform.rot[3] as f64,
+                );
+                let omc = (
+                    uniform.origin_minus_center[0] as f64,
+                    uniform.origin_minus_center[1] as f64,
+                );
+                let scale = uniform.scale as f64;
+
+                for &(lat, lon) in &[
+                    (41.0, -3.2),
+                    (39.5, -2.0),
+                    (45.0, 5.0),
+                    (20.0, -30.0),
+                    (0.0, 0.0),
+                ] {
+                    let point = GeoPoint::new(lat, lon).unwrap();
+                    let expected = project_geo_to_screen(camera, viewport, point).unwrap();
+                    let world_pos_z0 = MapProjection::WebMercator
+                        .project_to_world_pixels(point, 0)
+                        .unwrap();
+                    let rel_offset_z0 =
+                        (world_pos_z0.0 - origin_z0.0, world_pos_z0.1 - origin_z0.1);
+                    let got = crate::marker_render::project_marker_anchor_px(
+                        rel_offset_z0,
+                        omc,
+                        scale,
+                        u_focal_px,
+                        (w, h),
+                        u_focal_ndc,
+                        rot,
+                    );
+                    assert!(
+                        (got.0 - expected.0).abs() <= 1.0 && (got.1 - expected.1).abs() <= 1.0,
+                        "bearing {bearing} z{zoom} geo ({lat}, {lon}): marker transform \
+                         ({:.4}, {:.4}) vs project_geo_to_screen ({:.4}, {:.4}) — insets ignored?",
+                        got.0,
+                        got.1,
+                        expected.0,
+                        expected.1
+                    );
+                }
+            }
         }
     }
 
