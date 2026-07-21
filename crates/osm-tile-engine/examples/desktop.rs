@@ -20,8 +20,8 @@
 //!   cargo run -p osm-tile-engine --example desktop --features desktop
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::Arc;
@@ -1073,7 +1073,10 @@ impl DesktopMap {
                     ui.label(format!("loaded: {}", stats.loaded));
                 });
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("plan: {} / cap: {}", stats.plan_size, stats.plan_cap));
+                    ui.label(format!(
+                        "plan: {} / cap: {}",
+                        stats.plan_size, stats.plan_cap
+                    ));
                     ui.label("/");
                     // Treadmill canary: red whenever protected-plan tiles are
                     // being evicted from the RAM cache (should stay 0).
@@ -1087,7 +1090,10 @@ impl DesktopMap {
                     }
                 });
                 ui.separator();
-                ui.label(format!("recent events ({})", stats.recent_tile_events.len()));
+                ui.label(format!(
+                    "recent events ({})",
+                    stats.recent_tile_events.len()
+                ));
                 // Newest at the bottom; stick there so the latest transitions
                 // stay in view as the log fills.
                 egui::ScrollArea::vertical()
@@ -1115,13 +1121,11 @@ impl DesktopMap {
                 ui.label("Rotation");
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("⟲ -15°").clicked() {
-                        self.bearing =
-                            (self.bearing - ROTATE_BUTTON_STEP_DEG).rem_euclid(360.0);
+                        self.bearing = (self.bearing - ROTATE_BUTTON_STEP_DEG).rem_euclid(360.0);
                         self.send_camera();
                     }
                     if ui.button("⟳ +15°").clicked() {
-                        self.bearing =
-                            (self.bearing + ROTATE_BUTTON_STEP_DEG).rem_euclid(360.0);
+                        self.bearing = (self.bearing + ROTATE_BUTTON_STEP_DEG).rem_euclid(360.0);
                         self.send_camera();
                     }
                     if ui.button("North ⭯").clicked() {
@@ -1283,12 +1287,21 @@ fn fps_color(fps: f32) -> egui::Color32 {
 // Cheap manual sparkline: allocate a strip, draw the samples as a polyline of
 // line segments. Y autoscales to the buffer max, floored at `min_scale` so a
 // steady healthy signal doesn't fill the whole height. No plotting crate.
-fn draw_sparkline(ui: &mut egui::Ui, samples: &VecDeque<f32>, min_scale: f32, color: egui::Color32) {
+fn draw_sparkline(
+    ui: &mut egui::Ui,
+    samples: &VecDeque<f32>,
+    min_scale: f32,
+    color: egui::Color32,
+) {
     let (response, painter) =
         ui.allocate_painter(egui::vec2(ui.available_width(), 32.0), egui::Sense::HOVER);
     let rect = response.rect;
     // Faint backdrop so the strip reads as a chart area against the panel.
-    painter.rect_filled(rect, egui::CornerRadius::ZERO, egui::Color32::from_black_alpha(48));
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::ZERO,
+        egui::Color32::from_black_alpha(48),
+    );
 
     if samples.len() < 2 {
         return;
@@ -1307,7 +1320,10 @@ fn draw_sparkline(ui: &mut egui::Ui, samples: &VecDeque<f32>, min_scale: f32, co
     let stroke = egui::Stroke::new(1.0, color);
     for index in 1..count {
         painter.line_segment(
-            [point_at(index - 1, samples[index - 1]), point_at(index, samples[index])],
+            [
+                point_at(index - 1, samples[index - 1]),
+                point_at(index, samples[index]),
+            ],
             stroke,
         );
     }
@@ -1459,12 +1475,7 @@ impl ApplicationHandler for DesktopMap {
                     // Insets are physical px, so they scale with density; re-send
                     // after each resize (the worker rebuilds the viewport with the
                     // stored insets, but the panel's physical width changes here).
-                    renderer.set_content_insets(
-                        0.0,
-                        0.0,
-                        HUD_PANEL_WIDTH_LOGICAL * density,
-                        0.0,
-                    );
+                    renderer.set_content_insets(0.0, 0.0, HUD_PANEL_WIDTH_LOGICAL * density, 0.0);
                 }
             }
             WindowEvent::RedrawRequested => {

@@ -322,11 +322,11 @@ impl PipelineTelemetry {
     /// Mark one item leaving the decode channel (queue-depth -1), saturating at 0
     /// so a stray decrement can never underflow the unsigned gauge.
     fn mark_decode_dequeued(&self) {
-        let _ = self.decode_queue.fetch_update(
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-            |current| Some(current.saturating_sub(1)),
-        );
+        let _ = self
+            .decode_queue
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(current.saturating_sub(1))
+            });
     }
 
     /// Record a stage transition; drops the oldest event past the ring cap.
@@ -914,9 +914,10 @@ enum RenderCommand {
 impl std::fmt::Debug for RenderCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RenderCommand::SurfaceCreated { window } => {
-                f.debug_struct("SurfaceCreated").field("window", window).finish()
-            }
+            RenderCommand::SurfaceCreated { window } => f
+                .debug_struct("SurfaceCreated")
+                .field("window", window)
+                .finish(),
             RenderCommand::SurfaceDestroyed => f.write_str("SurfaceDestroyed"),
             RenderCommand::Resize {
                 width_px,
@@ -928,9 +929,7 @@ impl std::fmt::Debug for RenderCommand {
                 .field("height_px", height_px)
                 .field("density", density)
                 .finish(),
-            RenderCommand::SetCamera(camera) => {
-                f.debug_tuple("SetCamera").field(camera).finish()
-            }
+            RenderCommand::SetCamera(camera) => f.debug_tuple("SetCamera").field(camera).finish(),
             RenderCommand::AddTileLayer {
                 id,
                 url_template,
@@ -943,9 +942,7 @@ impl std::fmt::Debug for RenderCommand {
                 .field("z_index", z_index)
                 .field("opacity", opacity)
                 .finish(),
-            RenderCommand::RemoveLayer(id) => {
-                f.debug_tuple("RemoveLayer").field(id).finish()
-            }
+            RenderCommand::RemoveLayer(id) => f.debug_tuple("RemoveLayer").field(id).finish(),
             RenderCommand::SetLayerVisible { id, visible } => f
                 .debug_struct("SetLayerVisible")
                 .field("id", id)
@@ -1779,8 +1776,13 @@ impl RendererWorker {
             })
             .unwrap_or((0.0, 0.0));
         if let Some(gpu) = self.gpu.as_mut()
-            && let Some(render_stats) =
-                gpu.render(visible_tiles.as_deref(), &stale_tiles, mode, bearing_rad, focal_ndc)
+            && let Some(render_stats) = gpu.render(
+                visible_tiles.as_deref(),
+                &stale_tiles,
+                mode,
+                bearing_rad,
+                focal_ndc,
+            )
         {
             stats = render_stats;
         }
@@ -1804,7 +1806,11 @@ impl RendererWorker {
         let frame_ms = previous_frame
             .map(|prev| frame_at.saturating_duration_since(prev).as_secs_f32() * 1000.0)
             .unwrap_or(0.0);
-        let fps = if frame_ms > 0.0 { 1000.0 / frame_ms } else { 0.0 };
+        let fps = if frame_ms > 0.0 {
+            1000.0 / frame_ms
+        } else {
+            0.0
+        };
         let (visible_tiles, drawn_tiles, missing_tiles) = render_counts;
         let (gpu_cache_bytes, gpu_cache_entries) = self
             .gpu
@@ -2060,7 +2066,10 @@ impl RendererWorker {
         (self.loaded_tiles.size_limit_bytes / per_tile).max(1)
     }
 
-    fn build_tile_request_plan(&mut self, visible_tiles: &[osm_renderer::VisibleTile]) -> TileLoadPlan {
+    fn build_tile_request_plan(
+        &mut self,
+        visible_tiles: &[osm_renderer::VisibleTile],
+    ) -> TileLoadPlan {
         // Cap the plan at 85% of cache capacity (floored at PLAN_TILE_FLOOR).
         // The headroom guarantees `enforce_cache_limits` always has an
         // unprotected (leftover) tile to evict, so the protected fallback in
@@ -2653,7 +2662,11 @@ fn tile_loader_loop(
     // GPU driver: `cpus - 2`, but never more than half the cores and at least one
     // worker. 1-core->1, 2-core->1, 4-core->2, 8-core->4.
     let decode_workers = std::thread::available_parallelism()
-        .map(|cpus| cpus.get().saturating_sub(2).clamp(1, (cpus.get() / 2).max(1)))
+        .map(|cpus| {
+            cpus.get()
+                .saturating_sub(2)
+                .clamp(1, (cpus.get() / 2).max(1))
+        })
         .unwrap_or(2);
     let (decode_tx, decode_rx) = mpsc::sync_channel::<FetchedTile>(DECODE_QUEUE_BOUND);
     let (decoded_tx, decoded_rx) = mpsc::channel::<DecodedTileResult>();
@@ -2789,7 +2802,12 @@ fn tile_loader_loop(
                 tile_requests_started += 1;
                 did_work = true;
                 // B1: fetch dispatched — no elapsed yet (latency 0).
-                pipeline.push_event(request_id, TilePipelineStage::Fetching, 0, request_generation);
+                pipeline.push_event(
+                    request_id,
+                    TilePipelineStage::Fetching,
+                    0,
+                    request_generation,
+                );
                 let abort_handle = in_flight_fetches.spawn_on(
                     async move {
                         let fetch_started = Instant::now();
@@ -2872,8 +2890,12 @@ fn tile_loader_loop(
         scheduler.rebuild_if_fragmented();
         // B1: publish the live per-stage counts for the HUD (cheap, once per
         // loop turn). `decode_queue` is maintained via inc/dec at the channel.
-        pipeline.queued.store(scheduler.queued_len(), Ordering::Relaxed);
-        pipeline.fetching.store(active_fetches.len(), Ordering::Relaxed);
+        pipeline
+            .queued
+            .store(scheduler.queued_len(), Ordering::Relaxed);
+        pipeline
+            .fetching
+            .store(active_fetches.len(), Ordering::Relaxed);
         let scheduler_stats = scheduler.drain_stats();
         if queued_pruned > 0
             || scheduler_stats.queued_stale_skipped > 0
@@ -3200,7 +3222,8 @@ impl GpuSurface {
         let vector_transform_buffer_capacity_bytes = device
             .limits()
             .min_uniform_buffer_offset_alignment
-            .max(TILE_TRANSFORM_SIZE as u32) as u64;
+            .max(TILE_TRANSFORM_SIZE as u32)
+            as u64;
         #[cfg(feature = "vector")]
         let vector_transform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("osm-map-renderer-vector-transform-buffer"),
@@ -3404,7 +3427,8 @@ impl GpuSurface {
                 usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            self.queue.write_buffer(&index_buffer, 0, &padded_index_bytes);
+            self.queue
+                .write_buffer(&index_buffer, 0, &padded_index_bytes);
             size_bytes += vertex_bytes.len() + padded_index_len;
             chunks.push(GpuMeshChunk {
                 vertex_buffer,
@@ -3499,52 +3523,25 @@ impl GpuSurface {
         match mode {
             // Raster path — unchanged textured-quad batching and pass.
             TileFormat::Raster => {
-        let mut batch_vertices = Vec::new();
-        let mut batch_draws = Vec::new();
-        let required_tile_count =
-            visible_tiles.map(|tiles| tiles.len() * 4).unwrap_or(0) + stale_tiles.len();
-        self.ensure_tile_vertex_buffer_capacity(
-            (required_tile_count * 6 * std::mem::size_of::<TexturedVertex>()) as u64,
-        );
+                let mut batch_vertices = Vec::new();
+                let mut batch_draws = Vec::new();
+                let required_tile_count =
+                    visible_tiles.map(|tiles| tiles.len() * 4).unwrap_or(0) + stale_tiles.len();
+                self.ensure_tile_vertex_buffer_capacity(
+                    (required_tile_count * 6 * std::mem::size_of::<TexturedVertex>()) as u64,
+                );
 
-        for stale_tile in stale_tiles {
-            let Some(tile_draw) = self.resolve_tile_draw(stale_tile.id) else {
-                continue;
-            };
-            let vertex_start =
-                batch_vertices.len() as u64 * std::mem::size_of::<TexturedVertex>() as u64;
-            let vertices = tile_vertices(
-                TileQuad {
-                    screen_x_px: stale_tile.screen_x_px,
-                    screen_y_px: stale_tile.screen_y_px,
-                    size_px: stale_tile.size_px,
-                    uv_left: tile_draw.uv_left,
-                    uv_right: tile_draw.uv_right,
-                    uv_top: tile_draw.uv_top,
-                    uv_bottom: tile_draw.uv_bottom,
-                },
-                self.config
-                    .as_ref()
-                    .expect("surface configuration should exist"),
-                rotation,
-            );
-            batch_vertices.extend_from_slice(&vertices);
-            batch_draws.push((vertex_start, tile_draw.bind_group));
-        }
-
-        if let Some(visible_tiles) = visible_tiles {
-            let mut missing_tiles = 0_usize;
-
-            for visible_tile in visible_tiles {
-                let has_direct_tile = self.uploaded_tiles.contains_key(&visible_tile.id);
-                if let Some(tile_draw) = self.resolve_tile_draw(visible_tile.id) {
+                for stale_tile in stale_tiles {
+                    let Some(tile_draw) = self.resolve_tile_draw(stale_tile.id) else {
+                        continue;
+                    };
                     let vertex_start =
                         batch_vertices.len() as u64 * std::mem::size_of::<TexturedVertex>() as u64;
                     let vertices = tile_vertices(
                         TileQuad {
-                            screen_x_px: visible_tile.screen_x_px,
-                            screen_y_px: visible_tile.screen_y_px,
-                            size_px: visible_tile.size_px,
+                            screen_x_px: stale_tile.screen_x_px,
+                            screen_y_px: stale_tile.screen_y_px,
+                            size_px: stale_tile.size_px,
                             uv_left: tile_draw.uv_left,
                             uv_right: tile_draw.uv_right,
                             uv_top: tile_draw.uv_top,
@@ -3557,76 +3554,106 @@ impl GpuSurface {
                     );
                     batch_vertices.extend_from_slice(&vertices);
                     batch_draws.push((vertex_start, tile_draw.bind_group));
-                    if has_direct_tile {
-                        stats.drawn_visible_tile_ids.push(visible_tile.id);
+                }
+
+                if let Some(visible_tiles) = visible_tiles {
+                    let mut missing_tiles = 0_usize;
+
+                    for visible_tile in visible_tiles {
+                        let has_direct_tile = self.uploaded_tiles.contains_key(&visible_tile.id);
+                        if let Some(tile_draw) = self.resolve_tile_draw(visible_tile.id) {
+                            let vertex_start = batch_vertices.len() as u64
+                                * std::mem::size_of::<TexturedVertex>() as u64;
+                            let vertices = tile_vertices(
+                                TileQuad {
+                                    screen_x_px: visible_tile.screen_x_px,
+                                    screen_y_px: visible_tile.screen_y_px,
+                                    size_px: visible_tile.size_px,
+                                    uv_left: tile_draw.uv_left,
+                                    uv_right: tile_draw.uv_right,
+                                    uv_top: tile_draw.uv_top,
+                                    uv_bottom: tile_draw.uv_bottom,
+                                },
+                                self.config
+                                    .as_ref()
+                                    .expect("surface configuration should exist"),
+                                rotation,
+                            );
+                            batch_vertices.extend_from_slice(&vertices);
+                            batch_draws.push((vertex_start, tile_draw.bind_group));
+                            if has_direct_tile {
+                                stats.drawn_visible_tile_ids.push(visible_tile.id);
+                            }
+                            continue;
+                        }
+
+                        let child_draws = self.resolve_child_tile_draws(visible_tile.id);
+                        if child_draws.is_empty() {
+                            missing_tiles += 1;
+                            continue;
+                        }
+
+                        let child_size_px = visible_tile.size_px * 0.5;
+                        for (quadrant_x, quadrant_y, tile_draw) in child_draws {
+                            let vertex_start = batch_vertices.len() as u64
+                                * std::mem::size_of::<TexturedVertex>() as u64;
+                            let vertices = tile_vertices(
+                                TileQuad {
+                                    screen_x_px: visible_tile.screen_x_px
+                                        + quadrant_x as f32 * child_size_px,
+                                    screen_y_px: visible_tile.screen_y_px
+                                        + quadrant_y as f32 * child_size_px,
+                                    size_px: child_size_px,
+                                    uv_left: tile_draw.uv_left,
+                                    uv_right: tile_draw.uv_right,
+                                    uv_top: tile_draw.uv_top,
+                                    uv_bottom: tile_draw.uv_bottom,
+                                },
+                                self.config
+                                    .as_ref()
+                                    .expect("surface configuration should exist"),
+                                rotation,
+                            );
+                            batch_vertices.extend_from_slice(&vertices);
+                            batch_draws.push((vertex_start, tile_draw.bind_group));
+                        }
                     }
-                    continue;
+
+                    stats.missing_tiles = missing_tiles;
                 }
 
-                let child_draws = self.resolve_child_tile_draws(visible_tile.id);
-                if child_draws.is_empty() {
-                    missing_tiles += 1;
-                    continue;
+                if !batch_vertices.is_empty() {
+                    stats.drawn_tiles = batch_draws.len();
+                    self.write_tile_vertices(&batch_vertices);
+                    let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("osm-map-renderer-tile-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                            depth_slice: None,
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    render_pass.set_pipeline(&self.quad_pipeline);
+
+                    for (vertex_start, bind_group) in batch_draws {
+                        let vertex_end =
+                            vertex_start + (6 * std::mem::size_of::<TexturedVertex>()) as u64;
+                        render_pass.set_bind_group(0, &bind_group, &[]);
+                        render_pass.set_vertex_buffer(
+                            0,
+                            self.tile_vertex_buffer.slice(vertex_start..vertex_end),
+                        );
+                        render_pass.draw(0..6, 0..1);
+                    }
                 }
-
-                let child_size_px = visible_tile.size_px * 0.5;
-                for (quadrant_x, quadrant_y, tile_draw) in child_draws {
-                    let vertex_start =
-                        batch_vertices.len() as u64 * std::mem::size_of::<TexturedVertex>() as u64;
-                    let vertices = tile_vertices(
-                        TileQuad {
-                            screen_x_px: visible_tile.screen_x_px
-                                + quadrant_x as f32 * child_size_px,
-                            screen_y_px: visible_tile.screen_y_px
-                                + quadrant_y as f32 * child_size_px,
-                            size_px: child_size_px,
-                            uv_left: tile_draw.uv_left,
-                            uv_right: tile_draw.uv_right,
-                            uv_top: tile_draw.uv_top,
-                            uv_bottom: tile_draw.uv_bottom,
-                        },
-                        self.config
-                            .as_ref()
-                            .expect("surface configuration should exist"),
-                        rotation,
-                    );
-                    batch_vertices.extend_from_slice(&vertices);
-                    batch_draws.push((vertex_start, tile_draw.bind_group));
-                }
-            }
-
-            stats.missing_tiles = missing_tiles;
-        }
-
-        if !batch_vertices.is_empty() {
-            stats.drawn_tiles = batch_draws.len();
-            self.write_tile_vertices(&batch_vertices);
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("osm-map-renderer-tile-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            render_pass.set_pipeline(&self.quad_pipeline);
-
-            for (vertex_start, bind_group) in batch_draws {
-                let vertex_end = vertex_start + (6 * std::mem::size_of::<TexturedVertex>()) as u64;
-                render_pass.set_bind_group(0, &bind_group, &[]);
-                render_pass
-                    .set_vertex_buffer(0, self.tile_vertex_buffer.slice(vertex_start..vertex_end));
-                render_pass.draw(0..6, 0..1);
-            }
-        }
             }
             // Vector path — tessellated geometry with per-tile transform uniforms.
             // No missing-tile/child fallback (MVP): a tile draws only once its
@@ -3670,7 +3697,13 @@ impl GpuSurface {
                     .texture
                     .create_view(&wgpu::TextureViewDescriptor::default())
             };
-            overlay.paint(&self.device, &self.queue, &mut encoder, &overlay_view, config);
+            overlay.paint(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &overlay_view,
+                config,
+            );
             self.overlay = Some(overlay);
         }
 
@@ -3741,7 +3774,11 @@ impl GpuSurface {
             (tile.id, transform, visible)
         };
         for stale_tile in stale_tiles {
-            if self.uploaded_vector_tiles.get_ref_touch(&stale_tile.id).is_some() {
+            if self
+                .uploaded_vector_tiles
+                .get_ref_touch(&stale_tile.id)
+                .is_some()
+            {
                 draws.push(push_tile(stale_tile, false));
             }
         }
@@ -4052,7 +4089,10 @@ fn tile_intersects_viewport(
     let corners = [
         (tile.screen_x_px, tile.screen_y_px),
         (tile.screen_x_px + tile.size_px, tile.screen_y_px),
-        (tile.screen_x_px + tile.size_px, tile.screen_y_px + tile.size_px),
+        (
+            tile.screen_x_px + tile.size_px,
+            tile.screen_y_px + tile.size_px,
+        ),
         (tile.screen_x_px, tile.screen_y_px + tile.size_px),
     ];
     let mut min_x = f32::INFINITY;

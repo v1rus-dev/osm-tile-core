@@ -350,7 +350,11 @@ fn convert_geometry(geometry: &geo_types::Geometry<i32>) -> Option<VectorGeometr
     match geometry {
         Geometry::Point(point) => Some(VectorGeometry::Points(vec![coord_to_point(&point.0)])),
         Geometry::MultiPoint(points) => Some(VectorGeometry::Points(
-            points.0.iter().map(|point| coord_to_point(&point.0)).collect(),
+            points
+                .0
+                .iter()
+                .map(|point| coord_to_point(&point.0))
+                .collect(),
         )),
         Geometry::LineString(line) => {
             Some(VectorGeometry::Lines(vec![line_string_to_points(line)]))

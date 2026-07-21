@@ -178,9 +178,10 @@ pub fn tessellate(tile: &osm_loader::content::VectorTile) -> TileMesh {
                         // Exterior + holes as closed rings; the fill tessellator
                         // resolves winding/holes across the whole path.
                         if polygon.exterior.len() >= 3 {
-                            let mut points = polygon.exterior.iter().map(|p| {
-                                point(p.x as f32 * inv_extent, p.y as f32 * inv_extent)
-                            });
+                            let mut points = polygon
+                                .exterior
+                                .iter()
+                                .map(|p| point(p.x as f32 * inv_extent, p.y as f32 * inv_extent));
                             let first = points.next().expect("exterior has >= 3 points");
                             builder.begin(first);
                             for next in points {
