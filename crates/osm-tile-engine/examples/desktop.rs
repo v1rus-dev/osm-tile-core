@@ -866,9 +866,13 @@ impl ScissorRect {
     }
 }
 
-// Demo marker "kind" tags, cycled across spawned markers so the per-layer
-// `MarkerFilter::ByKind` selector has distinct classes to filter on.
-const MARKER_KINDS: [&str; 3] = ["type-a", "type-b", "type-c"];
+// Cap on the number of independent marker groups the HUD exposes.
+const MARKER_GROUP_CAP: usize = 8;
+
+// Default fill colors cycled per group ordinal so freshly added groups read as
+// visually distinct out of the box.
+const MARKER_GROUP_COLORS: [[u8; 3]; 4] =
+    [[66, 133, 244], [219, 68, 55], [15, 157, 88], [244, 180, 0]];
 
 // Marker default-point size slider bounds (device px).
 const MARKER_SIZE_RANGE: std::ops::RangeInclusive<f32> = 4.0..=48.0;
@@ -887,47 +891,89 @@ enum MarkerDistribution {
     Clustered,
 }
 
-/// Per-layer filter choice exposed in the HUD: match everything, or only one
-/// `kind`. Maps to `MarkerFilter::All` / `MarkerFilter::ByKind`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum LayerFilterChoice {
-    All,
-    Kind(usize),
-}
-
-/// HUD-editable configuration for one `MarkerLayer`. Converted to a real
-/// `MarkerLayer` via [`MarkerLayerConfig::to_layer`] whenever a control changes.
+/// One independent, named batch of demo markers with its own spawn config,
+/// render layer, and live marker set. Groups are visually isolated: every marker
+/// in a group is tagged `kind = name` and the group's `MarkerLayer` filters
+/// `ByKind([name])`, so groups z-order, toggle, and fade independently (this is
+/// what now drives the AC-27 z-order and AC-28 ByKind-filter demonstrations,
+/// per-group).
 #[derive(Debug, Clone)]
-struct MarkerLayerConfig {
-    id: String,
+struct MarkerGroupConfig {
+    /// Auto-assigned ("group-1", "group-2", …). Doubles as the render `LayerId`
+    /// and the marker `kind` tag; not user-editable. Uniqueness is guaranteed by
+    /// the monotonic ordinal it is minted from.
+    name: String,
+    // --- spawn config ---
+    count: usize,
+    distribution: MarkerDistribution,
+    shape: MarkerShape,
+    // sRGB fill color for the color picker ([r, g, b]); alpha is fixed opaque.
+    color: [u8; 3],
+    size_px: f32,
+    stroke_px: f32,
+    min_zoom: u32,
+    max_zoom: u32,
+    // --- layer config ---
     visible: bool,
     opacity: f32,
     z_index: i32,
-    filter: LayerFilterChoice,
+    // --- runtime state ---
+    // The group's currently-live markers: the source of truth for its positions
+    // and ids. Operations on OTHER groups never recompute these against the
+    // current camera, so previously-spawned groups keep their world position and
+    // ids intact.
+    spawned: Vec<Marker>,
 }
 
-impl MarkerLayerConfig {
+impl MarkerGroupConfig {
+    // Sensible defaults for a freshly added group; `ordinal` drives the name, the
+    // z-index, and the cycled default color.
+    fn new(ordinal: usize) -> Self {
+        Self {
+            name: format!("group-{ordinal}"),
+            count: 100,
+            distribution: MarkerDistribution::Spread,
+            shape: MarkerShape::Circle,
+            color: MARKER_GROUP_COLORS[(ordinal - 1) % MARKER_GROUP_COLORS.len()],
+            size_px: 16.0,
+            stroke_px: 2.0,
+            min_zoom: 0,
+            max_zoom: MARKER_ZOOM_MAX,
+            visible: true,
+            opacity: 1.0,
+            z_index: ordinal as i32,
+            spawned: Vec::new(),
+        }
+    }
+
+    // Build this group's render layer. The id is the group name and the filter is
+    // `ByKind([name])`, so the layer renders exactly this group's markers (every
+    // one is tagged `kind = name`) — visually isolating and independently
+    // z-ordering the group.
     fn to_layer(&self) -> Option<MarkerLayer> {
-        let layer_id = match LayerId::new(self.id.clone()) {
+        let layer_id = match LayerId::new(self.name.clone()) {
             Ok(id) => id,
             Err(error) => {
-                log::warn!("invalid marker layer id {:?}: {error}", self.id);
+                log::warn!("invalid marker layer id {:?}: {error}", self.name);
                 return None;
-            }
-        };
-        let filter = match self.filter {
-            LayerFilterChoice::All => MarkerFilter::All,
-            LayerFilterChoice::Kind(index) => {
-                let kind = MARKER_KINDS.get(index).copied().unwrap_or(MARKER_KINDS[0]);
-                MarkerFilter::ByKind(BTreeSet::from([kind.to_owned()]))
             }
         };
         let mut layer = MarkerLayer::new(layer_id, self.z_index);
         layer.common.visible = self.visible;
         layer.common.opacity = self.opacity;
-        layer.filter = filter;
+        layer.filter = MarkerFilter::ByKind(BTreeSet::from([self.name.clone()]));
         Some(layer)
     }
+}
+
+/// A per-group button press, deferred out of the egui `iter_mut` loop so the
+/// group vec can be borrowed mutably for the widgets and then mutated by the
+/// action handlers afterwards.
+enum GroupAction {
+    Respawn(usize),
+    Spam(usize),
+    Clear(usize),
+    Remove(usize),
 }
 
 struct DesktopMap {
@@ -959,19 +1005,14 @@ struct DesktopMap {
     fps_history: VecDeque<f32>,
     frame_ms_history: VecDeque<f32>,
     // --- Marker-control UI state (the "Markers" HUD section) ---------------
-    marker_count: usize,
-    marker_distribution: MarkerDistribution,
-    marker_shape: MarkerShape,
-    // sRGB fill color for the color picker ([r, g, b]); alpha is fixed opaque.
-    marker_color: [u8; 3],
-    marker_size_px: f32,
-    marker_stroke_px: f32,
-    marker_min_zoom: u32,
-    marker_max_zoom: u32,
-    // Distinct `kind`s cycled across markers (1..=MARKER_KINDS.len()).
-    marker_kind_count: usize,
-    // Editable per-layer configs pushed via set_marker_layer on any change.
-    marker_layers: Vec<MarkerLayerConfig>,
+    // Independent named marker groups; each owns its spawn config, render layer,
+    // and live marker set.
+    marker_groups: Vec<MarkerGroupConfig>,
+    // Monotonic global marker-id allocator; every built marker consumes one and
+    // ids are never reused.
+    next_marker_id: u64,
+    // Monotonic ordinal for auto-naming new groups ("group-N").
+    next_group_ordinal: usize,
 }
 
 impl DesktopMap {
@@ -995,23 +1036,16 @@ impl DesktopMap {
             auto_pan: false,
             fps_history: VecDeque::with_capacity(HISTORY_CAP),
             frame_ms_history: VecDeque::with_capacity(HISTORY_CAP),
-            // Keep the MARKER_COUNT env hook as the initial count (0 = demo off).
-            marker_count: marker_demo_count().unwrap_or(0),
-            marker_distribution: MarkerDistribution::Spread,
-            marker_shape: MarkerShape::Circle,
-            marker_color: [66, 133, 244],
-            marker_size_px: 16.0,
-            marker_stroke_px: 2.0,
-            marker_min_zoom: 0,
-            marker_max_zoom: MARKER_ZOOM_MAX,
-            marker_kind_count: 1,
-            marker_layers: vec![MarkerLayerConfig {
-                id: "markers-1".to_owned(),
-                visible: true,
-                opacity: 1.0,
-                z_index: 0,
-                filter: LayerFilterChoice::All,
-            }],
+            // Start with a single group "group-1"; keep the MARKER_COUNT env hook
+            // as its initial count (0 = demo off).
+            marker_groups: {
+                let mut group = MarkerGroupConfig::new(1);
+                group.count = marker_demo_count().unwrap_or(0);
+                vec![group]
+            },
+            next_marker_id: 0,
+            // "group-1" consumed ordinal 1, so the next added group is "group-2".
+            next_group_ordinal: 2,
         }
     }
 
@@ -1210,202 +1244,200 @@ impl DesktopMap {
 
     // Interactive marker controls. Every control drives the public marker facade
     // (`upsert_markers` / `clear_markers` / `set_marker_layer`) — the same API a
-    // consumer uses. Style/zoom/kind edits take effect on the next Spawn/Respawn
-    // (deferred so dragging a slider doesn't churn the store); layer edits apply
-    // immediately.
+    // consumer uses. Markers are organized into independent named groups: each is
+    // its own batch with its own spawn config, render layer, and lifecycle. Spawn
+    // config / style / zoom edits take effect on the next Spawn/Respawn (deferred
+    // so dragging a slider doesn't churn the store); layer edits (visible / z /
+    // opacity) apply immediately.
     fn marker_section(&mut self, ui: &mut egui::Ui) {
         egui::CollapsingHeader::new("Markers")
             .default_open(false)
             .show(ui, |ui| {
-                // --- Count + spawn / clear ---------------------------------
-                ui.add(egui::Slider::new(&mut self.marker_count, 0..=10_000).text("count"));
+                // --- Global actions ----------------------------------------
+                let mut add_group = false;
+                let mut respawn_all = false;
+                let mut clear_all = false;
                 ui.horizontal(|ui| {
-                    if ui.button("Spawn / Respawn").clicked() {
-                        self.respawn_markers();
-                    }
-                    // "Clear" = clear the store and set the count to 0. A plain
-                    // empty upsert cannot remove markers, so this relies on the
-                    // `clear_markers` facade.
-                    if ui.button("Clear").clicked() {
-                        self.marker_count = 0;
-                        self.respawn_markers();
-                    }
+                    let at_cap = self.marker_groups.len() >= MARKER_GROUP_CAP;
+                    add_group = ui
+                        .add_enabled(!at_cap, egui::Button::new("+ Add group"))
+                        .clicked();
+                    respawn_all = ui.button("Respawn all").clicked();
+                    clear_all = ui.button("Clear all").clicked();
                 });
 
-                ui.separator();
-                // --- Distribution ------------------------------------------
-                ui.label("Distribution");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(
-                        &mut self.marker_distribution,
-                        MarkerDistribution::Spread,
-                        "Spread",
-                    );
-                    ui.selectable_value(
-                        &mut self.marker_distribution,
-                        MarkerDistribution::Clustered,
-                        "Clustered",
-                    );
-                });
+                // Per-group button presses, deferred so the mutable group-iter
+                // borrow below is released before the handlers mutate self.
+                let mut actions: Vec<GroupAction> = Vec::new();
+                // Any visible/z/opacity edit re-pushes the affected group's layer.
+                let mut layers_changed = false;
 
-                ui.separator();
-                // --- Default-point style (AC-7) ----------------------------
-                ui.label("Shape");
-                egui::ComboBox::from_id_salt("marker_shape")
-                    .selected_text(format!("{:?}", self.marker_shape))
-                    .show_ui(ui, |ui| {
-                        for shape in [
-                            MarkerShape::Circle,
-                            MarkerShape::Square,
-                            MarkerShape::Triangle,
-                            MarkerShape::Pin,
-                        ] {
+                for (index, group) in self.marker_groups.iter_mut().enumerate() {
+                    ui.group(|ui| {
+                        // --- Header: name + live count + remove ------------
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{} ({} live)", group.name, group.spawned.len()));
+                            if ui.button("✕").clicked() {
+                                actions.push(GroupAction::Remove(index));
+                            }
+                        });
+
+                        // --- Layer row (applies immediately) ---------------
+                        ui.horizontal(|ui| {
+                            layers_changed |=
+                                ui.checkbox(&mut group.visible, "visible").changed();
+                            layers_changed |= ui
+                                .add(egui::DragValue::new(&mut group.z_index).prefix("z "))
+                                .changed();
+                            layers_changed |= ui
+                                .add(egui::Slider::new(&mut group.opacity, 0.0..=1.0).text("opacity"))
+                                .changed();
+                        });
+
+                        // --- Count -----------------------------------------
+                        ui.add(egui::Slider::new(&mut group.count, 0..=10_000).text("count"));
+
+                        // --- Distribution ----------------------------------
+                        ui.horizontal(|ui| {
                             ui.selectable_value(
-                                &mut self.marker_shape,
-                                shape,
-                                format!("{shape:?}"),
+                                &mut group.distribution,
+                                MarkerDistribution::Spread,
+                                "Spread",
                             );
+                            ui.selectable_value(
+                                &mut group.distribution,
+                                MarkerDistribution::Clustered,
+                                "Clustered",
+                            );
+                        });
+
+                        // --- Default-point style (AC-7) --------------------
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt(format!("shape_{}_{index}", group.name))
+                                .selected_text(format!("{:?}", group.shape))
+                                .show_ui(ui, |ui| {
+                                    for shape in [
+                                        MarkerShape::Circle,
+                                        MarkerShape::Square,
+                                        MarkerShape::Triangle,
+                                        MarkerShape::Pin,
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut group.shape,
+                                            shape,
+                                            format!("{shape:?}"),
+                                        );
+                                    }
+                                });
+                            ui.label("color");
+                            ui.color_edit_button_srgb(&mut group.color);
+                        });
+                        ui.add(
+                            egui::Slider::new(&mut group.size_px, MARKER_SIZE_RANGE).text("size px"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut group.stroke_px, MARKER_STROKE_RANGE)
+                                .text("stroke px"),
+                        );
+
+                        // --- Per-marker zoom range (AC-5: shader zoom gating)
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut group.min_zoom, 0..=MARKER_ZOOM_MAX)
+                                    .text("min zoom"),
+                            )
+                            .changed()
+                            && group.min_zoom > group.max_zoom
+                        {
+                            group.max_zoom = group.min_zoom;
                         }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut group.max_zoom, 0..=MARKER_ZOOM_MAX)
+                                    .text("max zoom"),
+                            )
+                            .changed()
+                            && group.max_zoom < group.min_zoom
+                        {
+                            group.min_zoom = group.max_zoom;
+                        }
+
+                        // --- Lifecycle buttons -----------------------------
+                        ui.horizontal(|ui| {
+                            if ui.button("Spawn / Respawn").clicked() {
+                                actions.push(GroupAction::Respawn(index));
+                            }
+                            if ui.button(format!("Spam +{}", group.count)).clicked() {
+                                actions.push(GroupAction::Spam(index));
+                            }
+                            if ui.button("Clear").clicked() {
+                                actions.push(GroupAction::Clear(index));
+                            }
+                        });
                     });
-                ui.horizontal(|ui| {
-                    ui.label("Color");
-                    ui.color_edit_button_srgb(&mut self.marker_color);
-                });
-                ui.add(
-                    egui::Slider::new(&mut self.marker_size_px, MARKER_SIZE_RANGE).text("size px"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.marker_stroke_px, MARKER_STROKE_RANGE)
-                        .text("stroke px"),
-                );
-
-                ui.separator();
-                // --- Per-marker zoom range (AC-5: shader zoom gating) ------
-                ui.label("Per-marker zoom range");
-                if ui
-                    .add(
-                        egui::Slider::new(&mut self.marker_min_zoom, 0..=MARKER_ZOOM_MAX)
-                            .text("min zoom"),
-                    )
-                    .changed()
-                    && self.marker_min_zoom > self.marker_max_zoom
-                {
-                    self.marker_max_zoom = self.marker_min_zoom;
-                }
-                if ui
-                    .add(
-                        egui::Slider::new(&mut self.marker_max_zoom, 0..=MARKER_ZOOM_MAX)
-                            .text("max zoom"),
-                    )
-                    .changed()
-                    && self.marker_max_zoom < self.marker_min_zoom
-                {
-                    self.marker_min_zoom = self.marker_max_zoom;
                 }
 
-                ui.separator();
-                // --- Kinds (tagging for AC-28 filtering) -------------------
-                ui.add(
-                    egui::Slider::new(&mut self.marker_kind_count, 1..=MARKER_KINDS.len())
-                        .text("kinds"),
-                );
-                let kind_count = self.marker_kind_count.clamp(1, MARKER_KINDS.len());
-                ui.label(format!(
-                    "cycling: {}",
-                    MARKER_KINDS[..kind_count].join(", ")
-                ));
-                ui.label("(Respawn to apply style / zoom / kind changes)");
-
-                ui.separator();
-                // --- Layers (AC-27 z-order + AC-28 declarative filter) -----
-                self.marker_layers_ui(ui);
+                // Apply deferred edits now that the group-iter borrow is gone.
+                if layers_changed {
+                    self.sync_marker_layers();
+                }
+                if add_group {
+                    self.add_group();
+                }
+                if respawn_all {
+                    self.respawn_all_groups();
+                }
+                if clear_all {
+                    self.clear_all_groups();
+                }
+                // At most one button fires per frame, so there is never more than
+                // one action here — indices stay valid even for Remove.
+                for action in actions {
+                    match action {
+                        GroupAction::Respawn(index) => self.respawn_group(index),
+                        GroupAction::Spam(index) => self.spam_group(index),
+                        GroupAction::Clear(index) => self.clear_group(index),
+                        GroupAction::Remove(index) => self.remove_group(index),
+                    }
+                }
             });
     }
 
-    // Per-layer controls. Each configured `MarkerLayer` is a row; on any change
-    // (or an added layer) all layers are re-pushed via `set_marker_layer`.
-    fn marker_layers_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label("Layers");
-        let kind_count = self.marker_kind_count.clamp(1, MARKER_KINDS.len());
-        let mut changed = false;
-
-        for config in self.marker_layers.iter_mut() {
-            ui.group(|ui| {
-                ui.label(&config.id);
-                ui.horizontal(|ui| {
-                    changed |= ui.checkbox(&mut config.visible, "visible").changed();
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut config.z_index).prefix("z "))
-                        .changed();
-                });
-                changed |= ui
-                    .add(egui::Slider::new(&mut config.opacity, 0.0..=1.0).text("opacity"))
-                    .changed();
-                // Filter selector: All, or ByKind for one of the active kinds.
-                let mut selected = config.filter;
-                egui::ComboBox::from_id_salt(format!("filter_{}", config.id))
-                    .selected_text(filter_label(selected))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut selected, LayerFilterChoice::All, "All");
-                        for (index, kind) in MARKER_KINDS.iter().take(kind_count).enumerate() {
-                            ui.selectable_value(
-                                &mut selected,
-                                LayerFilterChoice::Kind(index),
-                                *kind,
-                            );
-                        }
-                    });
-                if selected != config.filter {
-                    config.filter = selected;
-                    changed = true;
-                }
-            });
-        }
-
-        if self.marker_layers.len() < 3 && ui.button("Add layer").clicked() {
-            let ordinal = self.marker_layers.len() + 1;
-            self.marker_layers.push(MarkerLayerConfig {
-                id: format!("markers-{ordinal}"),
-                visible: true,
-                opacity: 1.0,
-                z_index: ordinal as i32,
-                filter: LayerFilterChoice::All,
-            });
-            changed = true;
-        }
-
-        if changed {
-            self.sync_marker_layers();
-        }
-    }
-
-    // Build the current marker set from the HUD controls. Positions are placed
-    // relative to the camera center per the selected distribution; every marker
-    // carries the chosen default-point style, a cycled `kind` tag, and the zoom
-    // range.
-    fn build_markers(&self) -> Vec<Marker> {
-        let count = self.marker_count;
+    // Build a batch of `count` markers for group `group_index` at the CURRENT
+    // camera center. Fresh ids are allocated from `next_marker_id` (never reused),
+    // each marker is tagged `kind = group.name` and carries the group's
+    // default-point style and zoom range. Placement reuses the Spread/Clustered
+    // math; jitter is seeded from the marker's global id so a given marker always
+    // lands in the same spot regardless of which batch built it.
+    fn build_group_batch(&mut self, group_index: usize) -> Vec<Marker> {
+        // Copy the config out first: the immutable borrow of `self.marker_groups`
+        // must end before the loop mutates `self.next_marker_id`.
+        let group = &self.marker_groups[group_index];
+        let count = group.count;
         if count == 0 {
             return Vec::new();
         }
-        let kind_count = self.marker_kind_count.clamp(1, MARKER_KINDS.len());
-        let [r, g, b] = self.marker_color;
+        let kind = group.name.clone();
+        let distribution = group.distribution;
+        let [r, g, b] = group.color;
         let style = DefaultPointStyle {
-            shape: self.marker_shape,
+            shape: group.shape,
             color: RgbaColor([r, g, b, 255]),
-            size_px: self.marker_size_px,
-            stroke_width_px: self.marker_stroke_px,
+            size_px: group.size_px,
+            stroke_width_px: group.stroke_px,
             stroke_color: RgbaColor::WHITE,
         };
         // The zoom sliders keep min <= max, but clamp defensively so a bad pair
         // never makes Marker::new reject every marker.
-        let min_zoom = self.marker_min_zoom.min(self.marker_max_zoom);
-        let max_zoom = self.marker_max_zoom.max(self.marker_min_zoom);
+        let min_zoom = group.min_zoom.min(group.max_zoom);
+        let max_zoom = group.max_zoom.max(group.min_zoom);
+        let center_lat = self.center_lat;
+        let center_lon = self.center_lon;
 
         // Half-extent (deg) sized so a grid roughly fills the viewport at the
         // current zoom; the cluster uses a small fraction of it.
         let viewport_half_deg = (720.0 / 2_f64.powf(self.zoom)).clamp(0.01, 80.0);
-        let half_deg = match self.marker_distribution {
+        let half_deg = match distribution {
             MarkerDistribution::Spread => viewport_half_deg,
             MarkerDistribution::Clustered => viewport_half_deg * 0.05,
         };
@@ -1414,7 +1446,11 @@ impl DesktopMap {
         let rows = count.div_ceil(cols).max(1);
         let mut markers = Vec::with_capacity(count);
         for index in 0..count {
-            let (fx, fy) = match self.marker_distribution {
+            // Allocate a fresh global id for this marker; seed jitter from it so
+            // placement is deterministic per marker across batches.
+            let id = self.next_marker_id;
+            self.next_marker_id += 1;
+            let (fx, fy) = match distribution {
                 MarkerDistribution::Spread => {
                     let col = index % cols;
                     let row = index / cols;
@@ -1430,69 +1466,144 @@ impl DesktopMap {
                     };
                     // Jitter under half a grid cell so overlaps read as a scatter,
                     // not a rigid lattice.
-                    let jx = jitter(index as u64 * 2) / (2.0 * cols as f64);
-                    let jy = jitter(index as u64 * 2 + 1) / (2.0 * rows as f64);
+                    let jx = jitter(id * 2) / (2.0 * cols as f64);
+                    let jy = jitter(id * 2 + 1) / (2.0 * rows as f64);
                     (base_x + jx, base_y + jy)
                 }
-                MarkerDistribution::Clustered => (
-                    0.5 + jitter(index as u64 * 2) * 0.5,
-                    0.5 + jitter(index as u64 * 2 + 1) * 0.5,
-                ),
+                MarkerDistribution::Clustered => {
+                    (0.5 + jitter(id * 2) * 0.5, 0.5 + jitter(id * 2 + 1) * 0.5)
+                }
             };
-            let lon = (self.center_lon + (fx * 2.0 - 1.0) * half_deg).clamp(-180.0, 180.0);
-            let lat = (self.center_lat + (fy * 2.0 - 1.0) * half_deg)
+            let lon = (center_lon + (fx * 2.0 - 1.0) * half_deg).clamp(-180.0, 180.0);
+            let lat = (center_lat + (fy * 2.0 - 1.0) * half_deg)
                 .clamp(-MAX_MERCATOR_LAT, MAX_MERCATOR_LAT);
             let point = match GeoPoint::new(lat, lon) {
                 Ok(point) => point,
                 Err(error) => {
-                    log::warn!("skipping marker {index}: {error}");
+                    log::warn!("skipping marker {id}: {error}");
                     continue;
                 }
             };
             let options = MarkerOptions {
-                kind: MARKER_KINDS[index % kind_count].to_owned(),
+                kind: kind.clone(),
                 icon: MarkerIcon::Default(style),
                 min_zoom,
                 max_zoom,
                 ..MarkerOptions::default()
             };
-            match Marker::new(index as u64, point, options) {
+            match Marker::new(id, point, options) {
                 Ok(marker) => markers.push(marker),
-                Err(error) => log::warn!("skipping marker {index}: {error}"),
+                Err(error) => log::warn!("skipping marker {id}: {error}"),
             }
         }
         markers
     }
 
-    // Clear the store and upsert a freshly built set. Clearing first is required
-    // because `upsert_markers` only inserts/replaces — without it, lowering the
-    // count would leave the removed ids on screen.
-    fn respawn_markers(&self) {
+    // Clear the store and re-upsert every group's live markers. Required for any
+    // operation that removes or shrinks the set: `upsert_markers` only
+    // inserts/replaces and can never shrink, so stale ids would linger unless we
+    // clear first (the same reason the old single-group respawn cleared first).
+    fn rebuild_all_markers(&self) {
         let Some(renderer) = self.renderer.as_ref() else {
             return;
         };
-        let markers = self.build_markers();
-        log::info!(
-            "respawning {} markers ({:?}, {} kind(s))",
-            markers.len(),
-            self.marker_distribution,
-            self.marker_kind_count.clamp(1, MARKER_KINDS.len())
-        );
         renderer.clear_markers();
-        renderer.upsert_markers(markers);
+        let all: Vec<Marker> = self
+            .marker_groups
+            .iter()
+            .flat_map(|group| group.spawned.iter().cloned())
+            .collect();
+        renderer.upsert_markers(all);
     }
 
-    // Push every configured marker layer to the renderer. `set_marker_layer` is
+    // Push every group's marker layer to the renderer. `set_marker_layer` is
     // add-or-replace (matched by LayerId), so re-sending is idempotent.
     fn sync_marker_layers(&self) {
         let Some(renderer) = self.renderer.as_ref() else {
             return;
         };
-        for config in &self.marker_layers {
-            if let Some(layer) = config.to_layer() {
+        for group in &self.marker_groups {
+            if let Some(layer) = group.to_layer() {
                 renderer.set_marker_layer(layer);
             }
         }
+    }
+
+    // Spawn / respawn one group: a fresh batch at the current camera replaces its
+    // live set. Respawn may shrink, so the store must be rebuilt (clear + upsert).
+    fn respawn_group(&mut self, group_index: usize) {
+        let batch = self.build_group_batch(group_index);
+        log::info!(
+            "respawning group {:?}: {} marker(s) ({:?})",
+            self.marker_groups[group_index].name,
+            batch.len(),
+            self.marker_groups[group_index].distribution
+        );
+        self.marker_groups[group_index].spawned = batch;
+        self.sync_marker_layers();
+        self.rebuild_all_markers();
+    }
+
+    // Spam: append another batch of `count` markers at the current camera with
+    // fresh ids. Pure add (no clear), so repeated clicks accumulate cheaply.
+    fn spam_group(&mut self, group_index: usize) {
+        let batch = self.build_group_batch(group_index);
+        if batch.is_empty() {
+            return;
+        }
+        log::info!(
+            "spamming group {:?}: +{} marker(s)",
+            self.marker_groups[group_index].name,
+            batch.len()
+        );
+        if let Some(renderer) = self.renderer.as_ref() {
+            renderer.upsert_markers(batch.clone());
+        }
+        self.marker_groups[group_index].spawned.extend(batch);
+    }
+
+    // Clear one group's markers but keep its row and layer so it can be respawned.
+    fn clear_group(&mut self, group_index: usize) {
+        self.marker_groups[group_index].spawned.clear();
+        self.rebuild_all_markers();
+    }
+
+    // Remove a group entirely. Its layer lingers in the renderer (the facade has
+    // no remove-layer), but it now matches no markers so it renders nothing —
+    // acceptable for this debug tool.
+    fn remove_group(&mut self, group_index: usize) {
+        self.marker_groups.remove(group_index);
+        self.rebuild_all_markers();
+    }
+
+    // Rebuild every group's batch at the current camera and re-sync layers.
+    fn respawn_all_groups(&mut self) {
+        for index in 0..self.marker_groups.len() {
+            let batch = self.build_group_batch(index);
+            self.marker_groups[index].spawned = batch;
+        }
+        log::info!("respawning all {} group(s)", self.marker_groups.len());
+        self.sync_marker_layers();
+        self.rebuild_all_markers();
+    }
+
+    // Clear every group's markers (keeps the group rows and their layers).
+    fn clear_all_groups(&mut self) {
+        for group in &mut self.marker_groups {
+            group.spawned.clear();
+        }
+        if let Some(renderer) = self.renderer.as_ref() {
+            renderer.clear_markers();
+        }
+    }
+
+    // Add a new group with an auto name from `next_group_ordinal` and register
+    // its (empty) layer so it is immediately controllable.
+    fn add_group(&mut self) {
+        let ordinal = self.next_group_ordinal;
+        self.next_group_ordinal += 1;
+        self.marker_groups.push(MarkerGroupConfig::new(ordinal));
+        self.sync_marker_layers();
     }
 
     fn navigation_section(&mut self, ui: &mut egui::Ui) {
@@ -1752,19 +1863,6 @@ fn jitter(seed: u64) -> f64 {
     ((z >> 32) as f64 / (u32::MAX as f64 + 1.0)) * 2.0 - 1.0
 }
 
-// Human-readable label for a layer's filter choice (combo box + summary).
-fn filter_label(choice: LayerFilterChoice) -> String {
-    match choice {
-        LayerFilterChoice::All => "All".to_owned(),
-        LayerFilterChoice::Kind(index) => {
-            format!(
-                "ByKind: {}",
-                MARKER_KINDS.get(index).copied().unwrap_or("?")
-            )
-        }
-    }
-}
-
 fn lat_to_world_y(lat: f64, zoom: f64) -> f64 {
     let lat = lat.clamp(-MAX_MERCATOR_LAT, MAX_MERCATOR_LAT);
     let lat_rad = lat.to_radians();
@@ -1870,13 +1968,13 @@ impl ApplicationHandler for DesktopMap {
         self.egui_paint_tx = Some(paint_tx);
         self.send_camera();
 
-        // Seed the marker layer(s) so the "Markers" HUD section controls a live
-        // layer stack from the start, then spawn the initial set if `MARKER_COUNT`
+        // Seed each group's layer so the "Markers" HUD section controls a live
+        // layer stack from the start, then spawn the initial group if `MARKER_COUNT`
         // requested one. Everything goes through the public marker facade — the
         // same path a consumer would use. Interactive control is in the HUD.
         self.sync_marker_layers();
-        if self.marker_count > 0 {
-            self.respawn_markers();
+        if self.marker_groups.first().is_some_and(|group| group.count > 0) {
+            self.respawn_group(0);
         }
     }
 
