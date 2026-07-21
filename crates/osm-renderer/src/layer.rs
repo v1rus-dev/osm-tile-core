@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use crate::{ClusterOptions, MarkerFilter, RenderError};
+use crate::{ClusterOptions, ClusterStyle, MarkerFilter, RenderError};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LayerId(String);
@@ -79,6 +79,8 @@ pub struct MarkerLayer {
     pub filter: MarkerFilter,
     /// Per-layer clustering config; `None` disables clustering for this layer.
     pub cluster: Option<ClusterOptions>,
+    /// Appearance of cluster representatives; consumed only when `cluster.is_some()`.
+    pub cluster_style: ClusterStyle,
 }
 
 impl MarkerLayer {
@@ -89,7 +91,24 @@ impl MarkerLayer {
             max_zoom: 30,
             filter: MarkerFilter::All,
             cluster: None,
+            cluster_style: ClusterStyle::default(),
         }
+    }
+
+    /// Whether this layer produces clusters at `snapped_zoom`: it has clustering
+    /// configured (`cluster.is_some()`), is contributing (visible AND `snapped_zoom`
+    /// inside the layer's own `[min_zoom, max_zoom]`), and the snapped zoom is at or
+    /// below the cluster's `max_zoom`. The single source of truth for the
+    /// "layer clusters at this zoom" predicate, shared by the marker pipeline's
+    /// per-layer gate and the engine's rebuild-trigger check. Deliberately does NOT
+    /// evaluate `filter` (a per-marker concern), matching both call sites.
+    pub fn clusters_at(&self, snapped_zoom: u32) -> bool {
+        self.cluster.is_some_and(|opts| {
+            self.common.visible
+                && self.min_zoom <= snapped_zoom
+                && snapped_zoom <= self.max_zoom
+                && snapped_zoom <= opts.max_zoom
+        })
     }
 }
 
@@ -317,6 +336,31 @@ mod tests {
         assert_eq!(layer.clone(), layer);
 
         let map_layer = MapLayer::Marker(layer);
+        assert_eq!(map_layer.clone(), map_layer);
+    }
+
+    #[test]
+    fn marker_layer_without_cluster_still_carries_ignored_cluster_style() {
+        // cluster: None ⇒ cluster_style is present but unused (behavioural wiring is T-6).
+        let layer = MarkerLayer::new(id("markers"), 0);
+        assert!(layer.cluster.is_none());
+        assert_eq!(layer.cluster_style, ClusterStyle::default());
+
+        // Custom appearance survives clone + eq even with clustering disabled.
+        let styled = MarkerLayer {
+            cluster_style: ClusterStyle {
+                size_buckets: vec![crate::ClusterSizeBucket {
+                    min_count: 10,
+                    size_px: 48.0,
+                }],
+                ..ClusterStyle::default()
+            },
+            ..MarkerLayer::new(id("styled"), 0)
+        };
+        assert_eq!(styled.clone(), styled);
+        assert_ne!(styled.cluster_style, ClusterStyle::default());
+
+        let map_layer = MapLayer::Marker(styled);
         assert_eq!(map_layer.clone(), map_layer);
     }
 

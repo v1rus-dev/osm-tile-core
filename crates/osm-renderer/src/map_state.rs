@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
+use crate::clustering::{self, ClusterParams, ClusterPoint};
 use crate::{
-    MapProjection, Marker, MarkerCluster, MarkerId, MarkerRenderItem, TileError, Viewport,
+    ClusterAlgorithm, MapProjection, Marker, MarkerCluster, MarkerId, MarkerRenderItem, TileError,
+    Viewport,
 };
 use osm_core::validate_zoom_level;
 
@@ -167,43 +169,79 @@ fn cluster_markers(
     validate_zoom(zoom)?;
     validate_cluster_radius(radius_px)?;
 
-    let mut cells = HashMap::<(i64, i64), Vec<Marker>>::new();
-
+    // Project each marker to world pixels at the target zoom (same projection the
+    // old grid code used) and build the grouping input. `clusterable` honours both
+    // the per-marker opt-out and the pinned exemption (AC-17 clause a): a pinned or
+    // opted-out marker is never absorbed into a cluster. Selection is native-only —
+    // `MapState` has no selection concept — so it is intentionally absent here.
+    let mut by_id = HashMap::<MarkerId, Marker>::with_capacity(markers.len());
+    let mut points = Vec::with_capacity(markers.len());
     for marker in markers {
-        let (world_x, world_y) =
-            MapProjection::WebMercator.project_to_world_pixels(marker.point(), zoom)?;
-        let cell = (
-            (world_x / radius_px).floor() as i64,
-            (world_y / radius_px).floor() as i64,
-        );
-
-        cells.entry(cell).or_default().push(marker);
+        let world_px = MapProjection::WebMercator.project_to_world_pixels(marker.point(), zoom)?;
+        points.push(ClusterPoint {
+            id: marker.id,
+            world_px,
+            // `MapState` has no selection concept — pass `false`.
+            clusterable: marker.is_clusterable(false),
+        });
+        by_id.insert(marker.id, marker);
     }
 
-    let mut cells = cells.into_iter().collect::<Vec<_>>();
-    cells.sort_by_key(|(_, markers)| markers.iter().map(|marker| marker.id).min().unwrap_or(0));
+    // Mobile stays on `Grid` (NOT the `Radial` default): it preserves the frozen
+    // grid output and keeps every group inside a single world-pixel cell, so the
+    // `cluster:{zoom}:{cell_x}:{cell_y}` id below is well-defined. `min_points: 2`
+    // reproduces the old "cell of one → individual marker" rule. `cluster` returns
+    // groups sorted by min member id with members sorted by id — matching the old
+    // cell ordering (cells sorted by min marker id, members sorted by id).
+    let groups = clustering::cluster(
+        &points,
+        &ClusterParams {
+            radius_px,
+            min_points: 2,
+            algorithm: ClusterAlgorithm::Grid,
+        },
+    );
 
-    let mut items = Vec::with_capacity(cells.len());
+    let mut items = Vec::with_capacity(groups.len());
 
-    for ((cell_x, cell_y), mut markers) in cells {
-        markers.sort_by_key(|marker| marker.id);
-
-        if markers.len() == 1 {
-            items.push(MarkerRenderItem::Marker(markers.remove(0)));
+    for group in groups {
+        if group.member_ids.len() == 1 {
+            let marker = by_id
+                .remove(&group.member_ids[0])
+                .expect("group member id originates from the input markers");
+            items.push(MarkerRenderItem::Marker(marker));
             continue;
         }
 
-        let count = markers.len();
-        let marker_ids = markers.iter().map(|marker| marker.id).collect::<Vec<_>>();
-        let lat = markers.iter().map(|marker| marker.lat).sum::<f64>() / count as f64;
-        let lon = markers.iter().map(|marker| marker.lon).sum::<f64>() / count as f64;
+        let count = group.member_ids.len();
+        let members = group
+            .member_ids
+            .iter()
+            .map(|id| {
+                by_id
+                    .get(id)
+                    .expect("group member id originates from the input markers")
+            })
+            .collect::<Vec<_>>();
+
+        let lat = members.iter().map(|marker| marker.lat).sum::<f64>() / count as f64;
+        let lon = members.iter().map(|marker| marker.lon).sum::<f64>() / count as f64;
+
+        // Re-derive the cell from the min-id member's projection to reconstruct the
+        // frozen id. Under `Grid` every member shares one cell, so any member gives
+        // the same cell; the min-id member (member_ids are sorted ascending) is used
+        // for determinism.
+        let (world_x, world_y) =
+            MapProjection::WebMercator.project_to_world_pixels(members[0].point(), zoom)?;
+        let cell_x = (world_x / radius_px).floor() as i64;
+        let cell_y = (world_y / radius_px).floor() as i64;
 
         items.push(MarkerRenderItem::Cluster(MarkerCluster {
             id: format!("cluster:{zoom}:{cell_x}:{cell_y}"),
             lat,
             lon,
             count,
-            marker_ids,
+            marker_ids: group.member_ids,
         }));
     }
 
@@ -363,6 +401,124 @@ mod tests {
 
         assert!(visible_ids.contains(&3));
         assert!(!visible_ids.contains(&4));
+    }
+
+    fn marker_flags(id: MarkerId, lat: f64, lon: f64, pinned: bool, clusterable: bool) -> Marker {
+        Marker::new(
+            id,
+            crate::GeoPoint::new(lat, lon).unwrap(),
+            crate::MarkerOptions {
+                kind: "poi".to_owned(),
+                min_zoom: 0,
+                max_zoom: 18,
+                pinned,
+                clusterable,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn pinned_marker_is_not_absorbed_into_cluster() {
+        // Three markers in the same radius: 1 and 2 cluster; 3 is pinned, so it is
+        // excluded from clustering and returned as its own marker (was absorbed
+        // before this refactor — disclosed intentional AC-17 delta).
+        let mut state = MapState::new();
+        state.set_viewport(minsk_viewport(14)).unwrap();
+        state.set_cluster_radius_px(128.0).unwrap();
+        state
+            .replace_markers(vec![
+                marker_flags(1, 53.9000, 27.5600, false, true),
+                marker_flags(2, 53.9001, 27.5601, false, true),
+                marker_flags(3, 53.9002, 27.5602, true, true),
+            ])
+            .unwrap();
+
+        let items = state.clustered_markers().unwrap();
+
+        assert!(items.iter().any(|item| matches!(
+            item,
+            MarkerRenderItem::Cluster(cluster)
+                if cluster.count == 2 && cluster.marker_ids == vec![1, 2]
+        )));
+        assert!(items.iter().any(|item| matches!(
+            item,
+            MarkerRenderItem::Marker(marker) if marker.id == 3
+        )));
+        assert!(!items.iter().any(|item| matches!(
+            item,
+            MarkerRenderItem::Cluster(cluster) if cluster.marker_ids.contains(&3)
+        )));
+    }
+
+    #[test]
+    fn non_clusterable_marker_is_not_absorbed_into_cluster() {
+        // Same as above but marker 3 opts out via `clusterable = false`.
+        let mut state = MapState::new();
+        state.set_viewport(minsk_viewport(14)).unwrap();
+        state.set_cluster_radius_px(128.0).unwrap();
+        state
+            .replace_markers(vec![
+                marker_flags(1, 53.9000, 27.5600, false, true),
+                marker_flags(2, 53.9001, 27.5601, false, true),
+                marker_flags(3, 53.9002, 27.5602, false, false),
+            ])
+            .unwrap();
+
+        let items = state.clustered_markers().unwrap();
+
+        assert!(items.iter().any(|item| matches!(
+            item,
+            MarkerRenderItem::Cluster(cluster)
+                if cluster.count == 2 && cluster.marker_ids == vec![1, 2]
+        )));
+        assert!(items.iter().any(|item| matches!(
+            item,
+            MarkerRenderItem::Marker(marker) if marker.id == 3
+        )));
+        assert!(!items.iter().any(|item| matches!(
+            item,
+            MarkerRenderItem::Cluster(cluster) if cluster.marker_ids.contains(&3)
+        )));
+    }
+
+    #[test]
+    fn cluster_id_preserves_frozen_format() {
+        // Guards the `cluster:{zoom}:{cell_x}:{cell_y}` id regression. The expected
+        // cell is derived through the same public projection the impl uses, so the
+        // assertion pins the format template + cell-derivation, not a magic string.
+        let zoom = 14;
+        let radius_px = 128.0;
+        let mut state = MapState::new();
+        state.set_viewport(minsk_viewport(zoom)).unwrap();
+        state.set_cluster_radius_px(radius_px).unwrap();
+        state
+            .replace_markers(vec![
+                marker(1, 53.9000, 27.5600, 0, 18),
+                marker(2, 53.9001, 27.5601, 0, 18),
+            ])
+            .unwrap();
+
+        let items = state.clustered_markers().unwrap();
+
+        let cluster = items
+            .iter()
+            .find_map(|item| match item {
+                MarkerRenderItem::Cluster(cluster) => Some(cluster),
+                _ => None,
+            })
+            .expect("markers 1 and 2 form a cluster at this zoom/radius");
+
+        // Min-id member (id 1) is the cell anchor, matching the impl.
+        let (world_x, world_y) = MapProjection::WebMercator
+            .project_to_world_pixels(crate::GeoPoint::new(53.9000, 27.5600).unwrap(), zoom)
+            .unwrap();
+        let cell_x = (world_x / radius_px).floor() as i64;
+        let cell_y = (world_y / radius_px).floor() as i64;
+
+        assert_eq!(cluster.id, format!("cluster:{zoom}:{cell_x}:{cell_y}"));
+        assert_eq!(cluster.marker_ids, vec![1, 2]);
     }
 
     #[test]

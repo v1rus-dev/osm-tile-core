@@ -87,6 +87,20 @@ impl MarkerStore {
         }
     }
 
+    /// Flip a marker's `clusterable` flag at runtime. Returns true if the marker existed
+    /// and the value changed (bumping generation); false otherwise.
+    pub fn set_clusterable(&mut self, id: MarkerId, clusterable: bool) -> bool {
+        let Some(marker) = self.markers.get_mut(&id) else {
+            return false;
+        };
+        if marker.options.clusterable == clusterable {
+            return false;
+        }
+        marker.options.clusterable = clusterable;
+        self.generation += 1;
+        true
+    }
+
     /// Whether the given id is currently selected.
     pub fn is_selected(&self, id: MarkerId) -> bool {
         self.selected.contains(&id)
@@ -175,7 +189,13 @@ impl StackingEntry {
 ///    screen paint in front. `total_cmp` gives a total order over `f64`,
 ///    keeping the sort deterministic even for non-finite/degenerate latitudes.
 /// 4. `MarkerId` ascending — the stable final tiebreak.
-fn stacking_cmp(left: &StackingEntry, right: &StackingEntry) -> Ordering {
+///
+/// Public so callers holding `(StackingEntry, T)` pairs (e.g. the GPU pipeline's
+/// `(StackingEntry, MarkerInstance)` pairs and the hit-test's
+/// `(StackingEntry, MarkerFootprint)` pairs) can sort by the AC-29 key directly
+/// without round-tripping through [`stacking_order`] — some of those `T` payloads
+/// (a cluster representative) have no backing store `Marker` to re-look-up.
+pub fn stacking_cmp(left: &StackingEntry, right: &StackingEntry) -> Ordering {
     left.z_index
         .cmp(&right.z_index)
         .then_with(|| left.on_top.cmp(&right.on_top))
@@ -336,6 +356,32 @@ mod tests {
         store.clear();
         let before = store.generation();
         store.clear(); // already empty
+        assert_eq!(store.generation(), before);
+    }
+
+    #[test]
+    fn set_clusterable_toggles_flag_and_bumps_on_change() {
+        let mut store = MarkerStore::new();
+        store.upsert(marker(1, "a"));
+        assert!(store.get(1).unwrap().options.clusterable); // default true
+        let before = store.generation();
+
+        // Real change: flip to false, returns true and bumps.
+        assert!(store.set_clusterable(1, false));
+        assert!(!store.get(1).unwrap().options.clusterable);
+        assert_eq!(store.generation(), before + 1);
+    }
+
+    #[test]
+    fn set_clusterable_no_op_does_not_bump() {
+        let mut store = MarkerStore::new();
+        store.upsert(marker(1, "a")); // clusterable defaults to true
+        let before = store.generation();
+
+        // Same value → no change, no bump, returns false.
+        assert!(!store.set_clusterable(1, true));
+        // Missing id → no change, no bump, returns false.
+        assert!(!store.set_clusterable(99, false));
         assert_eq!(store.generation(), before);
     }
 

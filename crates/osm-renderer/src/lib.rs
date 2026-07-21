@@ -1,4 +1,5 @@
 pub mod camera;
+pub mod clustering;
 pub mod error;
 pub mod hit_test;
 pub mod layer;
@@ -12,12 +13,13 @@ pub mod tile_plan;
 pub use camera::{
     MapCamera, RenderViewport, VisibleTile, position_tile, project_geo_to_screen, visible_tiles,
 };
+pub use clustering::{ClusterGroup, ClusterParams, ClusterPoint, cluster};
 pub use error::RenderError;
 pub use hit_test::{HitCandidate, HitTarget, MarkerFootprint, hit_test};
 pub use layer::{LayerCommon, LayerId, LayerStack, MapLayer, MarkerLayer, TileLayer, VectorLayer};
 pub use map_state::MapState;
 pub use marker::{Marker, MarkerCluster, MarkerId, MarkerOptions, MarkerRenderItem};
-pub use marker_store::{MarkerStore, StackingEntry, stacking_order};
+pub use marker_store::{MarkerStore, StackingEntry, stacking_cmp, stacking_order};
 pub use marker_style::{
     Anchor, AnchorPoint, ClusterAlgorithm, ClusterOptions, ClusterSizeBucket, ClusterStyle,
     DefaultPointStyle, Easing, FontWeight, IconId, IconSource, LabelPlacement, LabelPosition,

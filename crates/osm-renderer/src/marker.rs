@@ -21,6 +21,11 @@ pub struct MarkerOptions {
     pub label: Option<MarkerLabel>,
     /// Whether the marker is pinned (drawn on top, exempt from clustering).
     pub pinned: bool,
+    /// Whether the marker may be absorbed into a cluster. Distinct from
+    /// `pinned`: this is a pure clustering opt-out and does not affect
+    /// draw-on-top or visibility. `false` keeps the marker rendered
+    /// individually regardless of clustering.
+    pub clusterable: bool,
     /// First zoom level at which the marker is visible.
     pub min_zoom: u32,
     /// Last zoom level at which the marker is visible.
@@ -39,6 +44,7 @@ impl Default for MarkerOptions {
             icon: MarkerIcon::default(),
             label: None,
             pinned: false,
+            clusterable: true,
             min_zoom: 0,
             max_zoom: TileId::MAX_ZOOM,
             screen_rotation: 0.0,
@@ -71,6 +77,7 @@ impl MarkerOptions {
             icon,
             label,
             pinned,
+            clusterable,
             min_zoom,
             max_zoom,
             screen_rotation,
@@ -88,6 +95,7 @@ impl MarkerOptions {
             icon,
             label,
             pinned,
+            clusterable,
             min_zoom,
             max_zoom,
             screen_rotation,
@@ -151,6 +159,15 @@ impl Marker {
     pub fn is_visible_at_zoom(&self, zoom: u32) -> bool {
         self.options.min_zoom <= zoom && zoom <= self.options.max_zoom
     }
+
+    /// Whether this marker may be absorbed into a cluster: it opted in
+    /// (`clusterable`), is not `pinned`, and is not currently `selected`. The
+    /// single clustering-eligibility policy, shared by the GPU pipeline (which
+    /// passes the store's selection state) and `MapState` clustering (which has no
+    /// selection concept and passes `false`).
+    pub fn is_clusterable(&self, selected: bool) -> bool {
+        self.options.clusterable && !self.options.pinned && !selected
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -200,6 +217,11 @@ mod tests {
         assert_eq!(marker.point(), GeoPoint::new(53.9023, 27.5619).unwrap());
         assert!(marker.is_visible_at_zoom(12));
         assert!(!marker.is_visible_at_zoom(9));
+    }
+
+    #[test]
+    fn default_marker_options_are_clusterable() {
+        assert!(MarkerOptions::default().clusterable);
     }
 
     #[test]

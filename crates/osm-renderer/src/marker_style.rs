@@ -437,6 +437,8 @@ pub struct ClusterOptions {
     pub max_zoom: u32,
     /// Minimum members for a cluster to form; must be at least 2.
     pub min_points: usize,
+    /// Grouping algorithm to use (AC-15). A closed enum — always valid.
+    pub algorithm: ClusterAlgorithm,
 }
 
 impl Default for ClusterOptions {
@@ -445,6 +447,7 @@ impl Default for ClusterOptions {
             radius_px: 60.0,
             max_zoom: 16,
             min_points: 2,
+            algorithm: ClusterAlgorithm::default(),
         }
     }
 }
@@ -466,15 +469,16 @@ impl ClusterOptions {
     }
 }
 
-/// Clustering algorithm selector (AC-15). Only `Grid` is implemented and exposed
-/// in Phase 0 — no dead public variant.
+/// Clustering algorithm selector (AC-15). `Radial` is the default; `Grid` stays
+/// selectable (mobile parity).
 ///
-/// `#[non_exhaustive]`: a smart/tree-based algorithm may be added in Phase 2
-/// without breaking downstream `match`.
+/// `#[non_exhaustive]`: a smart/tree-based algorithm may be added later without
+/// breaking downstream `match`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum ClusterAlgorithm {
     #[default]
+    Radial,
     Grid,
 }
 
@@ -842,8 +846,16 @@ mod tests {
     }
 
     #[test]
-    fn cluster_algorithm_default_is_grid() {
-        assert_eq!(ClusterAlgorithm::default(), ClusterAlgorithm::Grid);
+    fn cluster_algorithm_default_is_radial() {
+        assert_eq!(ClusterAlgorithm::default(), ClusterAlgorithm::Radial);
+    }
+
+    #[test]
+    fn cluster_options_default_algorithm_is_radial() {
+        assert_eq!(
+            ClusterOptions::default().algorithm,
+            ClusterAlgorithm::Radial
+        );
     }
 
     #[test]
