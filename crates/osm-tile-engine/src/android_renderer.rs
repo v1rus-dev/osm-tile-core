@@ -855,6 +855,14 @@ impl AndroidMapRenderer {
     pub fn set_marker_selected(&self, id: MarkerId, selected: bool) {
         self.send(RenderCommand::Select { id, selected });
     }
+
+    /// Remove all markers from the shared marker store. Needed because
+    /// `upsert_markers` only inserts/replaces and can never shrink the set — a
+    /// caller respawning a smaller set (or clearing entirely) must clear first,
+    /// otherwise stale markers linger. Thin wrapper over `MarkerStore::clear`.
+    pub fn clear_markers(&self) {
+        self.send(RenderCommand::ClearMarkers);
+    }
 }
 
 impl Drop for AndroidMapRenderer {
@@ -947,6 +955,8 @@ enum RenderCommand {
         id: MarkerId,
         selected: bool,
     },
+    #[cfg(feature = "marker-render")]
+    ClearMarkers,
     Shutdown,
 }
 
@@ -1055,6 +1065,8 @@ impl std::fmt::Debug for RenderCommand {
                 .field("id", id)
                 .field("selected", selected)
                 .finish(),
+            #[cfg(feature = "marker-render")]
+            RenderCommand::ClearMarkers => f.write_str("ClearMarkers"),
             RenderCommand::Shutdown => f.write_str("Shutdown"),
         }
     }
@@ -1697,6 +1709,10 @@ impl RendererWorker {
                     RenderCommand::Select { id, selected } => {
                         self.apply_select(id, selected);
                     }
+                    #[cfg(feature = "marker-render")]
+                    RenderCommand::ClearMarkers => {
+                        self.apply_clear_markers();
+                    }
                     RenderCommand::Shutdown => {
                         log_info("renderer worker shutting down");
                         break;
@@ -1762,6 +1778,17 @@ impl RendererWorker {
         } else {
             self.state.markers_mut().deselect(id);
         }
+        self.mark_markers_dirty();
+        self.mark_needs_render();
+    }
+
+    /// Remove all markers from the store, arming a rebuild so the emptied set is
+    /// re-uploaded. `MarkerStore::clear` bumps the generation only when the store
+    /// was non-empty, so the direct `mark_markers_dirty` here also covers a
+    /// redundant clear of an already-empty store.
+    #[cfg(feature = "marker-render")]
+    fn apply_clear_markers(&mut self) {
+        self.state.markers_mut().clear();
         self.mark_markers_dirty();
         self.mark_needs_render();
     }

@@ -20,6 +20,7 @@
 //!   cargo run -p osm-tile-engine --example desktop --features desktop
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
@@ -28,7 +29,10 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use osm_renderer::{GeoPoint, Marker, MarkerOptions};
+use osm_renderer::{
+    DefaultPointStyle, GeoPoint, LayerId, Marker, MarkerFilter, MarkerIcon, MarkerLayer,
+    MarkerOptions, MarkerShape, RgbaColor,
+};
 use osm_tile_engine::MapCamera;
 use osm_tile_engine::android_renderer::{
     AndroidMapRenderer, FrameOverlay, TelemetrySnapshot, TileEvent, TileFormat, TilePipelineStage,
@@ -862,6 +866,70 @@ impl ScissorRect {
     }
 }
 
+// Demo marker "kind" tags, cycled across spawned markers so the per-layer
+// `MarkerFilter::ByKind` selector has distinct classes to filter on.
+const MARKER_KINDS: [&str; 3] = ["type-a", "type-b", "type-c"];
+
+// Marker default-point size slider bounds (device px).
+const MARKER_SIZE_RANGE: std::ops::RangeInclusive<f32> = 4.0..=48.0;
+// Marker stroke-width slider bounds (device px).
+const MARKER_STROKE_RANGE: std::ops::RangeInclusive<f32> = 0.0..=8.0;
+// Per-marker zoom slider bounds (matches the tile pyramid; MarkerOptions accepts
+// up to TileId::MAX_ZOOM = 30, but 22 covers every zoom the demo reaches).
+const MARKER_ZOOM_MAX: u32 = 22;
+
+/// How demo markers are scattered relative to the camera center.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MarkerDistribution {
+    /// A near-square grid (with light jitter) spanning roughly the viewport.
+    Spread,
+    /// A tight jittered blob around the center.
+    Clustered,
+}
+
+/// Per-layer filter choice exposed in the HUD: match everything, or only one
+/// `kind`. Maps to `MarkerFilter::All` / `MarkerFilter::ByKind`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LayerFilterChoice {
+    All,
+    Kind(usize),
+}
+
+/// HUD-editable configuration for one `MarkerLayer`. Converted to a real
+/// `MarkerLayer` via [`MarkerLayerConfig::to_layer`] whenever a control changes.
+#[derive(Debug, Clone)]
+struct MarkerLayerConfig {
+    id: String,
+    visible: bool,
+    opacity: f32,
+    z_index: i32,
+    filter: LayerFilterChoice,
+}
+
+impl MarkerLayerConfig {
+    fn to_layer(&self) -> Option<MarkerLayer> {
+        let layer_id = match LayerId::new(self.id.clone()) {
+            Ok(id) => id,
+            Err(error) => {
+                log::warn!("invalid marker layer id {:?}: {error}", self.id);
+                return None;
+            }
+        };
+        let filter = match self.filter {
+            LayerFilterChoice::All => MarkerFilter::All,
+            LayerFilterChoice::Kind(index) => {
+                let kind = MARKER_KINDS.get(index).copied().unwrap_or(MARKER_KINDS[0]);
+                MarkerFilter::ByKind(BTreeSet::from([kind.to_owned()]))
+            }
+        };
+        let mut layer = MarkerLayer::new(layer_id, self.z_index);
+        layer.common.visible = self.visible;
+        layer.common.opacity = self.opacity;
+        layer.filter = filter;
+        Some(layer)
+    }
+}
+
 struct DesktopMap {
     // Kept alive for the surface lifetime; the renderer also holds a clone.
     window: Option<Arc<Window>>,
@@ -890,6 +958,20 @@ struct DesktopMap {
     // Rolling telemetry history for the HUD sparklines (one sample per HUD frame).
     fps_history: VecDeque<f32>,
     frame_ms_history: VecDeque<f32>,
+    // --- Marker-control UI state (the "Markers" HUD section) ---------------
+    marker_count: usize,
+    marker_distribution: MarkerDistribution,
+    marker_shape: MarkerShape,
+    // sRGB fill color for the color picker ([r, g, b]); alpha is fixed opaque.
+    marker_color: [u8; 3],
+    marker_size_px: f32,
+    marker_stroke_px: f32,
+    marker_min_zoom: u32,
+    marker_max_zoom: u32,
+    // Distinct `kind`s cycled across markers (1..=MARKER_KINDS.len()).
+    marker_kind_count: usize,
+    // Editable per-layer configs pushed via set_marker_layer on any change.
+    marker_layers: Vec<MarkerLayerConfig>,
 }
 
 impl DesktopMap {
@@ -913,6 +995,23 @@ impl DesktopMap {
             auto_pan: false,
             fps_history: VecDeque::with_capacity(HISTORY_CAP),
             frame_ms_history: VecDeque::with_capacity(HISTORY_CAP),
+            // Keep the MARKER_COUNT env hook as the initial count (0 = demo off).
+            marker_count: marker_demo_count().unwrap_or(0),
+            marker_distribution: MarkerDistribution::Spread,
+            marker_shape: MarkerShape::Circle,
+            marker_color: [66, 133, 244],
+            marker_size_px: 16.0,
+            marker_stroke_px: 2.0,
+            marker_min_zoom: 0,
+            marker_max_zoom: MARKER_ZOOM_MAX,
+            marker_kind_count: 1,
+            marker_layers: vec![MarkerLayerConfig {
+                id: "markers-1".to_owned(),
+                visible: true,
+                opacity: 1.0,
+                z_index: 0,
+                filter: LayerFilterChoice::All,
+            }],
         }
     }
 
@@ -1012,6 +1111,7 @@ impl DesktopMap {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     self.performance_section(ui, &stats);
                     self.pipeline_section(ui, &stats);
+                    self.marker_section(ui);
                     self.navigation_section(ui);
                     self.simulation_section(ui);
                     self.cache_section(ui, &stats);
@@ -1106,6 +1206,293 @@ impl DesktopMap {
                         }
                     });
             });
+    }
+
+    // Interactive marker controls. Every control drives the public marker facade
+    // (`upsert_markers` / `clear_markers` / `set_marker_layer`) — the same API a
+    // consumer uses. Style/zoom/kind edits take effect on the next Spawn/Respawn
+    // (deferred so dragging a slider doesn't churn the store); layer edits apply
+    // immediately.
+    fn marker_section(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("Markers")
+            .default_open(false)
+            .show(ui, |ui| {
+                // --- Count + spawn / clear ---------------------------------
+                ui.add(egui::Slider::new(&mut self.marker_count, 0..=10_000).text("count"));
+                ui.horizontal(|ui| {
+                    if ui.button("Spawn / Respawn").clicked() {
+                        self.respawn_markers();
+                    }
+                    // "Clear" = clear the store and set the count to 0. A plain
+                    // empty upsert cannot remove markers, so this relies on the
+                    // `clear_markers` facade.
+                    if ui.button("Clear").clicked() {
+                        self.marker_count = 0;
+                        self.respawn_markers();
+                    }
+                });
+
+                ui.separator();
+                // --- Distribution ------------------------------------------
+                ui.label("Distribution");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(
+                        &mut self.marker_distribution,
+                        MarkerDistribution::Spread,
+                        "Spread",
+                    );
+                    ui.selectable_value(
+                        &mut self.marker_distribution,
+                        MarkerDistribution::Clustered,
+                        "Clustered",
+                    );
+                });
+
+                ui.separator();
+                // --- Default-point style (AC-7) ----------------------------
+                ui.label("Shape");
+                egui::ComboBox::from_id_salt("marker_shape")
+                    .selected_text(format!("{:?}", self.marker_shape))
+                    .show_ui(ui, |ui| {
+                        for shape in [
+                            MarkerShape::Circle,
+                            MarkerShape::Square,
+                            MarkerShape::Triangle,
+                            MarkerShape::Pin,
+                        ] {
+                            ui.selectable_value(
+                                &mut self.marker_shape,
+                                shape,
+                                format!("{shape:?}"),
+                            );
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    ui.label("Color");
+                    ui.color_edit_button_srgb(&mut self.marker_color);
+                });
+                ui.add(
+                    egui::Slider::new(&mut self.marker_size_px, MARKER_SIZE_RANGE).text("size px"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.marker_stroke_px, MARKER_STROKE_RANGE)
+                        .text("stroke px"),
+                );
+
+                ui.separator();
+                // --- Per-marker zoom range (AC-5: shader zoom gating) ------
+                ui.label("Per-marker zoom range");
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.marker_min_zoom, 0..=MARKER_ZOOM_MAX)
+                            .text("min zoom"),
+                    )
+                    .changed()
+                    && self.marker_min_zoom > self.marker_max_zoom
+                {
+                    self.marker_max_zoom = self.marker_min_zoom;
+                }
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.marker_max_zoom, 0..=MARKER_ZOOM_MAX)
+                            .text("max zoom"),
+                    )
+                    .changed()
+                    && self.marker_max_zoom < self.marker_min_zoom
+                {
+                    self.marker_min_zoom = self.marker_max_zoom;
+                }
+
+                ui.separator();
+                // --- Kinds (tagging for AC-28 filtering) -------------------
+                ui.add(
+                    egui::Slider::new(&mut self.marker_kind_count, 1..=MARKER_KINDS.len())
+                        .text("kinds"),
+                );
+                let kind_count = self.marker_kind_count.clamp(1, MARKER_KINDS.len());
+                ui.label(format!(
+                    "cycling: {}",
+                    MARKER_KINDS[..kind_count].join(", ")
+                ));
+                ui.label("(Respawn to apply style / zoom / kind changes)");
+
+                ui.separator();
+                // --- Layers (AC-27 z-order + AC-28 declarative filter) -----
+                self.marker_layers_ui(ui);
+            });
+    }
+
+    // Per-layer controls. Each configured `MarkerLayer` is a row; on any change
+    // (or an added layer) all layers are re-pushed via `set_marker_layer`.
+    fn marker_layers_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label("Layers");
+        let kind_count = self.marker_kind_count.clamp(1, MARKER_KINDS.len());
+        let mut changed = false;
+
+        for config in self.marker_layers.iter_mut() {
+            ui.group(|ui| {
+                ui.label(&config.id);
+                ui.horizontal(|ui| {
+                    changed |= ui.checkbox(&mut config.visible, "visible").changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut config.z_index).prefix("z "))
+                        .changed();
+                });
+                changed |= ui
+                    .add(egui::Slider::new(&mut config.opacity, 0.0..=1.0).text("opacity"))
+                    .changed();
+                // Filter selector: All, or ByKind for one of the active kinds.
+                let mut selected = config.filter;
+                egui::ComboBox::from_id_salt(format!("filter_{}", config.id))
+                    .selected_text(filter_label(selected))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut selected, LayerFilterChoice::All, "All");
+                        for (index, kind) in MARKER_KINDS.iter().take(kind_count).enumerate() {
+                            ui.selectable_value(
+                                &mut selected,
+                                LayerFilterChoice::Kind(index),
+                                *kind,
+                            );
+                        }
+                    });
+                if selected != config.filter {
+                    config.filter = selected;
+                    changed = true;
+                }
+            });
+        }
+
+        if self.marker_layers.len() < 3 && ui.button("Add layer").clicked() {
+            let ordinal = self.marker_layers.len() + 1;
+            self.marker_layers.push(MarkerLayerConfig {
+                id: format!("markers-{ordinal}"),
+                visible: true,
+                opacity: 1.0,
+                z_index: ordinal as i32,
+                filter: LayerFilterChoice::All,
+            });
+            changed = true;
+        }
+
+        if changed {
+            self.sync_marker_layers();
+        }
+    }
+
+    // Build the current marker set from the HUD controls. Positions are placed
+    // relative to the camera center per the selected distribution; every marker
+    // carries the chosen default-point style, a cycled `kind` tag, and the zoom
+    // range.
+    fn build_markers(&self) -> Vec<Marker> {
+        let count = self.marker_count;
+        if count == 0 {
+            return Vec::new();
+        }
+        let kind_count = self.marker_kind_count.clamp(1, MARKER_KINDS.len());
+        let [r, g, b] = self.marker_color;
+        let style = DefaultPointStyle {
+            shape: self.marker_shape,
+            color: RgbaColor([r, g, b, 255]),
+            size_px: self.marker_size_px,
+            stroke_width_px: self.marker_stroke_px,
+            stroke_color: RgbaColor::WHITE,
+        };
+        // The zoom sliders keep min <= max, but clamp defensively so a bad pair
+        // never makes Marker::new reject every marker.
+        let min_zoom = self.marker_min_zoom.min(self.marker_max_zoom);
+        let max_zoom = self.marker_max_zoom.max(self.marker_min_zoom);
+
+        // Half-extent (deg) sized so a grid roughly fills the viewport at the
+        // current zoom; the cluster uses a small fraction of it.
+        let viewport_half_deg = (720.0 / 2_f64.powf(self.zoom)).clamp(0.01, 80.0);
+        let half_deg = match self.marker_distribution {
+            MarkerDistribution::Spread => viewport_half_deg,
+            MarkerDistribution::Clustered => viewport_half_deg * 0.05,
+        };
+
+        let cols = (count as f64).sqrt().ceil().max(1.0) as usize;
+        let rows = count.div_ceil(cols).max(1);
+        let mut markers = Vec::with_capacity(count);
+        for index in 0..count {
+            let (fx, fy) = match self.marker_distribution {
+                MarkerDistribution::Spread => {
+                    let col = index % cols;
+                    let row = index / cols;
+                    let base_x = if cols > 1 {
+                        col as f64 / (cols - 1) as f64
+                    } else {
+                        0.5
+                    };
+                    let base_y = if rows > 1 {
+                        row as f64 / (rows - 1) as f64
+                    } else {
+                        0.5
+                    };
+                    // Jitter under half a grid cell so overlaps read as a scatter,
+                    // not a rigid lattice.
+                    let jx = jitter(index as u64 * 2) / (2.0 * cols as f64);
+                    let jy = jitter(index as u64 * 2 + 1) / (2.0 * rows as f64);
+                    (base_x + jx, base_y + jy)
+                }
+                MarkerDistribution::Clustered => (
+                    0.5 + jitter(index as u64 * 2) * 0.5,
+                    0.5 + jitter(index as u64 * 2 + 1) * 0.5,
+                ),
+            };
+            let lon = (self.center_lon + (fx * 2.0 - 1.0) * half_deg).clamp(-180.0, 180.0);
+            let lat = (self.center_lat + (fy * 2.0 - 1.0) * half_deg)
+                .clamp(-MAX_MERCATOR_LAT, MAX_MERCATOR_LAT);
+            let point = match GeoPoint::new(lat, lon) {
+                Ok(point) => point,
+                Err(error) => {
+                    log::warn!("skipping marker {index}: {error}");
+                    continue;
+                }
+            };
+            let options = MarkerOptions {
+                kind: MARKER_KINDS[index % kind_count].to_owned(),
+                icon: MarkerIcon::Default(style),
+                min_zoom,
+                max_zoom,
+                ..MarkerOptions::default()
+            };
+            match Marker::new(index as u64, point, options) {
+                Ok(marker) => markers.push(marker),
+                Err(error) => log::warn!("skipping marker {index}: {error}"),
+            }
+        }
+        markers
+    }
+
+    // Clear the store and upsert a freshly built set. Clearing first is required
+    // because `upsert_markers` only inserts/replaces — without it, lowering the
+    // count would leave the removed ids on screen.
+    fn respawn_markers(&self) {
+        let Some(renderer) = self.renderer.as_ref() else {
+            return;
+        };
+        let markers = self.build_markers();
+        log::info!(
+            "respawning {} markers ({:?}, {} kind(s))",
+            markers.len(),
+            self.marker_distribution,
+            self.marker_kind_count.clamp(1, MARKER_KINDS.len())
+        );
+        renderer.clear_markers();
+        renderer.upsert_markers(markers);
+    }
+
+    // Push every configured marker layer to the renderer. `set_marker_layer` is
+    // add-or-replace (matched by LayerId), so re-sending is idempotent.
+    fn sync_marker_layers(&self) {
+        let Some(renderer) = self.renderer.as_ref() else {
+            return;
+        };
+        for config in &self.marker_layers {
+            if let Some(layer) = config.to_layer() {
+                renderer.set_marker_layer(layer);
+            }
+        }
     }
 
     fn navigation_section(&mut self, ui: &mut egui::Ui) {
@@ -1340,12 +1727,12 @@ fn world_size_px(zoom: f64) -> f64 {
     TILE_SIZE_PX * 2_f64.powf(zoom)
 }
 
-// --- Optional marker demo (MARKER_COUNT env var) -------------------------
-// Half-extent (deg) of the demo marker spread around the camera center — wide
-// enough that the grid is visible at the initial zoom.
-const MARKER_DEMO_HALF_DEG: f64 = 12.0;
+// --- Marker demo helpers -------------------------------------------------
+// Placement, spawning, and layer wiring live on `DesktopMap` (they read the HUD
+// control state); these free helpers are the stateless bits.
 
-// Parse MARKER_COUNT; `None` (unset / invalid / 0) means the demo is off.
+// Parse MARKER_COUNT; `None` (unset / invalid / 0) means the demo starts off.
+// Used only to seed the initial marker count — the HUD slider takes over after.
 fn marker_demo_count() -> Option<usize> {
     std::env::var("MARKER_COUNT")
         .ok()
@@ -1353,52 +1740,29 @@ fn marker_demo_count() -> Option<usize> {
         .filter(|n| *n > 0)
 }
 
-// Spawn `count` default-point markers on a near-square grid centered on
-// (center_lat, center_lon) through the public `upsert_markers` facade. Uses
-// default `MarkerOptions` (full zoom range, default point style) so every marker
-// draws through the instanced SDF path.
-fn spawn_demo_markers(
-    renderer: &AndroidMapRenderer,
-    count: usize,
-    center_lat: f64,
-    center_lon: f64,
-) {
-    let cols = (count as f64).sqrt().ceil().max(1.0) as usize;
-    let rows = count.div_ceil(cols).max(1);
-    let mut markers = Vec::with_capacity(count);
-    for index in 0..count {
-        let col = index % cols;
-        let row = index / cols;
-        let fx = if cols > 1 {
-            col as f64 / (cols - 1) as f64
-        } else {
-            0.5
-        };
-        let fy = if rows > 1 {
-            row as f64 / (rows - 1) as f64
-        } else {
-            0.5
-        };
-        let lon = (center_lon + (fx * 2.0 - 1.0) * MARKER_DEMO_HALF_DEG).clamp(-180.0, 180.0);
-        let lat = (center_lat + (fy * 2.0 - 1.0) * MARKER_DEMO_HALF_DEG)
-            .clamp(-MAX_MERCATOR_LAT, MAX_MERCATOR_LAT);
-        let point = match GeoPoint::new(lat, lon) {
-            Ok(point) => point,
-            Err(error) => {
-                log::warn!("skipping demo marker {index}: {error}");
-                continue;
-            }
-        };
-        match Marker::new(index as u64, point, MarkerOptions::default()) {
-            Ok(marker) => markers.push(marker),
-            Err(error) => log::warn!("skipping demo marker {index}: {error}"),
+// Deterministic pseudo-random jitter in [-1.0, 1.0) from a seed — a SplitMix64
+// finalizer, so the demo needs no rng dependency and a given index always lands
+// in the same spot for a given config.
+fn jitter(seed: u64) -> f64 {
+    let mut z = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    // Top 32 bits -> [0, 1) -> [-1, 1).
+    ((z >> 32) as f64 / (u32::MAX as f64 + 1.0)) * 2.0 - 1.0
+}
+
+// Human-readable label for a layer's filter choice (combo box + summary).
+fn filter_label(choice: LayerFilterChoice) -> String {
+    match choice {
+        LayerFilterChoice::All => "All".to_owned(),
+        LayerFilterChoice::Kind(index) => {
+            format!(
+                "ByKind: {}",
+                MARKER_KINDS.get(index).copied().unwrap_or("?")
+            )
         }
     }
-    log::info!(
-        "MARKER_COUNT demo: spawning {} default-point markers",
-        markers.len()
-    );
-    renderer.upsert_markers(markers);
 }
 
 fn lat_to_world_y(lat: f64, zoom: f64) -> f64 {
@@ -1506,12 +1870,13 @@ impl ApplicationHandler for DesktopMap {
         self.egui_paint_tx = Some(paint_tx);
         self.send_camera();
 
-        // Optional marker demo (off by default): `MARKER_COUNT=1000` (or 10000)
-        // spawns that many default-point markers around the initial center so the
-        // instanced marker pass is visible for the AC-1/AC-4 visual check. Uses the
-        // public `upsert_markers` facade — the same path a consumer would use.
-        if let (Some(count), Some(renderer)) = (marker_demo_count(), self.renderer.as_ref()) {
-            spawn_demo_markers(renderer, count, self.center_lat, self.center_lon);
+        // Seed the marker layer(s) so the "Markers" HUD section controls a live
+        // layer stack from the start, then spawn the initial set if `MARKER_COUNT`
+        // requested one. Everything goes through the public marker facade — the
+        // same path a consumer would use. Interactive control is in the HUD.
+        self.sync_marker_layers();
+        if self.marker_count > 0 {
+            self.respawn_markers();
         }
     }
 
