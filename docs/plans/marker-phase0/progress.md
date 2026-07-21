@@ -25,6 +25,15 @@ plan: docs/plans/marker-phase0/plan.md
 - Red-team (hostile implementer): 6 implementer gaps folded in — Marker lat/lon flat-field decision (map_state untouched), f32 world-pixel precision → z0 reference space, no windowless device → shared helper, layer-walk interim-is-the-form, markers×layers first-match-wins, concrete #[repr(C)] instance layout.
 - Verdict: **PASS / approved**. Complexity 9 (critical) — pending user confirmation at the gate.
 
+## Finalize (quality gate)
+- 4 reviewers (Phase A code-reviewer + Phase D architecture/performance/security; Phase C pr-review-toolkit not installed). Performance PASS; security clean (criterion audit clean, only pre-existing quinn-proto/anyhow transitive).
+- 2 BLOCKs → fixed in one consolidated round:
+  - CRITICAL f32 precision: z0-storage did NOT fix it (cast-to-f32-before-subtract + *2^zoom; empirically ~1px@z16→16px@z20). USER CHOSE floating-origin → per-instance rel_offset_z0=(world−R) in f64, uniform origin_minus_center=(R−center) in f64/frame, shader (rel+omc)*scale; R re-based on rebuild + when camera drifts >2^21px (rare, AC-25 preserved). New high-zoom f32 test: 8.4e-5px@z18, 5.5e-5@z20. Plan §Decisions corrected.
+  - MAJOR surface-recreate resync: force_marker_resync() (arms dirty + last_gen=u64::MAX) in create_gpu_surface + test.
+  - Also: security LOW (bench re-gated marker-render→desktop, out of android artifact); perf nit (opacity moved onto StackingEntry, dropped the HashMap+extra lookup).
+- Deferred to Phase 3: extract pure resolve_visible_markers into osm-renderer (markers×layers logic only in GPU crate → hit-test/mobile would duplicate). Left as-is: MarkerStyle dead 1-field wrapper (owner decides).
+- Post-fix green: no-default 123, desktop 159 (+2), mobile 18, bench compiles, fmt/AC-26 clean. Re-review of the 2 FAIL experts in flight.
+
 ## Learnings
 - T-1: 21 public config types in marker_style.rs; RgbaColor newtype ([r,g,b,a] u8, non-premultiplied sRGBA); added LabelPosition + ClusterSizeBucket as supporting closed types; MarkerAnimation::Move carries only duration+easing (target is Phase-4 runtime input). osm-renderer 40→58 tests; workspace --no-default-features 74→92.
 - T-2: Marker = {id, lat, lon, options: MarkerOptions}; lat/lon stay FLAT pub f64 → map_state.rs production untouched (only test helper updated). Added MarkerLabel {text,placement,style} + RenderError::InvalidMarkerRotation. Mobile both-way mapping preserves kind (renderer-only options dropped on Marker→MobileMarker). Verified: no-default 95, desktop 103, mobile 18.

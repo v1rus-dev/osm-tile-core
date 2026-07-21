@@ -1313,6 +1313,13 @@ struct RendererWorker {
     // DECISION is `take_markers_dirty`).
     #[cfg(feature = "marker-render")]
     marker_rebuild_count: u64,
+    // Floating-origin reference `R` (zoom-0 world pixels) the CURRENT marker
+    // instance buffer was built against. Re-based to the camera center on every
+    // rebuild so each instance's `rel_offset_z0` stays tiny (f32-precise at high
+    // zoom — see MarkerInstance). A large pan (past MARKER_ORIGIN_REBASE_PX) arms a
+    // rebuild so `R` follows the camera; an ordinary move does not (AC-25).
+    #[cfg(feature = "marker-render")]
+    marker_origin_z0: (f64, f64),
     // Shared, last-writer-wins telemetry snapshot published once per frame.
     stats: Arc<Mutex<TelemetrySnapshot>>,
     // Cross-thread pipeline telemetry written by the tile-loader thread; sampled
@@ -1389,6 +1396,11 @@ struct GpuSurface {
     // written every frame from the shared `ViewRotation` terms.
     #[cfg(feature = "marker-render")]
     markers: crate::marker_render::MarkerPipeline,
+    // Floating-origin reference `R` (z0 world pixels) the uploaded instance buffer
+    // was built against; set alongside each upload so the per-frame uniform can
+    // carry `R − camera_center` (see MarkerUniform::origin_minus_center).
+    #[cfg(feature = "marker-render")]
+    marker_origin_z0: (f64, f64),
     config: Option<wgpu::SurfaceConfiguration>,
     // Optional per-frame overlay composited into the map frame (desktop HUD).
     #[cfg(not(target_os = "android"))]
@@ -1405,6 +1417,22 @@ const RASTER_TILE_APPROX_BYTES: usize = 256 * 256 * 4;
 // Minimum plan cap: guarantees room for visible tiles + parent fallbacks even if
 // the estimated cache capacity is tiny (e.g. a very small cache or cold start).
 const PLAN_TILE_FLOOR: usize = 64;
+
+// Floating-origin re-base threshold, in SCREEN pixels (current-zoom): the marker
+// instance buffer is re-based (and rebuilt) once the camera center has panned this
+// far from the buffer's reference origin `R`.
+//
+// Derivation: the shader sums two f32 operands each of magnitude ≈ D = |center − R|
+// z0-units (`rel_offset_z0` and `origin_minus_center`); their combined quantization
+// error is ≈ D·2⁻²³, and the world→screen scale 2^zoom amplifies it to a screen
+// error ≈ (D·2^zoom)·2⁻²³ = P·2⁻²³ px, where P = D·2^zoom is EXACTLY the pan
+// distance in screen pixels. Keeping the drift below 0.25 px at ANY zoom (incl.
+// MAX_ZOOM = 30) therefore needs P < 0.25·2²³ = 2²¹ px. Expressing the threshold
+// in screen px (not z0-units) makes it zoom-independent: at every zoom the camera
+// can pan ≈ 2.1M px ≈ a thousand viewport widths before a re-base — so an ordinary
+// pan/zoom never rebases (AC-25 holds); only a teleport-scale jump does.
+#[cfg(feature = "marker-render")]
+const MARKER_ORIGIN_REBASE_PX: f64 = 2_097_152.0; // 2^21
 
 impl RendererWorker {
     fn new(
@@ -1455,6 +1483,8 @@ impl RendererWorker {
             last_marker_generation: 0,
             #[cfg(feature = "marker-render")]
             marker_rebuild_count: 0,
+            #[cfg(feature = "marker-render")]
+            marker_origin_z0: (0.0, 0.0),
             stats,
             pipeline,
             prefetch_enabled: true,
@@ -1742,6 +1772,32 @@ impl RendererWorker {
         self.markers_dirty = true;
     }
 
+    /// Force the next `prepare_marker_instances` to rebuild + re-upload the instance
+    /// buffer regardless of the store generation. Used after a GPU surface
+    /// (re)creation: the new `MarkerPipeline` starts empty, but the marker store may
+    /// be unchanged, so the generation-delta gate alone would never repopulate it
+    /// and markers would silently vanish. Resetting the recorded generation to a
+    /// sentinel (plus arming the flag) guarantees exactly one resync rebuild —
+    /// mirroring how tiles reactively repopulate a fresh surface.
+    #[cfg(feature = "marker-render")]
+    fn force_marker_resync(&mut self) {
+        self.markers_dirty = true;
+        self.last_marker_generation = u64::MAX;
+    }
+
+    /// The camera center in the zoom-0 world-pixel space (the space
+    /// `MarkerInstance::rel_offset_z0` and the floating origin `R` live in). Depends
+    /// only on lat/lon (z0), so a zoom-only change never moves it.
+    #[cfg(feature = "marker-render")]
+    fn camera_center_z0(&self) -> (f64, f64) {
+        let camera = self.state.camera();
+        osm_renderer::GeoPoint::new(camera.center_lat, camera.center_lon)
+            .and_then(|center| {
+                osm_renderer::MapProjection::WebMercator.project_to_world_pixels(center, 0)
+            })
+            .unwrap_or((0.0, 0.0))
+    }
+
     /// Consume the marker dirty gate: return whether the instance buffer must be
     /// rebuilt and, if so, record the generation just consumed and clear the flag.
     ///
@@ -1775,13 +1831,33 @@ impl RendererWorker {
     /// the marker pass), so a camera-only move is a pure uniform update.
     #[cfg(feature = "marker-render")]
     fn prepare_marker_instances(&mut self) {
+        let center_z0 = self.camera_center_z0();
+
+        // Floating-origin re-base: if the camera has panned past the pixel budget
+        // from the current reference `R`, arm a rebuild so instances are recomputed
+        // against a fresh `R` (kept near the camera → f32-precise at high zoom).
+        // Gated on a non-empty store: with nothing to place there is nothing to
+        // re-base, and the initial `R` (0,0) would otherwise spuriously trip this.
+        if !self.state.markers().is_empty() {
+            let scale = 2_f64.powf(self.state.camera().zoom);
+            let dx_px = (center_z0.0 - self.marker_origin_z0.0) * scale;
+            let dy_px = (center_z0.1 - self.marker_origin_z0.1) * scale;
+            if dx_px * dx_px + dy_px * dy_px > MARKER_ORIGIN_REBASE_PX * MARKER_ORIGIN_REBASE_PX {
+                self.markers_dirty = true;
+            }
+        }
+
         if !self.take_markers_dirty() {
             return;
         }
+        // Re-base `R` to the current camera center for this rebuild, so the freshly
+        // built offsets are all measured from near the camera.
+        self.marker_origin_z0 = center_z0;
         self.marker_rebuild_count = self.marker_rebuild_count.saturating_add(1);
-        let instances = crate::marker_render::build_marker_instances(&self.state);
+        let instances =
+            crate::marker_render::build_marker_instances(&self.state, self.marker_origin_z0);
         if let Some(gpu) = self.gpu.as_mut() {
-            gpu.upload_marker_instances(&instances);
+            gpu.upload_marker_instances(&instances, self.marker_origin_z0);
         }
     }
 
@@ -1879,6 +1955,14 @@ impl RendererWorker {
         }
 
         self.gpu = Some(gpu);
+
+        // The fresh surface has an empty MarkerPipeline. Force a marker resync so
+        // the current store repopulates it (mirrors how tiles reactively repopulate
+        // a new surface). Without this, a destroy→recreate with an unchanged marker
+        // store leaves markers invisible until the next marker command (the
+        // generation-delta gate sees no change).
+        #[cfg(feature = "marker-render")]
+        self.force_marker_resync();
     }
 
     /// (Re)builds the render viewport from the current surface dims/density plus
@@ -3486,6 +3570,8 @@ impl GpuSurface {
             uploaded_vector_tiles: SizedLruCache::new(TileCacheLimits::default().gpu_bytes),
             #[cfg(feature = "marker-render")]
             markers,
+            #[cfg(feature = "marker-render")]
+            marker_origin_z0: (0.0, 0.0),
             config: None,
             #[cfg(not(target_os = "android"))]
             overlay: None,
@@ -3954,8 +4040,15 @@ impl GpuSurface {
 
     /// Rebuild + re-upload the marker instance buffer. Called only when
     /// `markers_dirty` is set (AC-25) — a camera-only move never reaches here.
+    /// `origin_z0` is the floating-origin reference `R` the instances were built
+    /// against; recorded so the per-frame uniform can carry `R − camera_center`.
     #[cfg(feature = "marker-render")]
-    fn upload_marker_instances(&mut self, instances: &[crate::marker_render::MarkerInstance]) {
+    fn upload_marker_instances(
+        &mut self,
+        instances: &[crate::marker_render::MarkerInstance],
+        origin_z0: (f64, f64),
+    ) {
+        self.marker_origin_z0 = origin_z0;
         self.markers
             .upload_instances(&self.device, &self.queue, instances);
     }
@@ -3985,8 +4078,14 @@ impl GpuSurface {
             (focal_ndc.0 + 1.0) * 0.5 * width,
             (1.0 - focal_ndc.1) * 0.5 * height,
         );
+        // Floating-origin residual: `R − camera_center` in f64, cast small. Summed
+        // with each instance's `rel_offset_z0` in the shader (see MarkerUniform).
+        let origin_minus_center = (
+            self.marker_origin_z0.0 - center_z0.0,
+            self.marker_origin_z0.1 - center_z0.1,
+        );
         let uniform = crate::marker_render::MarkerUniform {
-            center_z0: [center_z0.0 as f32, center_z0.1 as f32],
+            origin_minus_center: [origin_minus_center.0 as f32, origin_minus_center.1 as f32],
             focal_px: [focal_px.0, focal_px.1],
             viewport_px: [width, height],
             focal_ndc: [focal_ndc.0, focal_ndc.1],
@@ -4862,6 +4961,10 @@ mod tests {
             .project_to_world_pixels(center, 0)
             .unwrap();
         let scale = 2_f64.powf(camera.zoom);
+        // Floating origin re-based to the camera center (what a rebuild picks), so
+        // `origin_minus_center` is (0,0) and each `rel_offset_z0` = world − center.
+        let origin_z0 = center_z0;
+        let origin_minus_center = (origin_z0.0 - center_z0.0, origin_z0.1 - center_z0.1);
 
         for &(lat, lon) in &[
             (41.0, -3.2),
@@ -4875,9 +4978,10 @@ mod tests {
             let world_pos_z0 = MapProjection::WebMercator
                 .project_to_world_pixels(point, 0)
                 .unwrap();
+            let rel_offset_z0 = (world_pos_z0.0 - origin_z0.0, world_pos_z0.1 - origin_z0.1);
             let got = crate::marker_render::project_marker_anchor_px(
-                world_pos_z0,
-                center_z0,
+                rel_offset_z0,
+                origin_minus_center,
                 scale,
                 (focal_x, focal_y),
                 (w, h),
@@ -4894,6 +4998,156 @@ mod tests {
                 expected.1
             );
         }
+    }
+
+    // Regression guard for the high-zoom f32 precision bug (FIX 1). A CPU **f32**
+    // mirror of the vertex shader's anchor arithmetic — replicating the exact f32
+    // casts AND the floating-origin relative math — must land within 1 px of the
+    // f64 `project_geo_to_screen` at DEEP zoom, across the globe. The original
+    // design (store the absolute z0 position in f32 and subtract the camera center
+    // in-shader) fails this by ~4 px @ z18 / ~16 px @ z20: two near-equal
+    // ~150-magnitude f32 values cancel catastrophically and `· 2^zoom` amplifies
+    // the lost bits. The f64-at-z5.5 equivalence test above cannot see it; this one
+    // exercises the f32 path at z18/z20/z22 (incl. worst-case-ish center longitudes
+    // ~20°/~58°). With the floating origin the drift is ≪ 1 px.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn marker_transform_f32_precise_at_high_zoom() {
+        use osm_renderer::{GeoPoint, MapProjection, project_geo_to_screen};
+
+        // The vertex shader's anchor math, in f32 — mirrors `vs_main` exactly
+        // (including every cast), so it fails iff the real shader would.
+        #[allow(clippy::too_many_arguments)]
+        fn shader_anchor_px_f32(
+            rel_offset_z0: (f32, f32),
+            origin_minus_center: (f32, f32),
+            scale: f32,
+            focal_px: (f32, f32),
+            viewport_px: (f32, f32),
+            focal_ndc: (f32, f32),
+            rot: (f32, f32, f32, f32),
+        ) -> (f32, f32) {
+            let (w, h) = viewport_px;
+            let off_x = (rel_offset_z0.0 + origin_minus_center.0) * scale;
+            let off_y = (rel_offset_z0.1 + origin_minus_center.1) * scale;
+            let unrot_px = (focal_px.0 + off_x, focal_px.1 + off_y);
+            let unrot_ndc = (unrot_px.0 / w * 2.0 - 1.0, 1.0 - unrot_px.1 / h * 2.0);
+            let px = unrot_ndc.0 - focal_ndc.0;
+            let py = unrot_ndc.1 - focal_ndc.1;
+            let (a, b, d, e) = rot;
+            let rot_ndc = (a * px + b * py + focal_ndc.0, d * px + e * py + focal_ndc.1);
+            ((rot_ndc.0 + 1.0) * 0.5 * w, (1.0 - rot_ndc.1) * 0.5 * h)
+        }
+
+        let viewport = RenderViewport::new(1920, 1080, 1.0).unwrap();
+        let w = viewport.width_px as f64;
+        let h = viewport.height_px as f64;
+        let (focal_x, focal_y) = viewport.focal_px();
+        let focal_ndc = (focal_x / w * 2.0 - 1.0, 1.0 - focal_y / h * 2.0);
+
+        let center_lat = 41.5;
+        let mut worst_drift = 0.0_f64;
+        for &center_lon in &[-122.4, -30.0, 0.0, 20.0, 58.0, 139.7] {
+            for &zoom in &[18.0_f64, 20.0, 22.0] {
+                let camera = MapCamera {
+                    bearing: 28.0,
+                    ..MapCamera::new(center_lat, center_lon, zoom).unwrap()
+                };
+                let rotation = ViewRotation::new(
+                    camera.bearing_radians(),
+                    w as f32,
+                    h as f32,
+                    focal_ndc.0 as f32,
+                    focal_ndc.1 as f32,
+                );
+                let center_z0 = MapProjection::WebMercator
+                    .project_to_world_pixels(GeoPoint::new(center_lat, center_lon).unwrap(), 0)
+                    .unwrap();
+                // Floating origin re-based to the camera center (a rebuild's choice)
+                // → `origin_minus_center` is 0 and `rel_offset_z0` = world − center.
+                let origin_z0 = center_z0;
+                let omc_f32 = (
+                    (origin_z0.0 - center_z0.0) as f32,
+                    (origin_z0.1 - center_z0.1) as f32,
+                );
+                let scale_f32 = 2.0_f32.powf(zoom as f32);
+
+                // Markers a few hundred px off the center at z22 (on-screen at all
+                // three zooms), i.e. tiny lat/lon deltas.
+                for &dlat in &[-1.0e-4_f64, 0.0, 7.0e-5] {
+                    for &dlon in &[-1.2e-4_f64, 0.0, 9.0e-5] {
+                        let point = GeoPoint::new(center_lat + dlat, center_lon + dlon).unwrap();
+                        let expected = project_geo_to_screen(camera, viewport, point).unwrap();
+                        let world_pos_z0 = MapProjection::WebMercator
+                            .project_to_world_pixels(point, 0)
+                            .unwrap();
+                        // f64 subtraction; only the small residual is cast — the fix.
+                        let rel_f32 = (
+                            (world_pos_z0.0 - origin_z0.0) as f32,
+                            (world_pos_z0.1 - origin_z0.1) as f32,
+                        );
+                        let got = shader_anchor_px_f32(
+                            rel_f32,
+                            omc_f32,
+                            scale_f32,
+                            (focal_x as f32, focal_y as f32),
+                            (w as f32, h as f32),
+                            (focal_ndc.0 as f32, focal_ndc.1 as f32),
+                            (rotation.a, rotation.b, rotation.d, rotation.e),
+                        );
+                        let drift = (got.0 as f64 - expected.0)
+                            .abs()
+                            .max((got.1 as f64 - expected.1).abs());
+                        worst_drift = worst_drift.max(drift);
+                        assert!(
+                            drift <= 1.0,
+                            "z{zoom} lon {center_lon}: f32 marker transform drifted \
+                             {drift:.4}px (got {:.3},{:.3} vs {:.3},{:.3})",
+                            got.0,
+                            got.1,
+                            expected.0,
+                            expected.1
+                        );
+                    }
+                }
+            }
+        }
+        // Floating origin keeps the f32 drift far below the 1 px acceptance bound.
+        assert!(
+            worst_drift < 0.25,
+            "worst high-zoom f32 drift {worst_drift:.5}px"
+        );
+    }
+
+    // FIX 2 regression: after a GPU surface destroy→recreate the new
+    // `MarkerPipeline` is empty, but the marker store's generation is unchanged, so
+    // the generation-delta gate alone would never repopulate it and markers would
+    // silently vanish. `create_gpu_surface` calls `force_marker_resync`; this
+    // asserts that path forces exactly one rebuild (and is one-shot). Worker-level
+    // with `gpu: None` — the rebuild DECISION is pure and needs no device.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn surface_recreate_forces_marker_resync() {
+        let mut worker = marker_worker();
+        worker.apply_upsert_markers(vec![test_marker(1)]);
+        worker.prepare_marker_instances();
+        assert_eq!(worker.marker_rebuild_count, 1);
+
+        // Steady frame after the buffer is built: no rebuild (AC-25).
+        worker.prepare_marker_instances();
+        assert_eq!(worker.marker_rebuild_count, 1);
+
+        // Surface recreate: store unchanged, but the fresh pipeline is empty.
+        worker.force_marker_resync();
+        worker.prepare_marker_instances();
+        assert_eq!(
+            worker.marker_rebuild_count, 2,
+            "a surface recreate must force exactly one marker resync rebuild"
+        );
+
+        // One-shot: the next steady frame does not rebuild again.
+        worker.prepare_marker_instances();
+        assert_eq!(worker.marker_rebuild_count, 2);
     }
 }
 

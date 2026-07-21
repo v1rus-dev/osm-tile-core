@@ -11,12 +11,11 @@
 //! (shape/color/size/stroke, antialiased, premultiplied alpha) — no atlas, no
 //! rasterizer (AC-7).
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use osm_renderer::{
-    DefaultPointStyle, MapLayer, MapProjection, Marker, MarkerIcon, MarkerId, MarkerLayer,
-    MarkerShape, RenderState, RgbaColor, StackingEntry, stacking_order,
+    DefaultPointStyle, MapLayer, MapProjection, Marker, MarkerIcon, MarkerLayer, MarkerShape,
+    RenderState, RgbaColor, StackingEntry, stacking_order,
 };
 
 /// Reinterpret a slice of plain `Copy`, `#[repr(C)]` data as raw bytes for
@@ -54,17 +53,26 @@ fn create_init_buffer(
 
 /// One marker as a per-instance GPU record (`step_mode Instance`).
 ///
-/// # Position storage — the f32-precision decision (plan §Decisions)
+/// # Position storage — the floating-origin f32-precision scheme (plan §Decisions)
 ///
-/// `world_pos_z0` is the marker's Web-Mercator world-pixel position at the **zoom-0
-/// reference space** (`project_to_world_pixels(point, 0)`), so its magnitude is
-/// `≤ 256` (`world_size_px_at_level(0) == TILE_SIZE_PX == 256`). The vertex shader
-/// scales it up per frame by `2^camera.zoom`; because `world(p, z) == world(p, 0)
-/// · 2^z`, the screen offset `(world_pos_z0 − center_z0) · 2^zoom` is algebraically
-/// identical to `project_geo_to_screen`'s `(world(p,z) − world(c,z)) · 2^(zoom−z)`
-/// — **no extra 256 factor** (the 256 is already baked into the z0 world size).
-/// Storing at z0 keeps the operands small instead of the ≈2.7×10¹¹ magnitude a
-/// current-zoom store would reach at z30, where f32's mantissa jitters.
+/// `rel_offset_z0` is the marker's Web-Mercator world-pixel position at the
+/// **zoom-0 reference space** (`project_to_world_pixels(point, 0)`) **minus a
+/// per-buffer reference origin `R`** (also in z0 space), the subtraction done in
+/// `f64` on the CPU before the small residual is cast to `f32`. `R` is re-based to
+/// the camera center whenever the instance buffer is rebuilt, so a marker near the
+/// camera has `rel_offset_z0 ≈ 0` — an `f32` holds it to ~1e-7 z0-unit precision
+/// regardless of the marker's absolute longitude.
+///
+/// This is what actually fixes AC-3 at high zoom. Storing the *absolute* z0
+/// position (magnitude up to 256) and subtracting the camera center **in the
+/// shader** loses bits to catastrophic cancellation: two near-equal ~150-magnitude
+/// `f32` values differ in their low mantissa bits, and the `· 2^zoom` scale
+/// amplifies that error to whole pixels above ~z16 (f32 relative precision is
+/// scale-invariant, so z0 storage does NOT help). Splitting the subtraction into
+/// two small operands computed in f64 — `rel_offset_z0 = world − R` here and
+/// `origin_minus_center = R − camera_center` in the uniform — keeps both f32
+/// operands tiny, so their sum (`= world − camera_center`, the same value as
+/// before) is precise. See [`MarkerUniform::origin_minus_center`] and the shader.
 ///
 /// # Layout
 ///
@@ -78,8 +86,10 @@ fn create_init_buffer(
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct MarkerInstance {
-    /// Web-Mercator world pixels at zoom 0 (magnitude ≤ 256). Offset 0.
-    pub world_pos_z0: [f32; 2],
+    /// Web-Mercator world pixels at zoom 0, **relative to the buffer's reference
+    /// origin `R`** (`world_z0 − R`, computed in f64 then cast to f32 — small, so
+    /// f32-precise). Offset 0.
+    pub rel_offset_z0: [f32; 2],
     /// Marker box extent in device px. Offset 8.
     pub size_px: f32,
     /// Per-marker screen-space rotation in radians (billboard heading). Offset 12.
@@ -115,7 +125,7 @@ const _: () = assert!(std::mem::size_of::<MarkerInstance>() == MARKER_INSTANCE_S
 /// (location `0` is the unit-quad corner). Tightly-packed offsets match the
 /// `#[repr(C)]` field offsets of [`MarkerInstance`].
 const MARKER_INSTANCE_ATTRS: [wgpu::VertexAttribute; 12] = wgpu::vertex_attr_array![
-    1 => Float32x2, // world_pos_z0   @ 0
+    1 => Float32x2, // rel_offset_z0  @ 0
     2 => Float32,   // size_px        @ 8
     3 => Float32,   // screen_rotation@ 12
     4 => Float32x4, // color          @ 16
@@ -148,9 +158,13 @@ const MARKER_QUAD_INDICES: [u16; 6] = [0, 1, 2, 0, 2, 3];
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MarkerUniform {
-    /// Camera center in the zoom-0 world-pixel space (same space as
-    /// `world_pos_z0`). Offset 0.
-    pub center_z0: [f32; 2],
+    /// `R − camera_center` in the zoom-0 world-pixel space, computed in f64 on the
+    /// CPU each frame and cast to f32 — the floating-origin residual (`R` is the
+    /// instance buffer's reference origin, kept near the camera, so this stays
+    /// small and f32-precise). The shader adds it to each instance's
+    /// `rel_offset_z0` so the sum equals `world_z0 − camera_center` without the
+    /// catastrophic cancellation of an in-shader absolute subtraction. Offset 0.
+    pub origin_minus_center: [f32; 2],
     /// Focal point in physical px (visible-region center). Offset 8.
     pub focal_px: [f32; 2],
     /// Viewport size in physical px. Offset 16.
@@ -210,7 +224,15 @@ fn warn_icon_fallback_once() {
 /// `None` if its geo position cannot be projected (already validated, so this is
 /// defensive). A `MarkerIcon::Icon` falls back to the default-point style + a
 /// once-only warning (AC-7 / runtime-asset policy).
-fn marker_to_instance(marker: &Marker, layer_opacity: f32) -> Option<MarkerInstance> {
+///
+/// `origin_z0` is the buffer's floating-origin reference `R` (z0 world pixels);
+/// the stored `rel_offset_z0 = world_z0 − R` is computed here in **f64**, so only
+/// the small residual is cast to f32 (see [`MarkerInstance`] for why).
+fn marker_to_instance(
+    marker: &Marker,
+    layer_opacity: f32,
+    origin_z0: (f64, f64),
+) -> Option<MarkerInstance> {
     let style = match marker.options.icon {
         MarkerIcon::Default(style) => style,
         MarkerIcon::Icon(_) => {
@@ -223,7 +245,12 @@ fn marker_to_instance(marker: &Marker, layer_opacity: f32) -> Option<MarkerInsta
         .ok()?;
     let anchor = marker.options.anchor;
     Some(MarkerInstance {
-        world_pos_z0: [world_x as f32, world_y as f32],
+        // f64 subtraction; only the small residual is cast to f32 (avoids the
+        // shader-side catastrophic cancellation that broke AC-3 above ~z16).
+        rel_offset_z0: [
+            (world_x - origin_z0.0) as f32,
+            (world_y - origin_z0.1) as f32,
+        ],
         size_px: style.size_px,
         screen_rotation: marker.options.screen_rotation,
         color: rgba_to_f32(style.color),
@@ -268,8 +295,15 @@ fn marker_to_instance(marker: &Marker, layer_opacity: f32) -> Option<MarkerInsta
 /// reach this function, so it never triggers a rebuild — precise per-marker
 /// `[min_zoom, max_zoom]` visibility is handled in the shader (T-9) instead.
 ///
+/// `origin_z0` is the floating-origin reference `R` (z0 world pixels) the caller
+/// re-based to the camera center for this rebuild; every instance stores its
+/// position relative to it (see [`MarkerInstance`]).
+///
 /// [`MarkerStore`]: osm_renderer::MarkerStore
-pub(crate) fn build_marker_instances(state: &RenderState) -> Vec<MarkerInstance> {
+pub(crate) fn build_marker_instances(
+    state: &RenderState,
+    origin_z0: (f64, f64),
+) -> Vec<MarkerInstance> {
     const DEFAULT_LAYER_Z: i32 = 0;
     const DEFAULT_LAYER_OPACITY: f32 = 1.0;
 
@@ -290,10 +324,10 @@ pub(crate) fn build_marker_instances(state: &RenderState) -> Vec<MarkerInstance>
         .collect();
 
     // Resolve each marker to its claiming layer's `(z_index, opacity)`, or drop it
-    // when no layer accepts it. `opacity_by_id` carries the per-marker alpha across
-    // the stacking sort (which reorders by id).
+    // when no layer accepts it. The claiming layer's opacity is carried on the
+    // `StackingEntry` itself, so it survives the stacking sort (which reorders by
+    // id) with no side lookup afterward.
     let mut entries = Vec::new();
-    let mut opacity_by_id: HashMap<MarkerId, f32> = HashMap::new();
     for marker in store.iter() {
         let resolved = if marker_layers.is_empty() {
             Some((DEFAULT_LAYER_Z, DEFAULT_LAYER_OPACITY))
@@ -312,9 +346,9 @@ pub(crate) fn build_marker_instances(state: &RenderState) -> Vec<MarkerInstance>
             entries.push(StackingEntry::new(
                 marker,
                 z_index,
+                opacity,
                 store.is_selected(marker.id),
             ));
-            opacity_by_id.insert(marker.id, opacity);
         }
     }
 
@@ -324,14 +358,10 @@ pub(crate) fn build_marker_instances(state: &RenderState) -> Vec<MarkerInstance>
         let Some(marker) = store.get(entry.id) else {
             continue;
         };
-        // The layer opacity resolved above; multiplied with any per-marker alpha
-        // inside `marker_to_instance` (per-marker alpha is 1.0 until animation,
-        // Phase 4). Falls back to fully opaque defensively.
-        let opacity = opacity_by_id
-            .get(&entry.id)
-            .copied()
-            .unwrap_or(DEFAULT_LAYER_OPACITY);
-        if let Some(instance) = marker_to_instance(marker, opacity) {
+        // The claiming layer's opacity (from the entry); multiplied with any
+        // per-marker alpha inside `marker_to_instance` (per-marker alpha is 1.0
+        // until animation, Phase 4).
+        if let Some(instance) = marker_to_instance(marker, entry.opacity, origin_z0) {
             instances.push(instance);
         }
     }
@@ -343,16 +373,17 @@ pub(crate) fn build_marker_instances(state: &RenderState) -> Vec<MarkerInstance>
 /// shader. Operates in `f64` (the coupling under test is the transform assembly +
 /// rotation direction, not f32 rounding).
 ///
-/// Steps (identical to the shader): unrotated screen offset `(world_pos_z0 −
-/// center_z0)·scale` from `focal_px` → NDC → rotate about `focal_ndc` with the
-/// `ViewRotation` terms `rot = (a, b, d, e)` → back to px. This is the forward
-/// world→screen rotation, matching the engine's tile display and the (fixed)
-/// `osm_renderer::project_geo_to_screen`.
+/// Steps (identical to the shader): unrotated screen offset `(rel_offset_z0 +
+/// origin_minus_center)·scale` from `focal_px` → NDC → rotate about `focal_ndc`
+/// with the `ViewRotation` terms `rot = (a, b, d, e)` → back to px. The two small
+/// operands sum to `world_z0 − camera_center` (the floating-origin split), matching
+/// the shader; this is the forward world→screen rotation, matching the engine's
+/// tile display and the (fixed) `osm_renderer::project_geo_to_screen`.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn project_marker_anchor_px(
-    world_pos_z0: (f64, f64),
-    center_z0: (f64, f64),
+    rel_offset_z0: (f64, f64),
+    origin_minus_center: (f64, f64),
     scale: f64,
     focal_px: (f64, f64),
     viewport_px: (f64, f64),
@@ -360,8 +391,8 @@ pub(crate) fn project_marker_anchor_px(
     rot: (f64, f64, f64, f64),
 ) -> (f64, f64) {
     let (w, h) = viewport_px;
-    let off_x = (world_pos_z0.0 - center_z0.0) * scale;
-    let off_y = (world_pos_z0.1 - center_z0.1) * scale;
+    let off_x = (rel_offset_z0.0 + origin_minus_center.0) * scale;
+    let off_y = (rel_offset_z0.1 + origin_minus_center.1) * scale;
     let unrot_px = (focal_px.0 + off_x, focal_px.1 + off_y);
     let unrot_ndc = (unrot_px.0 / w * 2.0 - 1.0, 1.0 - unrot_px.1 / h * 2.0);
     let p = (unrot_ndc.0 - focal_ndc.0, unrot_ndc.1 - focal_ndc.1);
@@ -586,8 +617,9 @@ impl MarkerPipeline {
     /// path), this ALWAYS opens the render pass, even at zero instances: the bench
     /// needs the empty pass to run so the `frame(0)` baseline measures the pass's
     /// fixed begin/end overhead (`added-cost = frame(N) − frame(0)`). At zero
-    /// instances it opens the pass and issues no draw. Bench-only.
-    #[cfg(feature = "marker-render")]
+    /// instances it opens the pass and issues no draw. Bench-only — gated on
+    /// `desktop` (the bench's feature) so `android-renderer` doesn't carry it.
+    #[cfg(feature = "desktop")]
     pub(crate) fn encode_timed(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -637,7 +669,7 @@ impl MarkerPipeline {
 /// triangle/pin) with fill + stroke + antialiased edge, output premultiplied.
 const MARKER_SHADER: &str = r#"
 struct MarkerUniform {
-    center_z0: vec2<f32>,
+    origin_minus_center: vec2<f32>,   // R - camera_center (z0), f64-computed on CPU
     focal_px: vec2<f32>,
     viewport_px: vec2<f32>,
     focal_ndc: vec2<f32>,
@@ -661,7 +693,7 @@ struct VertexOutput {
 @vertex
 fn vs_main(
     @location(0) quad: vec2<f32>,
-    @location(1) world_pos_z0: vec2<f32>,
+    @location(1) rel_offset_z0: vec2<f32>,
     @location(2) size_px: f32,
     @location(3) screen_rotation: f32,
     @location(4) color: vec4<f32>,
@@ -692,9 +724,15 @@ fn vs_main(
     let w = u.viewport_px.x;
     let h = u.viewport_px.y;
 
-    // 1) Unrotated screen-pixel offset of the anchor. world(p,z)=world(p,0)*2^z,
-    //    so the factor is 2^zoom = u.scale (no extra 256 — baked into z0 world).
-    let off = (world_pos_z0 - u.center_z0) * u.scale;
+    // 1) Unrotated screen-pixel offset of the anchor. Floating origin: the CPU
+    //    split `rel_offset_z0 = world_z0 - R` and `origin_minus_center = R -
+    //    camera_center` (both f64-computed, cast small) sum here to `world_z0 -
+    //    camera_center` — WITHOUT the catastrophic f32 cancellation of subtracting
+    //    two near-equal ~150-magnitude absolute positions in-shader (that error,
+    //    amplified by *2^zoom, broke AC-3 above ~z16). Both operands are tiny, so
+    //    the sum is f32-precise. world(p,z)=world(p,0)*2^z ⇒ factor is 2^zoom =
+    //    u.scale (no extra 256 — baked into z0 world).
+    let off = (rel_offset_z0 + u.origin_minus_center) * u.scale;
     let unrot_px = u.focal_px + off;
 
     // 2) Map rotation about the focal point, applied in NDC with the ViewRotation
@@ -829,13 +867,15 @@ mod tests {
                 .markers_mut()
                 .upsert(marker_with(id, MarkerIcon::default()));
         }
-        let instances = build_marker_instances(&state);
+        // Origin (0,0) → `rel_offset_z0` equals the absolute z0 world position.
+        let instances = build_marker_instances(&state, (0.0, 0.0));
 
         // M markers -> M instances.
         assert_eq!(instances.len(), 5);
-        // z0 world-pixel magnitude stays within the zoom-0 world size (256).
+        // With origin (0,0) the stored offset IS the z0 world position, so it stays
+        // within the zoom-0 world size (256).
         for instance in &instances {
-            let [x, y] = instance.world_pos_z0;
+            let [x, y] = instance.rel_offset_z0;
             assert!((0.0..=256.0).contains(&x), "x {x} outside z0 world");
             assert!((0.0..=256.0).contains(&y), "y {y} outside z0 world");
         }
@@ -847,7 +887,7 @@ mod tests {
         state
             .markers_mut()
             .upsert(marker_with(1, MarkerIcon::Icon(IconId(42))));
-        let instances = build_marker_instances(&state);
+        let instances = build_marker_instances(&state, (0.0, 0.0));
 
         assert_eq!(instances.len(), 1);
         let default = DefaultPointStyle::default();
@@ -860,7 +900,7 @@ mod tests {
     #[test]
     fn empty_store_builds_no_instances() {
         let state = RenderState::new();
-        assert!(build_marker_instances(&state).is_empty());
+        assert!(build_marker_instances(&state, (0.0, 0.0)).is_empty());
     }
 
     // --- T-10: markers × layers resolution (first-match-wins, AC-5/27) -------
@@ -907,7 +947,7 @@ mod tests {
         add_marker_layer(&mut state, "high", 10, 0.75, MarkerFilter::All);
         state.markers_mut().upsert(styled_marker(1, "cafe", 16.0));
 
-        let instances = build_marker_instances(&state);
+        let instances = build_marker_instances(&state, (0.0, 0.0));
         // First-match-wins: exactly one instance (AC-2 single draw), under "low".
         assert_eq!(instances.len(), 1);
         assert_eq!(
@@ -937,7 +977,7 @@ mod tests {
         state.markers_mut().upsert(styled_marker(1, "hotel", 16.0));
 
         assert!(
-            build_marker_instances(&state).is_empty(),
+            build_marker_instances(&state, (0.0, 0.0)).is_empty(),
             "a marker accepted by no visible/matching layer is not drawn"
         );
     }
@@ -963,7 +1003,7 @@ mod tests {
         state.markers_mut().upsert(styled_marker(1, "high", 20.0));
         state.markers_mut().upsert(styled_marker(2, "low", 10.0));
 
-        let instances = build_marker_instances(&state);
+        let instances = build_marker_instances(&state, (0.0, 0.0));
         assert_eq!(instances.len(), 2);
         // Draw order = ascending layer z_index: bottom (z 0) first, top (z 10) last
         // so the higher-z layer paints on top (AC-27).
@@ -977,7 +1017,7 @@ mod tests {
         add_marker_layer(&mut state, "pins", 0, 0.4, MarkerFilter::All);
         state.markers_mut().upsert(styled_marker(1, "cafe", 16.0));
 
-        let instances = build_marker_instances(&state);
+        let instances = build_marker_instances(&state, (0.0, 0.0));
         assert_eq!(instances.len(), 1);
         assert_eq!(instances[0].alpha, 0.4);
     }
@@ -988,7 +1028,7 @@ mod tests {
         state.markers_mut().upsert(styled_marker(1, "cafe", 16.0));
         state.markers_mut().upsert(styled_marker(2, "hotel", 16.0));
 
-        let instances = build_marker_instances(&state);
+        let instances = build_marker_instances(&state, (0.0, 0.0));
         // Every marker drawn under the implicit default layer, fully opaque.
         assert_eq!(instances.len(), 2);
         assert!(instances.iter().all(|instance| instance.alpha == 1.0));
@@ -1012,7 +1052,7 @@ mod tests {
             .set_camera(MapCamera::new(0.0, 0.0, 5.0).unwrap())
             .unwrap();
         assert!(
-            build_marker_instances(&state).is_empty(),
+            build_marker_instances(&state, (0.0, 0.0)).is_empty(),
             "a layer out of its zoom range contributes nothing"
         );
 
@@ -1020,7 +1060,7 @@ mod tests {
         state
             .set_camera(MapCamera::new(0.0, 0.0, 15.0).unwrap())
             .unwrap();
-        assert_eq!(build_marker_instances(&state).len(), 1);
+        assert_eq!(build_marker_instances(&state, (0.0, 0.0)).len(), 1);
     }
 
     // AC-2: a SINGLE instanced draw regardless of marker count, exercised on a
@@ -1056,7 +1096,9 @@ mod tests {
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
         let uniform = MarkerUniform {
-            center_z0: [128.0, 128.0],
+            // Origin == camera center (rebased) and instance offset 0 → the marker
+            // lands on the focal point; this test only asserts the draw-call count.
+            origin_minus_center: [0.0, 0.0],
             focal_px: [32.0, 32.0],
             viewport_px: [64.0, 64.0],
             focal_ndc: [0.0, 0.0],
@@ -1068,7 +1110,7 @@ mod tests {
         pipeline.write_uniform(&queue, &uniform);
 
         let sample = MarkerInstance {
-            world_pos_z0: [128.0, 128.0],
+            rel_offset_z0: [0.0, 0.0],
             size_px: 16.0,
             screen_rotation: 0.0,
             color: [0.2, 0.5, 1.0, 1.0],

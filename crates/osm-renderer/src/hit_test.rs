@@ -146,6 +146,9 @@ pub fn hit_test(
         entries.push(StackingEntry::new(
             candidate.marker,
             candidate.z_index,
+            // Opacity is irrelevant to hit-testing (it never touches the stacking
+            // key); the footprint scan only needs the ordering, so pass 1.0.
+            1.0,
             candidate.is_selected,
         ));
     }

@@ -126,16 +126,19 @@ impl MarkerStore {
 /// Resolved ordering-key inputs for one renderable marker (AC-29).
 ///
 /// A pure, GPU-free carrier: each entry pairs a marker's identity/latitude with
-/// the layer `z_index` it was emitted under and whether it draws on top
-/// (`pinned` OR selected — selection counts as pinned-for-ordering). Kept
-/// deliberately small so the stacking order can be computed and tested without
-/// any screen/GPU types.
+/// the layer `z_index` it was emitted under, the claiming layer's `opacity`, and
+/// whether it draws on top (`pinned` OR selected — selection counts as
+/// pinned-for-ordering). Kept deliberately small so the stacking order can be
+/// computed and tested without any screen/GPU types.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StackingEntry {
     /// Layer `z_index` the marker was emitted under (lower drawn first).
     pub z_index: i32,
     /// Whether the marker draws on top of its peers — `pinned` OR selected.
     pub on_top: bool,
+    /// Claiming layer's opacity in `0..=1`, carried through the stacking sort so
+    /// the consumer reads it straight off the reordered entry (no side lookup).
+    pub opacity: f32,
     /// Geographic latitude, used for the descending-latitude tiebreak.
     pub lat: f64,
     /// Stable final tiebreak.
@@ -143,13 +146,15 @@ pub struct StackingEntry {
 }
 
 impl StackingEntry {
-    /// Build an entry from a marker plus its resolved layer `z_index` and
-    /// selection state. `on_top` folds `pinned` and selection together per
-    /// AC-29 (a selected marker gains pinned-for-ordering semantics).
-    pub fn new(marker: &Marker, z_index: i32, is_selected: bool) -> Self {
+    /// Build an entry from a marker plus its resolved layer `z_index`, that
+    /// layer's `opacity`, and the marker's selection state. `on_top` folds
+    /// `pinned` and selection together per AC-29 (a selected marker gains
+    /// pinned-for-ordering semantics).
+    pub fn new(marker: &Marker, z_index: i32, opacity: f32, is_selected: bool) -> Self {
         Self {
             z_index,
             on_top: marker.options.pinned || is_selected,
+            opacity,
             lat: marker.lat,
             id: marker.id,
         }
@@ -356,6 +361,7 @@ mod tests {
         StackingEntry {
             z_index,
             on_top,
+            opacity: 1.0,
             lat,
             id,
         }
@@ -462,14 +468,15 @@ mod tests {
         let plain = marker(2, "shop");
 
         // pinned == true regardless of selection
-        assert!(StackingEntry::new(&pinned, 0, false).on_top);
+        assert!(StackingEntry::new(&pinned, 0, 1.0, false).on_top);
         // selection alone flips on_top for a non-pinned marker
-        assert!(StackingEntry::new(&plain, 0, true).on_top);
+        assert!(StackingEntry::new(&plain, 0, 1.0, true).on_top);
         // neither pinned nor selected
-        assert!(!StackingEntry::new(&plain, 0, false).on_top);
+        assert!(!StackingEntry::new(&plain, 0, 1.0, false).on_top);
 
-        let e = StackingEntry::new(&plain, 7, false);
+        let e = StackingEntry::new(&plain, 7, 0.4, false);
         assert_eq!(e.z_index, 7);
+        assert_eq!(e.opacity, 0.4);
         assert_eq!(e.id, 2);
         assert_eq!(e.lat, plain.lat);
     }

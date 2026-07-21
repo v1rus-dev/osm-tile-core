@@ -161,6 +161,10 @@ pub struct MarkerBench {
     readback_buffer: Option<wgpu::Buffer>,
     state: RenderState,
     frame_index: u64,
+    /// Floating-origin reference `R` (z0 world pixels) the instance buffer is built
+    /// against; the per-frame uniform carries `R − camera_center`. Fixed at the
+    /// distribution box center so markers stay near `R` (small `rel_offset_z0`).
+    origin_z0: (f64, f64),
 }
 
 impl MarkerBench {
@@ -267,6 +271,16 @@ impl MarkerBench {
             readback_buffer,
             state,
             frame_index: 0,
+            // Re-base the floating origin to the marker box center once; the camera
+            // only oscillates ±0.02° around it, so `R − camera_center` stays tiny.
+            origin_z0: GeoPoint::new(BOX_CENTER_LAT, BOX_CENTER_LON)
+                .ok()
+                .and_then(|c| {
+                    MapProjection::WebMercator
+                        .project_to_world_pixels(c, 0)
+                        .ok()
+                })
+                .unwrap_or((0.0, 0.0)),
         })
     }
 
@@ -297,7 +311,7 @@ impl MarkerBench {
                 .markers_mut()
                 .upsert_many(generate_markers(scenario.count, scenario.distribution));
         }
-        let instances = build_marker_instances(&self.state);
+        let instances = build_marker_instances(&self.state, self.origin_z0);
         self.pipeline
             .upload_instances(&self.gpu.device, &self.gpu.queue, &instances);
         self.frame_index = 0;
@@ -310,7 +324,7 @@ impl MarkerBench {
         // Camera-only update: no instance rebuild (the instance buffer was built in
         // `prepare`). Only the per-frame uniform is rewritten.
         let _ = self.state.set_camera(camera);
-        let uniform = build_uniform(camera);
+        let uniform = build_uniform(camera, self.origin_z0);
         self.pipeline.write_uniform(&self.gpu.queue, &uniform);
 
         match self.timing {
@@ -408,8 +422,9 @@ fn camera_at(i: u64) -> MapCamera {
 /// Build the per-frame marker uniform for `camera` (no content insets → focal is
 /// the surface center). Mirrors `android_renderer::render_markers`' uniform
 /// assembly; the rotation terms reproduce `ViewRotation::new` (see
-/// [`view_rotation_terms`]).
-fn build_uniform(camera: MapCamera) -> MarkerUniform {
+/// [`view_rotation_terms`]). `origin_z0` is the instance buffer's floating-origin
+/// reference `R`; the uniform carries `R − camera_center` (f64-computed).
+fn build_uniform(camera: MapCamera, origin_z0: (f64, f64)) -> MarkerUniform {
     let width = VIEWPORT_W as f32;
     let height = VIEWPORT_H as f32;
     let center_z0 = GeoPoint::new(camera.center_lat, camera.center_lon)
@@ -420,12 +435,13 @@ fn build_uniform(camera: MapCamera) -> MarkerUniform {
                 .ok()
         })
         .unwrap_or((0.0, 0.0));
+    let origin_minus_center = (origin_z0.0 - center_z0.0, origin_z0.1 - center_z0.1);
     // Zero insets: focal is the surface center → NDC (0, 0), px (w/2, h/2).
     let focal_ndc = (0.0_f32, 0.0_f32);
     let focal_px = (width * 0.5, height * 0.5);
     let rot = view_rotation_terms(camera.bearing_radians(), width, height);
     MarkerUniform {
-        center_z0: [center_z0.0 as f32, center_z0.1 as f32],
+        origin_minus_center: [origin_minus_center.0 as f32, origin_minus_center.1 as f32],
         focal_px: [focal_px.0, focal_px.1],
         viewport_px: [width, height],
         focal_ndc: [focal_ndc.0, focal_ndc.1],

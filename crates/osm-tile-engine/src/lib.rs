@@ -35,8 +35,10 @@ mod marker_render;
 // CPU-poll timing, scripted pan/zoom/rotate path). Public so the out-of-crate
 // `benches/marker_pass.rs` target can drive the instanced marker pass through a
 // stable API without reaching into the engine's private GPU internals. Gated on
-// `marker-render` (which the GPU builds enable); never part of a mobile build.
-#[cfg(feature = "marker-render")]
+// `desktop` (the only build that runs the bench): it reads `/proc/cpuinfo` and
+// creates a headless GPU device, so it must stay out of the shipped
+// `android-renderer` artifact (which also enables `marker-render`).
+#[cfg(feature = "desktop")]
 pub use marker_render::bench as marker_bench;
 
 // Pure tile-scheduling logic used by the shared GPU core — gate it alongside.

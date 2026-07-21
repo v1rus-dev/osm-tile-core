@@ -15,7 +15,11 @@
 
 mod pipeline;
 
-#[cfg(feature = "marker-render")]
+// The bench module reads `/proc/cpuinfo` and stands up a headless GPU device; it
+// is bench-only support and must NOT ship in the Android artifact. Gated on
+// `desktop` (which enables `marker-render`), so `android-renderer` — which also
+// enables `marker-render` — excludes it.
+#[cfg(feature = "desktop")]
 pub mod bench;
 
 #[cfg(test)]
@@ -25,6 +29,11 @@ pub(crate) use pipeline::{MarkerInstance, MarkerPipeline, MarkerUniform, build_m
 /// A windowless wgpu device plus the adapter metadata the caller needs to make
 /// decisions (feature probing) and to report the reference machine (the AC-6
 /// bench records the GPU/backend from `adapter_info`).
+///
+/// Compiled only for the desktop bench (`desktop`) and the crate's own tests;
+/// never in the shipped `android-renderer` artifact (no headless-device creation
+/// there — see the `bench` module gate above).
+#[cfg(any(feature = "desktop", test))]
 pub(crate) struct HeadlessGpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -54,6 +63,10 @@ pub(crate) struct HeadlessGpu {
 ///
 /// Returns `None` when no adapter is available (e.g. a headless CI sandbox with
 /// no GPU), so callers (tests/bench) can skip gracefully instead of failing.
+///
+/// Same gate as [`HeadlessGpu`]: desktop bench + tests only, never shipped in the
+/// Android artifact.
+#[cfg(any(feature = "desktop", test))]
 pub(crate) async fn create_headless_device(
     desired_features: wgpu::Features,
 ) -> Option<HeadlessGpu> {
