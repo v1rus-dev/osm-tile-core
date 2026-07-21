@@ -248,6 +248,9 @@ pub fn visible_tiles(
         let mut min_dy = f64::INFINITY;
         let mut max_dy = f64::NEG_INFINITY;
         for (corner_x, corner_y) in corner_offsets {
+            // Inverse (coverage) rotation direction — this maps screen->world for
+            // the covered bbox, so it is the OPPOSITE sign of the forward
+            // world->screen rotation in `project_geo_to_screen`. Do not align them.
             let rotated_x = corner_x * cos - corner_y * sin;
             let rotated_y = corner_x * sin + corner_y * cos;
             min_dx = min_dx.min(rotated_x);
@@ -340,26 +343,34 @@ pub fn position_tile(
 /// continuous-zoom scale → **rotation about `focal_px` by the camera bearing** →
 /// content-inset offset (folded into `focal_px`).
 ///
-/// # Convention (matched to `visible_tiles`, do not diverge)
+/// # Rotation direction (must match the displayed tile content, NOT `visible_tiles`)
 ///
-/// This is the pixel-space representation of the same rotation the engine's NDC
-/// `ViewRotation` is derived from. To keep them numerically in agreement it
-/// reuses the exact conventions already in this file:
+/// Surprising but load-bearing: this forward transform rotates in the **opposite**
+/// direction to `visible_tiles`, and that is correct. Markers must stay glued to
+/// tile content under rotation (AC-3), and tile content is displayed via the
+/// engine's `ViewRotation`, which in pixel space (y-down) is the rotation (V):
+/// `x' = x·cos θ + y·sin θ`, `y' = −x·sin θ + y·cos θ`
+/// (see `android_renderer::tile_intersects_viewport` — the shipped bearing
+/// feature — and `ViewRotation::new`). This forward world->screen mapping must
+/// therefore use (V) as well.
+///
+/// `visible_tiles` uses the opposite sign because it computes tile **coverage**
+/// (screen->world, the INVERSE mapping) and legitimately needs the inverse-
+/// direction rotation. Do NOT "align" the two to the same sign — they are
+/// deliberately inverse.
+///
+/// Everything else reuses the exact conventions already in this file:
 /// * the reference zoom + scale are `lower_tile_zoom()` and
 ///   `2^(camera.zoom − lower_tile_zoom)` — identical to `visible_tiles`;
 /// * the unrotated screen offset is `(world − center) · scale`, then translated
 ///   by `focal_px` — identical to the per-tile projection in `visible_tiles`
 ///   (`screen_x_px = (tile_world_left_px − center_x) · scale + focal_x`) and
-///   `position_tile`;
-/// * the rotation uses the same sign/formula as the inlined rotation in
-///   `visible_tiles` and the `rotate` reference helper — counter-clockwise in a
-///   y-up frame: `x' = x·cos θ − y·sin θ`, `y' = x·sin θ + y·cos θ`, with
-///   `θ = camera.bearing_radians()`. The `bearing == 0` fast path skips the trig
-///   and reduces exactly to the unrotated projection.
+///   `position_tile`.
 ///
-/// Rotation is scale-invariant, so applying it to the post-scale screen offset
-/// (here) is equivalent to the pre-scale world offset `visible_tiles` rotates for
-/// its coverage bbox — same sign, same pivot.
+/// The `bearing == 0` fast path skips the trig and reduces exactly to the
+/// unrotated projection (both sign conventions agree at θ = 0). Rotation is
+/// scale-invariant, so applying (V) to the post-scale screen offset (here) is
+/// equivalent to rotating the pre-scale world offset by the same pivot.
 pub fn project_geo_to_screen(
     camera: MapCamera,
     viewport: RenderViewport,
@@ -381,16 +392,18 @@ pub fn project_geo_to_screen(
     let offset_x = (world_x - center_x) * scale;
     let offset_y = (world_y - center_y) * scale;
 
-    // Rotate about the focal pivot by the bearing, matching the sign convention
-    // of the inlined `visible_tiles` rotation and the `rotate` helper.
+    // Rotate about the focal pivot by the bearing. This forward world->screen
+    // transform must match how tile content is actually displayed on screen, so
+    // it uses the engine's pixel-space `ViewRotation` direction (V) — the
+    // INVERSE of the coverage rotation in `visible_tiles` (see the doc comment).
     let angle = camera.bearing_radians();
     let (rotated_x, rotated_y) = if angle == 0.0 {
         (offset_x, offset_y)
     } else {
         let (sin, cos) = angle.sin_cos();
         (
-            offset_x * cos - offset_y * sin,
-            offset_x * sin + offset_y * cos,
+            offset_x * cos + offset_y * sin,
+            -offset_x * sin + offset_y * cos,
         )
     };
 
@@ -670,15 +683,17 @@ mod tests {
     #[test]
     fn ac3_bearing_ninety_inset_camera_maps_geo_to_predicted_pixel() {
         // AC-3 (hardcoded sign anchor). bearing 90° (sin=1, cos=0) sends the +x
-        // world offset onto +screen-y via `y' = x·sin + y·cos`; a bug flipping the
-        // rotation sign would land at 42, not 298, so this pins the convention
-        // against a mirrored-formula regression. lat 0 keeps the mercator-y at the
-        // world center (dy = 0) so the whole expected pixel is exact integers.
+        // world offset onto −screen-y (UP / north) via the forward rotation (V)
+        // `y' = −x·sin + y·cos`; a bug flipping the rotation sign back to the
+        // coverage (inverse) direction would land at 298, not 42, so this pins the
+        // convention against a mirrored-formula regression. lat 0 keeps the
+        // mercator-y at the world center (dy = 0) so the pixel is exact integers.
         //
         // viewport 400×300, insets left 80 / top 40 ⇒ focal = ((80+400)/2,
         // (40+300)/2) = (240, 170). At z2 (scale 1) center (0,0) → world (512,512),
-        // point (0, 45) → world (640, 512) ⇒ dx = 128, dy = 0. Rotated by 90°:
-        // (rx, ry) = (−dy, dx) = (0, 128) ⇒ screen = (240, 298).
+        // point (0, 45) → world (640, 512) ⇒ dx = 128, dy = 0. Rotated by 90° via
+        // (V): (rx, ry) = (dx·cos + dy·sin, −dx·sin + dy·cos) = (0, −128) ⇒
+        // screen = (240, 170 − 128) = (240, 42).
         let camera = MapCamera {
             bearing: 90.0,
             ..MapCamera::new(0.0, 0.0, 2.0).unwrap()
@@ -691,7 +706,7 @@ mod tests {
 
         let (sx, sy) = project_geo_to_screen(camera, viewport, point).unwrap();
         assert!((sx - 240.0).abs() <= 1.0, "screen x = {sx}, expected 240");
-        assert!((sy - 298.0).abs() <= 1.0, "screen y = {sy}, expected 298");
+        assert!((sy - 42.0).abs() <= 1.0, "screen y = {sy}, expected 42");
     }
 
     #[test]
@@ -727,8 +742,10 @@ mod tests {
         let dy = (world_y - center_y) * scale;
         let angle = 30.0_f64.to_radians();
         let (sin, cos) = angle.sin_cos();
-        let rx = dx * cos - dy * sin;
-        let ry = dx * sin + dy * cos;
+        // Forward rotation (V) — same direction as the displayed tile content
+        // (engine `ViewRotation`), the inverse of `visible_tiles`' coverage sign.
+        let rx = dx * cos + dy * sin;
+        let ry = -dx * sin + dy * cos;
         let (focal_x, focal_y) = viewport.focal_px();
         let expected = (focal_x + rx, focal_y + ry);
 
