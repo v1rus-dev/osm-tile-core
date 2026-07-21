@@ -1,0 +1,29 @@
+# Progress: Marker System Phase 2 — Core Clustering
+
+> Plan: ./plan.md · Tasks: ./tasks.md
+
+## Status
+- [x] T-1 — Pure grouping-only clustering module
+- [x] T-2 — Config: algorithm on ClusterOptions + Radial default
+- [x] T-3 — Per-marker `clusterable` opt-out + runtime setter
+- [x] T-4 — MarkerLayer cluster appearance field
+- [x] T-5 — Refactor MapState clustering onto the shared module (mobile parity)
+- [x] T-6 — GPU collapse in build_marker_instances
+- [x] T-7 — AC-25-safe snapped-zoom recompute trigger
+- [x] T-8 — Cluster hit-testing
+- [x] T-9 — Clustering bench (AC-18) + frame-cost re-run + harness toggle
+- [x] T-10 — Wiring, exports, docs & spec receipts
+
+## Learnings
+<!-- Append one line per completed task: surprises, gotchas, decisions taken during implementation. -->
+- FINALIZE (quality gate) PASS, 1 round. Phase-0 deep-scan caught a CRITICAL all prior reviews+red-team missed: stale clusters when zooming OUT of the band (gate only armed on active-at-new-zoom; active→inactive never rebuilt → clusters persisted above max_zoom). Fixed with `buffer_is_clustered` flag + regression test. Also fixed: arch M1 dedup `MarkerLayer::clusters_at`, M2/m5 `Marker::is_clusterable(selected)`, perf MAJOR double-projection of singletons (`instance_from_z0` reuse cached z0), perf minors (merged HashMaps, sort_unstable, preallocate). Perf worst-case (multi-cell adjacent-dense) empirically REFUTED: new AdjacentDenseGrid fixture 10k p95 0.53ms (density forces collapse → few seeds, so "n seeds × 9×cap" is unrealisable). Final gate: workspace 143, desktop 71, mobile 18, clippy 0-err, fmt clean, AC-26 mobile graph wgpu-free. Receipts: swarm-report/marker-phase2-clustering-{finalize,quality}.md. Nothing committed.
+- T-10: all clustering public types already re-exported from `osm-renderer/lib.rs` (clustering/hit_test/`stacking_cmp`) — no export edits needed; the LSP "unused import lib.rs:4" hint was stale (line 4 is `pub mod hit_test;`, a public module decl — clippy confirms 0 warnings). No new error variant — validation reuses `InvalidClusterRadius`/`InvalidClusterMinPoints`. Spec receipts: AC-14/15/18 delivered, AC-16/17 PARTIAL (count label + pinned-visible clause deferred). Full-workspace gate green; AC-26 `cargo tree` mobile graph empty of wgpu/glyphon/etagere/resvg/usvg/tiny-skia.
+- T-2: `ClusterAlgorithm::Radial` added + made `#[default]` (Grid kept), `ClusterOptions.algorithm` added defaulting Radial; only construction sites were 3 tests using `..default()` so no other edits. osm-renderer 89→90 tests green; no-default build clean.
+- T-1: `clustering.rs` pure module — `cluster()` sorts input by id first (order-independence), Radial (spatial-hash, per-cell `live` counter for O(1) dense check, `DENSE_CELL_CAP=256` wholesale-bucket for seed AND dense-neighbour cells → O(n) ceiling) + Grid; min_points/non-clusterable centralized. 8 tests incl. determinism + dense-cap. osm-renderer 93→101, no-default clean, clippy clean.
+- T-9: CPU clustering bench (uniform+adversarial-dense, 1k/10k, manual p95 wall-clock, splitmix64 no rand-dep) runs before GPU early-return; in-frame recompute bench (build_marker_instances+upload+render in timed_frame); desktop HUD cluster toggle+radius. **AC-18 PASS: CPU 10k uniform 2.32ms / dense 2.50ms, in-frame 10k 2.09ms — all under 4ms/16ms.** §7 contingency NOT triggered. Adversarial-dense split into hotspot(cap) + straddle-grid(pairwise) since 0.75×radius spacing can't fill a radius-sized cell past 256; +unit test cap fires. engine desktop 66→69.
+- T-8: `HitTarget`→enum `Marker(id)|Cluster{members}` (no id this phase, dropped Copy/Eq); `HitCandidate`→enum `marker()/cluster()` ctors (dropped Copy); `MarkerFootprint.id`→`target: HitTarget` + `for_cluster(...)`; `hit_test` now `Vec<(StackingEntry,MarkerFootprint)>` sorted by pub `stacking_cmp`, no HashMap. NO engine call sites (Phase 3). +4 tests, osm-renderer 105→109. NOTE: added `member_ids` param to `for_cluster` (needed to set target) — disclosed deviation.
+- T-7: worker `last_cluster_zoom: Option<u32>` + `clustering_active_at(snapped)` (full parity: cluster.is_some && visible && layer zoom-range && snapped<=opts.max_zoom; omits filter.matches by design) armed in `prepare_marker_instances` before `take_markers_dirty`, recorded in rebuild block + reset in `force_marker_resync`. 7 tests (a)-(g); idle-frame AC-25 tests still green. engine desktop 59→66. Tests drive crossing via set_camera+prepare_marker_instances (no queue).
+- T-6: `stacking_cmp` made pub (+lib export); `build_marker_instances` restructured to `Vec<(StackingEntry,MarkerInstance)>` (no post-sort store.get), per-layer clustering via `push_clustered_layer` (world_px = z0·2^snapped for grouping only; centroid rel_offset_z0 = mean z0 − origin, units matched to marker_to_instance); rep fields per §3 (min/max 0/MAX, anchor .5/.5, lat=mean member.lat). 8 new tests. engine desktop 51→59, marker_render 26; osm-renderer 105; mobile/no-default clean. NOTE actual desktop per-crate test count is 59 (not the "~160" in prompt).
+- T-5: `MapState::cluster_markers` now delegates to `clustering::cluster` with `ClusterAlgorithm::Grid` + `min_points:2`; lat/lon mean centroid + `cluster:{z}:{x}:{y}` id re-derived from min-id member; 6 pre-existing tests green 1:1, +3 new (pinned/clusterable exclusion, id-format). osm-renderer 102→105, mobile 18 green.
+- T-4: `MarkerLayer.cluster_style: ClusterStyle` added (defaults live in `MarkerLayer::new`, no Default impl); all sites use `new()`/struct-update so none needed hand-edit; `Clone+PartialEq` on MarkerLayer/MapLayer preserved. osm-renderer 101→102.
+- T-3: `MarkerOptions.clusterable: bool` (default true, always-valid, distinct from pinned) + `MarkerStore::set_clusterable(id,bool)->bool` (bump-on-change). All 14 `MarkerOptions{` sites use `..default()` → no other edits. osm-renderer 90→93; mobile+desktop+no-default build clean (only pre-existing apply_linear dead-code warn).
