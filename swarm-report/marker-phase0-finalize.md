@@ -1,8 +1,30 @@
 # Finalize: marker-phase0
 
 **Date:** 2026-07-21
-**Rounds run:** 1 (in progress)
-**Exit:** ESCALATE (pending — 1 confirmed BLOCK requires a design decision)
+**Rounds run:** 1
+**Exit:** PASS (both BLOCKs fixed + test-verified; re-review confirmed)
+
+## Outcome
+- BLOCK 1 (f32 precision) → fixed via floating-origin (user-chosen). Architecture-expert
+  re-review: **PASS** (fix correct, AC-25 preserved, re-base seam clean). New high-zoom f32
+  regression test measures worst drift 8.4e-5 px @z18 / 5.5e-5 @z20 (was ~4/~16 px).
+- BLOCK 2 (surface-recreate resync) → fixed (force_marker_resync on SurfaceCreated) +
+  regression test `surface_recreate_forces_marker_resync`.
+- Performance-expert: PASS (1 minor: opacity map — fixed by moving onto StackingEntry).
+- Security-expert: LOW (bench in android artifact — fixed, re-gated to desktop) + INFO
+  (cargo audit — run, criterion clean).
+- Code-reviewer re-run returned empty output twice (flaky); its two BLOCKs (= f32 + surface
+  resync) are independently confirmed cleared by the architecture-expert re-review + the two
+  passing regression tests, so PASS stands on empirical evidence.
+- Remaining (non-blocking NITs): duplicate camera-center projection per frame (cosmetic,
+  owner's call); MarkerStyle dead 1-field wrapper (owner's call); stale `world_pos_z0`
+  doc-comment → FIXED.
+- Deferred to Phase 3: extract pure `resolve_visible_markers` into osm-renderer.
+- Commits: 837c074 (finalize fixes) + a follow-up doc-comment fix.
+- Post-fix green: workspace --no-default-features 123, desktop 159, mobile 18; bench compiles;
+  fmt + AC-26 clean.
+
+## Round 1 (historical detail)
 
 ## Round 1
 

@@ -2044,8 +2044,8 @@ impl RendererWorker {
         let camera = self.state.camera();
         let bearing_rad = camera.bearing_radians();
         // Marker per-frame camera inputs: continuous zoom + camera center in the
-        // zoom-0 world-pixel space (the space `MarkerInstance::world_pos_z0` is
-        // stored in). Computed unconditionally (one projection); the marker pass is
+        // zoom-0 world-pixel space (the space `MarkerInstance::rel_offset_z0` is
+        // expressed relative to, via the floating origin R). Computed unconditionally (one projection); the marker pass is
         // the only consumer. Rebuild the instance buffer first, but only if a marker
         // change is pending (AC-25) — a camera-only frame does no marker CPU work.
         #[cfg(feature = "marker-render")]
