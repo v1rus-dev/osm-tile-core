@@ -14,12 +14,14 @@ edition = "2024"
 [workspace.dependencies]
 async-trait = "0.1"
 # egui debug overlay for the desktop harness (dev-dependency of osm-tile-engine
-# only; never enters the shipped cdylib/staticlib graph). Versions verified
-# compatible with wgpu 29 + winit 0.30.13. egui-winit is pinned x11-only to match
-# the workspace winit config (wayland deliberately excluded — flagged transitive
+# only; never enters the shipped cdylib/staticlib graph). The overlay is drawn by
+# an in-house wgpu renderer (examples/desktop.rs) built on the engine's own wgpu,
+# so egui-wgpu is intentionally absent — the overlay tracks whatever wgpu the
+# engine uses instead of pinning its own. Only pure-UI `egui` (no wgpu/winit dep)
+# and input-only `egui-winit` remain. egui-winit is pinned x11-only to match the
+# workspace winit config (wayland deliberately excluded — flagged transitive
 # deps); egui-winit's default features enable winit's wayland, so they are off.
 egui = "0.35.0"
-egui-wgpu = "0.35.0"
 egui-winit = { version = "0.35.0", default-features = false, features = ["x11"] }
 env_logger = "0.11"
 geo-types = "0.7"
@@ -38,7 +40,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 uniffi = { version = "0.31.1" }
-wgpu = "29.0.1"
+wgpu = "30.0.0"
 # X11-only by design: the default (Wayland) winit stack pulls flagged quick-xml/ttf-parser
 # transitive deps (prior cargo-audit decision); the X11-only feature set is verified clean.
 winit = { version = "0.30.13", default-features = false, features = ["x11", "rwh_06"] }

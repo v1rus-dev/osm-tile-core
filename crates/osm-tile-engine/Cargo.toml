@@ -36,10 +36,14 @@ wgpu = { workspace = true, optional = true }
 # winit/env_logger never enter the shipped cdylib/staticlib dependency graph.
 [dev-dependencies]
 egui = { workspace = true }
-egui-wgpu = { workspace = true }
 egui-winit = { workspace = true }
 env_logger = { workspace = true }
 winit = { workspace = true }
+# Same wgpu the engine renders with (workspace-pinned): the desktop harness draws
+# its egui overlay through an in-house renderer, so the example needs wgpu types
+# directly. Inheriting the workspace pin guarantees a single wgpu instance shared
+# with the engine, so surface/device/view types match across the FrameOverlay seam.
+wgpu = { workspace = true }
 
 [[example]]
 name = "desktop"

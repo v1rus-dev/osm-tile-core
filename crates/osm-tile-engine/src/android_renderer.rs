@@ -3034,6 +3034,10 @@ impl GpuSurface {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 force_fallback_adapter: false,
                 compatible_surface: Some(&surface),
+                // wgpu 30 added limit bucketing (a fingerprinting mitigation for
+                // untrusted/web content); `false` keeps the native renderer's
+                // pre-30 behavior of exposing the adapter's real limits.
+                apply_limit_buckets: false,
             }))
             .map_err(|error| error.to_string())?;
         let required_limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
@@ -3101,11 +3105,11 @@ impl GpuSurface {
                 module: &shader,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<TexturedVertex>() as wgpu::BufferAddress,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &TEXTURED_VERTEX_ATTRIBUTES,
-                }],
+                })],
             },
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
@@ -3166,12 +3170,12 @@ impl GpuSurface {
                     module: &vector_shader,
                     entry_point: Some("vs_main"),
                     compilation_options: Default::default(),
-                    buffers: &[wgpu::VertexBufferLayout {
+                    buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<crate::vector_mesh::VectorVertex>()
                             as wgpu::BufferAddress,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &VECTOR_VERTEX_ATTRIBUTES,
-                    }],
+                    })],
                 },
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,
@@ -3671,7 +3675,8 @@ impl GpuSurface {
         }
 
         self.queue.submit(Some(encoder.finish()));
-        frame.present();
+        // wgpu 30 moved SurfaceTexture::present() onto the queue.
+        self.queue.present(frame);
         Some(stats)
     }
 
