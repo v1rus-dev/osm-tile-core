@@ -33,6 +33,7 @@ use osm_renderer::{
     ClusterOptions, ClusterRadius, DefaultPointStyle, GeoPoint, LayerId, Marker, MarkerFilter,
     MarkerIcon, MarkerLayer, MarkerOptions, MarkerShape, RgbaColor,
 };
+use osm_renderer::RenderViewport;
 use osm_tile_engine::MapCamera;
 use osm_tile_engine::android_renderer::{
     AndroidMapRenderer, FrameOverlay, TelemetrySnapshot, TileEvent, TileFormat, TilePipelineStage,
@@ -1080,6 +1081,52 @@ impl DesktopMap {
         });
     }
 
+    // Compute a cursor-anchored zoom to `new_zoom`, keeping the geo point under
+    // the pointer fixed. Rebuilds the same camera + viewport (including the HUD
+    // content inset) the renderer uses each frame. Returns `None` — so the caller
+    // falls back to center-anchored zoom — when the surface isn't ready, the
+    // cursor is outside the surface bounds, or the pin math fails.
+    fn zoomed_camera_about_cursor(&self, new_zoom: f64) -> Option<MapCamera> {
+        let window = self.window.as_ref()?;
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return None;
+        }
+        // Cursor outside the surface -> fall back to center-anchored zoom.
+        if !(0.0..=f64::from(size.width)).contains(&self.cursor.x)
+            || !(0.0..=f64::from(size.height)).contains(&self.cursor.y)
+        {
+            return None;
+        }
+        let density = window.scale_factor();
+        let camera = MapCamera {
+            center_lat: self.center_lat,
+            center_lon: self.center_lon,
+            zoom: self.zoom,
+            bearing: self.bearing,
+            pitch: 0.0,
+        };
+        // Same viewport + HUD inset the renderer rebuilds (see set_content_insets).
+        let viewport = match RenderViewport::new(size.width, size.height, density).and_then(
+            |viewport| {
+                viewport.with_content_insets(0.0, 0.0, HUD_PANEL_WIDTH_LOGICAL * density, 0.0)
+            },
+        ) {
+            Ok(viewport) => viewport,
+            Err(error) => {
+                log::warn!("cursor-anchored zoom: invalid viewport: {error}");
+                return None;
+            }
+        };
+        match camera.zoomed_about(viewport, (self.cursor.x, self.cursor.y), new_zoom) {
+            Ok(camera) => Some(camera),
+            Err(error) => {
+                log::warn!("cursor-anchored zoom failed: {error}");
+                None
+            }
+        }
+    }
+
     // Run one egui frame on the main thread: collect input, build the UI (which
     // calls the facade directly for control actions), tessellate, and ship the
     // paint to the overlay. Then nudge the worker to render (it only renders on
@@ -2117,7 +2164,18 @@ impl ApplicationHandler for DesktopMap {
                     MouseScrollDelta::LineDelta(_, y) => f64::from(y),
                     MouseScrollDelta::PixelDelta(pos) => pos.y / 120.0,
                 };
-                self.zoom = (self.zoom + steps * 0.25).clamp(MIN_ZOOM, MAX_ZOOM);
+                let new_zoom = (self.zoom + steps * 0.25).clamp(MIN_ZOOM, MAX_ZOOM);
+                // Anchor the zoom at the cursor so the geo point under the pointer
+                // stays put; fall back to center-anchored zoom when the cursor is
+                // off-surface or the pin math fails.
+                match self.zoomed_camera_about_cursor(new_zoom) {
+                    Some(camera) => {
+                        self.center_lat = camera.center_lat;
+                        self.center_lon = camera.center_lon;
+                        self.zoom = camera.zoom;
+                    }
+                    None => self.zoom = new_zoom,
+                }
                 self.send_camera();
             }
             _ => {}

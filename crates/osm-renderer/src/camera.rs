@@ -70,6 +70,63 @@ impl MapCamera {
     pub fn bearing_radians(self) -> f64 {
         self.normalized_bearing().to_radians()
     }
+
+    /// Returns a new camera at `new_zoom` (after `validate`) whose center is
+    /// shifted so the geographic point currently under `screen_point` stays under
+    /// `screen_point` — the cursor-anchored zoom "pin" invariant. Bearing and
+    /// pitch are preserved.
+    ///
+    /// The pin is solved in closed form: at the target zoom, the new center's
+    /// world pixel is `world(pinned) − Rinv(screen − focal) / scale`, where
+    /// `pinned` is the geo point under the cursor before zooming, `Rinv` is the
+    /// inverse of the forward rotation (V) applied by [`project_geo_to_screen`],
+    /// and `scale` is the target zoom's continuous scale. Projecting `pinned`
+    /// through the returned camera therefore lands back on `screen_point`.
+    pub fn zoomed_about(
+        self,
+        viewport: RenderViewport,
+        screen_point: (f64, f64),
+        new_zoom: f64,
+    ) -> Result<MapCamera, RenderError> {
+        // Geo point under the cursor before the zoom change (validates inputs).
+        let pinned = screen_to_geo(self, viewport, screen_point)?;
+        // Target camera at the requested zoom, same bearing/pitch/center for now.
+        let target = MapCamera {
+            zoom: new_zoom,
+            ..self
+        }
+        .validate()?;
+
+        let z = target.lower_tile_zoom();
+        let scale = 2_f64.powf(target.zoom - z as f64);
+        let (pinned_x, pinned_y) = MapProjection::WebMercator.project_to_world_pixels(pinned, z)?;
+        let (focal_x, focal_y) = viewport.focal_px();
+
+        // Cursor offset from the focal pivot, unrotated back into world px — the
+        // same inverse rotation (V) as `screen_to_geo`, then divided by scale.
+        let rx = screen_point.0 - focal_x;
+        let ry = screen_point.1 - focal_y;
+        let angle = target.bearing_radians();
+        let (dx, dy) = if angle == 0.0 {
+            (rx, ry)
+        } else {
+            let (sin, cos) = angle.sin_cos();
+            (rx * cos - ry * sin, rx * sin + ry * cos)
+        };
+        let center_world_x = pinned_x - dx / scale;
+        let center_world_y = pinned_y - dy / scale;
+
+        let center =
+            MapProjection::WebMercator.unproject_from_world_pixels(center_world_x, center_world_y, z)?;
+
+        MapCamera {
+            center_lat: center.lat,
+            center_lon: center.lon,
+            zoom: target.zoom,
+            ..self
+        }
+        .validate()
+    }
 }
 
 impl Default for MapCamera {
@@ -408,6 +465,53 @@ pub fn project_geo_to_screen(
     };
 
     Ok((focal_x + rotated_x, focal_y + rotated_y))
+}
+
+/// Inverse of [`project_geo_to_screen`]: maps a physical screen pixel back to the
+/// geographic point rendered under it, using the same camera transform in reverse
+/// (unrotate about `focal_px` → undo the continuous-zoom scale → inverse Web
+/// Mercator).
+///
+/// The rotation applied here is the matrix inverse of the forward rotation (V) in
+/// [`project_geo_to_screen`]: with `[[cos, sin], [-sin, cos]]` forward, the inverse
+/// is its transpose `[[cos, -sin], [sin, cos]]`.
+///
+/// Caveats inherited from [`MapProjection::unproject_from_world_pixels`]: latitude
+/// is clamped to the Web Mercator limit and longitude is wrapped into `[-180, 180)`,
+/// so a screen point above/below the projectable range or past the antimeridian is
+/// snapped to the nearest valid `GeoPoint` rather than rejected.
+pub fn screen_to_geo(
+    camera: MapCamera,
+    viewport: RenderViewport,
+    screen_point: (f64, f64),
+) -> Result<GeoPoint, RenderError> {
+    let camera = camera.validate()?;
+    let viewport = viewport.validate()?;
+
+    let zoom = camera.lower_tile_zoom();
+    let scale = 2_f64.powf(camera.zoom - zoom as f64);
+    let center = GeoPoint::new(camera.center_lat, camera.center_lon)?;
+    let (center_x, center_y) = MapProjection::WebMercator.project_to_world_pixels(center, zoom)?;
+    let (focal_x, focal_y) = viewport.focal_px();
+
+    let rx = screen_point.0 - focal_x;
+    let ry = screen_point.1 - focal_y;
+
+    // Inverse rotation about the focal pivot — the transpose (matrix inverse) of
+    // the forward rotation (V) in `project_geo_to_screen`. The `bearing == 0` fast
+    // path skips the trig and reduces to the identity.
+    let angle = camera.bearing_radians();
+    let (dx, dy) = if angle == 0.0 {
+        (rx, ry)
+    } else {
+        let (sin, cos) = angle.sin_cos();
+        (rx * cos - ry * sin, rx * sin + ry * cos)
+    };
+
+    let world_x = center_x + dx / scale;
+    let world_y = center_y + dy / scale;
+
+    Ok(MapProjection::WebMercator.unproject_from_world_pixels(world_x, world_y, zoom)?)
 }
 
 #[cfg(test)]
@@ -756,6 +860,130 @@ mod tests {
             expected.0,
             expected.1
         );
+    }
+
+    /// Cameras × viewports × zooms exercised by the inverse-projection tests:
+    /// {bearing 0, 30, 90} × {zero insets, left 80 / top 40} × {zoom 3, 3.5}.
+    fn inverse_test_matrix() -> Vec<(MapCamera, RenderViewport)> {
+        let base_viewport = RenderViewport::new(400, 300, 1.0).unwrap();
+        let inset_viewport = base_viewport
+            .with_content_insets(80.0, 40.0, 0.0, 0.0)
+            .unwrap();
+        let mut cases = Vec::new();
+        for bearing in [0.0, 30.0, 90.0] {
+            for viewport in [base_viewport, inset_viewport] {
+                for zoom in [3.0, 3.5] {
+                    let camera = MapCamera {
+                        bearing,
+                        ..MapCamera::new(45.0, 5.0, zoom).unwrap()
+                    };
+                    cases.push((camera, viewport));
+                }
+            }
+        }
+        cases
+    }
+
+    #[test]
+    fn screen_to_geo_round_trips_geo_through_projection() {
+        // A geo point → screen → geo recovers the original within ~1e-6 deg across
+        // the full bearing/inset/zoom matrix.
+        let point = GeoPoint::new(48.0, 9.0).unwrap();
+        for (camera, viewport) in inverse_test_matrix() {
+            let screen = project_geo_to_screen(camera, viewport, point).unwrap();
+            let recovered = screen_to_geo(camera, viewport, screen).unwrap();
+            assert!(
+                (recovered.lat - point.lat).abs() < 1e-6
+                    && (recovered.lon - point.lon).abs() < 1e-6,
+                "recovered ({}, {}) vs ({}, {}) bearing={} zoom={}",
+                recovered.lat,
+                recovered.lon,
+                point.lat,
+                point.lon,
+                camera.bearing,
+                camera.zoom
+            );
+        }
+    }
+
+    #[test]
+    fn screen_to_geo_round_trips_screen_point() {
+        // A screen point → geo → screen returns within ≤1e-3 px.
+        let screen = (250.0, 130.0);
+        for (camera, viewport) in inverse_test_matrix() {
+            let geo = screen_to_geo(camera, viewport, screen).unwrap();
+            let back = project_geo_to_screen(camera, viewport, geo).unwrap();
+            assert!(
+                (back.0 - screen.0).abs() <= 1e-3 && (back.1 - screen.1).abs() <= 1e-3,
+                "screen ({}, {}) vs ({}, {}) bearing={} zoom={}",
+                back.0,
+                back.1,
+                screen.0,
+                screen.1,
+                camera.bearing,
+                camera.zoom
+            );
+        }
+    }
+
+    #[test]
+    fn screen_to_geo_focal_pixel_maps_to_camera_center() {
+        for (camera, viewport) in inverse_test_matrix() {
+            let focal = viewport.focal_px();
+            let geo = screen_to_geo(camera, viewport, focal).unwrap();
+            assert!(
+                (geo.lat - camera.center_lat).abs() < 1e-6
+                    && (geo.lon - camera.center_lon).abs() < 1e-6,
+                "focal geo ({}, {}) vs center ({}, {})",
+                geo.lat,
+                geo.lon,
+                camera.center_lat,
+                camera.center_lon
+            );
+        }
+    }
+
+    #[test]
+    fn zoomed_about_pins_geo_under_cursor() {
+        // The geo point under the cursor before the zoom must project back to the
+        // same screen pixel after the zoom, within ≤1e-2 px — for zoom-in and
+        // zoom-out, bearing 0 and 45, with and without insets.
+        let base_viewport = RenderViewport::new(400, 300, 1.0).unwrap();
+        let inset_viewport = base_viewport
+            .with_content_insets(80.0, 40.0, 0.0, 0.0)
+            .unwrap();
+        let screen_point = (280.0, 110.0);
+
+        for bearing in [0.0, 45.0] {
+            for viewport in [base_viewport, inset_viewport] {
+                for new_zoom in [5.5, 2.0] {
+                    let camera = MapCamera {
+                        bearing,
+                        ..MapCamera::new(45.0, 5.0, 4.0).unwrap()
+                    };
+                    let pinned = screen_to_geo(camera, viewport, screen_point).unwrap();
+                    let zoomed = camera.zoomed_about(viewport, screen_point, new_zoom).unwrap();
+
+                    assert!(
+                        (zoomed.zoom - new_zoom).abs() < 1e-12,
+                        "zoom {} vs {}",
+                        zoomed.zoom,
+                        new_zoom
+                    );
+
+                    let back = project_geo_to_screen(zoomed, viewport, pinned).unwrap();
+                    assert!(
+                        (back.0 - screen_point.0).abs() <= 1e-2
+                            && (back.1 - screen_point.1).abs() <= 1e-2,
+                        "pin drifted to ({}, {}) from ({}, {}) bearing={bearing} new_zoom={new_zoom}",
+                        back.0,
+                        back.1,
+                        screen_point.0,
+                        screen_point.1
+                    );
+                }
+            }
+        }
     }
 
     #[test]
