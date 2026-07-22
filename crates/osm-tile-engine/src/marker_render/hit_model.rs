@@ -186,6 +186,26 @@ impl HitModelSnapshot {
         Some(dissolve_zoom(ctx, members))
     }
 
+    /// Geo centroid of the captured cluster containing `id` (a marker belongs to at
+    /// most one cluster). `None` if no cluster owns it.
+    fn cluster_centroid_of(&self, id: MarkerId) -> Option<GeoPoint> {
+        self.clusters
+            .iter()
+            .find(|cluster| cluster.member_ids.contains(&id))
+            .map(|cluster| cluster.centroid)
+    }
+
+    /// Combined focus target for a tapped cluster: its geo centroid + the dissolve
+    /// zoom (where re-clustering the whole layer splits the members) — resolved in ONE
+    /// lookup so the facade takes a single lock. `None` when `members` is empty or no
+    /// cluster/layer owns them.
+    pub(crate) fn cluster_focus_target(&self, members: &[MarkerId]) -> Option<(GeoPoint, u32)> {
+        let first = members.first().copied()?;
+        let centroid = self.cluster_centroid_of(first)?;
+        let zoom = self.dissolve_zoom_for(members)?;
+        Some((centroid, zoom))
+    }
+
     /// Record an individual marker exactly as emitted (a clone of the store marker
     /// plus its resolved layer `z_index` and selection state).
     pub(crate) fn push_marker(&mut self, marker: &Marker, z_index: i32, is_selected: bool) {
@@ -332,6 +352,42 @@ mod tests {
             4, // from_zoom
         );
         assert_eq!(dissolve_zoom(&ctx, &[1, 2]), 13, "cap = min(12,15)+1");
+    }
+
+    #[test]
+    fn cluster_focus_target_returns_centroid_and_dissolve_zoom() {
+        let mut model = HitModelSnapshot::new();
+        let p1 = z0(0.0, 0.0);
+        let p2 = z0(0.0, 0.5);
+        // The clustering layer context for the dissolve-zoom scan.
+        model.push_layer_context(LayerClusterContext::new(
+            vec![(1, p1, true), (2, p2, true)],
+            ClusterRadius::Pixels(60.0),
+            ClusterAlgorithm::Radial,
+            2,
+            20,
+            20,
+            0.0,
+            3,
+        ));
+        // The captured cluster candidate, centered at the members' z0 centroid.
+        let centroid_z0 = ((p1.0 + p2.0) / 2.0, (p1.1 + p2.1) / 2.0);
+        model.push_cluster(centroid_z0, 40.0, vec![1, 2], 0);
+
+        let expected_centroid = MapProjection::WebMercator
+            .unproject_from_world_pixels(centroid_z0.0, centroid_z0.1, 0)
+            .unwrap();
+        // Lookup by ANY member id resolves the same cluster.
+        let (centroid, zoom) = model.cluster_focus_target(&[2, 1]).expect("focus target");
+        assert!((centroid.lat - expected_centroid.lat).abs() < 1e-9);
+        assert!((centroid.lon - expected_centroid.lon).abs() < 1e-9);
+        assert_eq!(
+            zoom,
+            model.dissolve_zoom_for(&[1, 2]).unwrap(),
+            "combined query returns the dissolve zoom"
+        );
+        // A non-member id owns no cluster → None.
+        assert!(model.cluster_focus_target(&[999]).is_none());
     }
 
     // Test helper mirroring one scan step, so the assertions above can check a

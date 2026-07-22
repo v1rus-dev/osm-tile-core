@@ -954,6 +954,22 @@ impl AndroidMapRenderer {
         model.dissolve_zoom_for(members)
     }
 
+    /// The tapped cluster's geo centroid + its dissolve zoom, resolved together in ONE
+    /// lookup — the target for an animated fly-to-and-zoom that centers the cluster.
+    /// Same lock discipline as [`cluster_dissolve_zoom`](Self::cluster_dissolve_zoom)
+    /// (lock, clone the model `Arc`, release, then look up). `None` when no cluster/
+    /// layer owns the members (empty slice, stale ids, or no snapshot yet).
+    pub fn cluster_focus_target(
+        &self,
+        members: &[MarkerId],
+    ) -> Option<(osm_renderer::GeoPoint, u32)> {
+        let model = {
+            let published = self.hit_state.lock().ok()?;
+            published.model.clone()
+        };
+        model.cluster_focus_target(members)
+    }
+
     /// Update a marker's authoritative stored position (AC-8). Flows through the
     /// same `RenderCommand` channel as the other marker mutators; the worker
     /// bumps the store generation so the AC-25 dirty gate rebuilds once next

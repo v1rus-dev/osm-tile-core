@@ -1284,28 +1284,37 @@ impl DesktopMap {
                     // Mid-animation: ignore cluster taps so a running dissolve/fly-to
                     // isn't interrupted (the user can still drag to cancel it).
                 } else if self.camera_anim_enabled {
-                    // Animate a cursor-anchored zoom to the dissolve zoom — where the
-                    // whole layer re-clustered no longer keeps these members in one
-                    // group. Fall back to the instant step if no target is resolvable.
+                    // Fly-to the cluster centroid while zooming to the dissolve zoom —
+                    // where the whole layer re-clustered no longer keeps these members
+                    // in one group. The camera center anchors at the focal point (the
+                    // visible-region center, shifted by the HUD inset), so flying to the
+                    // centroid brings the cluster to the middle of the map area, which
+                    // is the intent. Fall back to the instant step if unresolvable.
                     match self
                         .renderer
                         .as_ref()
-                        .and_then(|renderer| renderer.cluster_dissolve_zoom(&members))
+                        .and_then(|renderer| renderer.cluster_focus_target(&members))
                     {
-                        // Only animate to a dissolve zoom the camera can actually
-                        // reach (demo MAX_ZOOM). The dissolve cap can exceed it
-                        // (cluster max_zoom + 1), and clamping the target to MAX_ZOOM
-                        // would finish the "dissolve" at a zoom where the cluster is
-                        // still intact — so fall back to the instant step instead.
-                        Some(target_zoom) if (target_zoom as f64) <= MAX_ZOOM => self
-                            .start_camera_anim(
-                                CameraAnimation::ZoomAbout {
+                        // Only animate to a dissolve zoom the camera can actually reach
+                        // (demo MAX_ZOOM). The dissolve cap can exceed it (cluster
+                        // max_zoom + 1); flying to a clamped, still-clustered zoom would
+                        // finish without splitting — so fall back to the instant step.
+                        Some((centroid, target_zoom)) if (target_zoom as f64) <= MAX_ZOOM => {
+                            let to = MapCamera {
+                                center_lat: centroid.lat,
+                                center_lon: centroid.lon,
+                                zoom: target_zoom as f64,
+                                bearing: self.bearing,
+                                pitch: 0.0,
+                            };
+                            self.start_camera_anim(
+                                CameraAnimation::FlyTo {
                                     from: self.current_camera(),
-                                    anchor_px: (self.cursor.x, self.cursor.y),
-                                    to_zoom: target_zoom as f64,
+                                    to,
                                 },
                                 Duration::from_millis(CLUSTER_DISSOLVE_MS),
-                            ),
+                            );
+                        }
                         // No target, or a target above the reachable ceiling → instant
                         // single step (lets the user tap again to keep zooming in).
                         _ => self.cluster_zoom_step_instant(),
