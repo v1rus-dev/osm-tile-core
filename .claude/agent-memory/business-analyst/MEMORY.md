@@ -1,0 +1,1 @@
+- [Live clustering spec](project_live-clustering-spec.md) — scope/phasing for cluster sizing + meter radius + dynamic positions; Conservative-first vs 10k SLA tension
