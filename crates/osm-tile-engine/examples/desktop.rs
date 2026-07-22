@@ -33,7 +33,7 @@ use osm_renderer::{
     ClusterOptions, ClusterRadius, DefaultPointStyle, GeoPoint, LayerId, Marker, MarkerFilter,
     MarkerIcon, MarkerLayer, MarkerOptions, MarkerShape, RgbaColor,
 };
-use osm_renderer::{CameraAnimation, RenderViewport};
+use osm_renderer::{CameraAnimation, RenderViewport, screen_to_geo};
 use osm_tile_engine::HitTarget;
 use osm_tile_engine::MapCamera;
 use osm_tile_engine::android_renderer::{
@@ -72,6 +72,9 @@ const ROTATE_SENSITIVITY_DEG: f64 = 0.3;
 // A left press+release that never moved more than this many physical px is a tap
 // (hit-test), not a drag (pan). Above it, the gesture is a pan and taps are ignored.
 const TAP_MAX_MOVE_PX: f64 = 6.0;
+// A left press held (without moving past TAP_MAX_MOVE_PX) at least this long fires a
+// long-press: it hands the client the map coordinate under the cursor + what's on it.
+const LONG_PRESS_MS: u64 = 500;
 // Zoom levels a cluster tap adds in one step toward the tapped point (instant
 // fallback when camera animation is off / mid-animation / no dissolve target).
 const CLUSTER_TAP_ZOOM_STEP: f64 = 1.0;
@@ -1029,8 +1032,14 @@ struct DesktopMap {
     // `TAP_MAX_MOVE_PX`. A press+release with no move past the threshold is a tap.
     press_origin: Option<PhysicalPosition<f64>>,
     moved_since_press: bool,
+    // Long-press tracking (shares press_origin/moved_since_press with the tap machine):
+    // when the left press started, and whether the long-press already fired this press.
+    press_time: Option<Instant>,
+    long_press_fired: bool,
     // Last tap hit-test outcome, shown in the HUD ("marker <id>" / "cluster (<n>)").
     last_hit: Option<String>,
+    // Last long-press result (map coordinate + what's under it), shown in the HUD.
+    last_long_press: Option<String>,
     // Camera-animation driver: when true, cluster taps animate a dissolve-zoom and
     // teleport/reset presets fly-to instead of jumping instantly.
     camera_anim_enabled: bool,
@@ -1076,7 +1085,10 @@ impl DesktopMap {
             dragging: false,
             press_origin: None,
             moved_since_press: false,
+            press_time: None,
+            long_press_fired: false,
             last_hit: None,
+            last_long_press: None,
             camera_anim_enabled: true,
             camera_anim: None,
             modifiers: ModifiersState::empty(),
@@ -1329,6 +1341,63 @@ impl DesktopMap {
         }
     }
 
+    // Fire a long-press once the left button has been held still (movement under
+    // TAP_MAX_MOVE_PX) for LONG_PRESS_MS. Runs each frame; `long_press_fired` makes it
+    // one-shot, and a drag (moved_since_press) or the release cancels candidacy — so it
+    // coexists with the I2 tap/drag state machine (a fired long-press suppresses the
+    // release-time tap; a short press still taps; a drag still pans, neither fires).
+    fn check_long_press(&mut self) {
+        if self.long_press_fired || self.moved_since_press {
+            return;
+        }
+        let (Some(_origin), Some(pressed_at)) = (self.press_origin, self.press_time) else {
+            return;
+        };
+        if pressed_at.elapsed() < Duration::from_millis(LONG_PRESS_MS) {
+            return;
+        }
+        self.long_press_fired = true;
+
+        // Resolve the map coordinate under the cursor + what (if anything) is on it via
+        // the existing reusable primitives, then hand both to the client seam. A
+        // long-press is a QUERY — it never starts a camera animation, even mid-tween.
+        let Some(viewport) = self.current_viewport() else {
+            return;
+        };
+        let camera = self.current_camera();
+        let geo = match screen_to_geo(camera, viewport, (self.cursor.x, self.cursor.y)) {
+            Ok(geo) => geo,
+            Err(error) => {
+                log::warn!("long-press screen_to_geo failed: {error}");
+                return;
+            }
+        };
+        let hit = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.hit_test_at((self.cursor.x, self.cursor.y)));
+        self.on_long_press(geo, hit);
+    }
+
+    // Client seam: a long-press delivers a MAP COORDINATE (`geo`) plus what is under it
+    // (`hit`); the client decides what to do — drop a marker, open a context menu, etc.
+    // This demo only reports it in the HUD.
+    //
+    // A client would ACT on the point here — e.g. an empty-map long-press could drop a
+    // marker at `geo`. This demo does NOT: its markers live in per-group `spawned` sets
+    // rendered via `ByKind([group.name])` layer filters and rebuilt from those sets by
+    // `rebuild_all_markers`, so a single ad-hoc pin has no kind-matching layer to render
+    // under and would be erased on the next rebuild. Adding one cleanly needs group /
+    // marker-CRUD management (no single-marker add seam yet) — out of scope here.
+    fn on_long_press(&mut self, geo: GeoPoint, hit: Option<HitTarget>) {
+        let under = match hit {
+            None => "empty".to_string(),
+            Some(HitTarget::Marker(id)) => format!("marker {id}"),
+            Some(HitTarget::Cluster { members }) => format!("cluster({})", members.len()),
+        };
+        self.last_long_press = Some(format!("{:.5}, {:.5} [{under}]", geo.lat, geo.lon));
+    }
+
     // Run one egui frame on the main thread: collect input, build the UI (which
     // calls the facade directly for control actions), tessellate, and ship the
     // paint to the overlay. Then nudge the worker to render (it only renders on
@@ -1350,6 +1419,9 @@ impl DesktopMap {
         // Advance any active camera animation before building the UI, so the HUD shows
         // the tweened camera and the trailing send_camera ships it.
         self.advance_camera_animation();
+        // Time-based long-press detection (the left button held still past the
+        // threshold) — fires at most once per press.
+        self.check_long_press();
         let raw_input = match self.egui_state.as_mut() {
             Some(state) => state.take_egui_input(&window),
             None => return,
@@ -1905,6 +1977,10 @@ impl DesktopMap {
                     "last tap: {}",
                     self.last_hit.as_deref().unwrap_or("—")
                 ));
+                ui.label(format!(
+                    "long-press: {}",
+                    self.last_long_press.as_deref().unwrap_or("—")
+                ));
                 ui.checkbox(&mut self.camera_anim_enabled, "Animate camera");
 
                 ui.label("Rotation");
@@ -2394,20 +2470,27 @@ impl ApplicationHandler for DesktopMap {
                 if button == MouseButton::Left {
                     match state {
                         ElementState::Pressed => {
-                            // Only start a drag / tap when egui didn't take the press
-                            // (else a click on the HUD would also grab the map).
+                            // Only start a drag / tap / long-press when egui didn't take
+                            // the press (else a click on the HUD would also grab the map).
                             self.dragging = !consumed;
                             self.press_origin = (!consumed).then_some(self.cursor);
+                            self.press_time = (!consumed).then(Instant::now);
                             self.moved_since_press = false;
+                            self.long_press_fired = false;
                         }
                         ElementState::Released => {
                             // A press that started on the map and never moved past the
-                            // threshold is a tap → hit-test. A drag (moved) or a press
-                            // that egui took (press_origin is None) is not.
-                            if self.press_origin.is_some() && !self.moved_since_press {
+                            // threshold is a tap → hit-test. A drag (moved), a press egui
+                            // took (press_origin is None), or one that already fired a
+                            // long-press is NOT a tap.
+                            if self.press_origin.is_some()
+                                && !self.moved_since_press
+                                && !self.long_press_fired
+                            {
                                 self.handle_tap();
                             }
                             self.press_origin = None;
+                            self.press_time = None;
                             self.dragging = false;
                         }
                     }
