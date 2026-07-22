@@ -9,3 +9,4 @@
 - [Engine threading model](project_engine-threading-model.md) — AndroidMapRenderer facade + fire-and-forget command channel; worker owns all state; Arc<Mutex> is the only worker→caller publish path.
 - [Hit-test seam](project_hit-test-seam.md) — tap hit-testing: recommend A (owned candidate snapshot captured at rebuild, published Arc<Mutex>, pure fn on caller thread); reject B.
 - [I4 zoom-to-cluster](project_i4-zoom-to-cluster.md) — dissolve-zoom lazy caller-side re-cluster; camera anim = scalar-zoom tween + per-frame zoomed_about (no center lerp); toggle example-local.
+- [Feed-interpolation seam](project_feed-interpolation-seam.md) — smooth 1Hz marker glide: id-keyed feed_tweens (NOT slot-keyed), coexists with rebuilds, no transition_active, mask-by-advance-after-prepare.
