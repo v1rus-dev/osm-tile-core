@@ -127,6 +127,78 @@ impl MapCamera {
         }
         .validate()
     }
+
+    /// Interpolate between two cameras at progress `t` (clamped to `[0, 1]`), for a
+    /// fly-to tween. `center_lat`, `center_lon`, `zoom`, and `pitch` are lerped
+    /// linearly; `bearing` follows the SHORTEST angular path — the delta is
+    /// normalized into `[-180, 180]` before lerping, then re-wrapped with
+    /// `rem_euclid(360)` — so e.g. 350°→10° sweeps forward through 0°, not backward
+    /// through 180°. The result is validated.
+    ///
+    /// The center is lerped in **lat/lon space** (not along a great circle). That is
+    /// deliberate: for a short fly-to it is visually fine and keeps the primitive pure
+    /// and cheap. Endpoints of two valid cameras always yield a valid interpolant, so
+    /// the fallback to `to` on a validation failure is only a defensive guard.
+    pub fn lerp(from: MapCamera, to: MapCamera, t: f64) -> MapCamera {
+        let t = t.clamp(0.0, 1.0);
+        let lin = |a: f64, b: f64| a + (b - a) * t;
+        // Shortest-path bearing: normalize the delta to (-180, 180] before lerping.
+        let mut delta = (to.bearing - from.bearing).rem_euclid(360.0);
+        if delta > 180.0 {
+            delta -= 360.0;
+        }
+        let bearing = (from.bearing + delta * t).rem_euclid(360.0);
+        MapCamera {
+            center_lat: lin(from.center_lat, to.center_lat),
+            center_lon: lin(from.center_lon, to.center_lon),
+            zoom: lin(from.zoom, to.zoom),
+            bearing,
+            pitch: lin(from.pitch, to.pitch),
+        }
+        .validate()
+        .unwrap_or(to)
+    }
+}
+
+/// A time-parameterised camera motion, sampled by an external driver at already-eased
+/// progress `t ∈ [0, 1]`. Pure: holds only endpoints/anchor, no clock — the driver
+/// owns timing and easing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CameraAnimation {
+    /// Linear fly between two cameras (see [`MapCamera::lerp`]).
+    FlyTo { from: MapCamera, to: MapCamera },
+    /// Cursor-anchored zoom: keep the geo point under `anchor_px` pinned while the
+    /// zoom sweeps `from.zoom → to_zoom`. Sampled ALWAYS from the fixed `from` camera
+    /// with the interpolated zoom (never a lerped center), so the pin holds at every
+    /// `t` via [`MapCamera::zoomed_about`].
+    ZoomAbout {
+        from: MapCamera,
+        anchor_px: (f64, f64),
+        to_zoom: f64,
+    },
+}
+
+impl CameraAnimation {
+    /// Sample the camera at already-eased progress `t` (clamped to `[0, 1]`).
+    /// `viewport` is needed only by [`CameraAnimation::ZoomAbout`] (the pin math);
+    /// [`CameraAnimation::FlyTo`] ignores it.
+    pub fn sample(&self, viewport: RenderViewport, t: f64) -> Result<MapCamera, RenderError> {
+        let t = t.clamp(0.0, 1.0);
+        match *self {
+            CameraAnimation::FlyTo { from, to } => Ok(MapCamera::lerp(from, to, t)),
+            CameraAnimation::ZoomAbout {
+                from,
+                anchor_px,
+                to_zoom,
+            } => {
+                // CRITICAL: sample from the FIXED `from` camera with the interpolated
+                // zoom — `zoomed_about` re-solves the center so `anchor_px` stays
+                // pinned. Lerping the center independently would drift the pin.
+                let zoom = from.zoom + (to_zoom - from.zoom) * t;
+                from.zoomed_about(viewport, anchor_px, zoom)
+            }
+        }
+    }
 }
 
 impl Default for MapCamera {
@@ -984,6 +1056,103 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn lerp_endpoints_and_midpoint_zoom() {
+        let from = MapCamera::new(10.0, 20.0, 4.0).unwrap();
+        let to = MapCamera {
+            bearing: 90.0,
+            ..MapCamera::new(30.0, 60.0, 8.0).unwrap()
+        };
+        let at0 = MapCamera::lerp(from, to, 0.0);
+        let at1 = MapCamera::lerp(from, to, 1.0);
+        assert!((at0.center_lat - from.center_lat).abs() < 1e-9);
+        assert!((at0.center_lon - from.center_lon).abs() < 1e-9);
+        assert!((at0.zoom - from.zoom).abs() < 1e-9);
+        assert!((at1.center_lat - to.center_lat).abs() < 1e-9);
+        assert!((at1.center_lon - to.center_lon).abs() < 1e-9);
+        assert!((at1.zoom - to.zoom).abs() < 1e-9);
+        assert!((at1.bearing - to.bearing).abs() < 1e-9);
+        // Midpoint zoom is the mean.
+        let mid = MapCamera::lerp(from, to, 0.5);
+        assert!((mid.zoom - 6.0).abs() < 1e-9, "mid zoom {}", mid.zoom);
+    }
+
+    #[test]
+    fn lerp_bearing_takes_short_way_forward_through_zero() {
+        // 350° → 10° must sweep forward through 0° (short, +20°), not backward
+        // through 180°. At t=0.5 that is 0° (≡ 360°), NOT 180°.
+        let from = MapCamera {
+            bearing: 350.0,
+            ..MapCamera::new(0.0, 0.0, 3.0).unwrap()
+        };
+        let to = MapCamera {
+            bearing: 10.0,
+            ..MapCamera::new(0.0, 0.0, 3.0).unwrap()
+        };
+        let mid = MapCamera::lerp(from, to, 0.5);
+        // 0° or 360° both acceptable representations of the midpoint.
+        let d0 = mid.bearing;
+        let d360 = (mid.bearing - 360.0).abs();
+        assert!(
+            d0.min(d360) < 1e-9,
+            "bearing midpoint {} should be ~0/360 (short way), not 180",
+            mid.bearing
+        );
+    }
+
+    #[test]
+    fn camera_animation_flyto_samples_endpoints() {
+        let viewport = RenderViewport::new(400, 300, 1.0).unwrap();
+        let from = MapCamera::new(10.0, 20.0, 4.0).unwrap();
+        let to = MapCamera::new(30.0, 60.0, 8.0).unwrap();
+        let anim = CameraAnimation::FlyTo { from, to };
+        let s0 = anim.sample(viewport, 0.0).unwrap();
+        let s1 = anim.sample(viewport, 1.0).unwrap();
+        assert!((s0.center_lat - from.center_lat).abs() < 1e-9 && (s0.zoom - from.zoom).abs() < 1e-9);
+        assert!((s1.center_lat - to.center_lat).abs() < 1e-9 && (s1.zoom - to.zoom).abs() < 1e-9);
+    }
+
+    #[test]
+    fn camera_animation_zoomabout_pins_anchor_at_every_t() {
+        // The geo point under the anchor before the animation must keep projecting to
+        // the anchor pixel at every sampled t (drift-free pin), and t=1 reaches to_zoom.
+        let viewport = RenderViewport::new(400, 300, 1.0).unwrap();
+        let from = MapCamera {
+            bearing: 30.0,
+            ..MapCamera::new(45.0, 5.0, 4.0).unwrap()
+        };
+        let anchor_px = (280.0, 110.0);
+        let to_zoom = 7.0;
+        let anim = CameraAnimation::ZoomAbout {
+            from,
+            anchor_px,
+            to_zoom,
+        };
+        let pinned = screen_to_geo(from, viewport, anchor_px).unwrap();
+
+        for &t in &[0.0, 0.25, 0.5, 0.75, 1.0] {
+            let cam = anim.sample(viewport, t).unwrap();
+            let back = project_geo_to_screen(cam, viewport, pinned).unwrap();
+            assert!(
+                (back.0 - anchor_px.0).abs() <= 1e-2 && (back.1 - anchor_px.1).abs() <= 1e-2,
+                "pin drifted at t={t}: ({}, {}) vs ({}, {})",
+                back.0,
+                back.1,
+                anchor_px.0,
+                anchor_px.1
+            );
+        }
+        // t=1 reaches to_zoom; t=0 leaves zoom unchanged (equals `from`).
+        assert!((anim.sample(viewport, 1.0).unwrap().zoom - to_zoom).abs() < 1e-9);
+        let at0 = anim.sample(viewport, 0.0).unwrap();
+        assert!((at0.zoom - from.zoom).abs() < 1e-9);
+        assert!(
+            (at0.center_lat - from.center_lat).abs() < 1e-6
+                && (at0.center_lon - from.center_lon).abs() < 1e-6,
+            "t=0 should equal `from`"
+        );
     }
 
     #[test]

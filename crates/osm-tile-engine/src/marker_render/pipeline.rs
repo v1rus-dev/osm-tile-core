@@ -462,6 +462,7 @@ pub(crate) fn build_marker_instances(
                     &markers,
                     &layer.cluster_style,
                     opts,
+                    layer.max_zoom,
                     z_index,
                     opacity,
                     snapped_zoom,
@@ -525,7 +526,11 @@ pub(crate) fn build_marker_instances(
 /// `radius` is already validated finite & strictly positive by
 /// `ClusterOptions::validate` (AC-6), and `focal_lat`/`snapped_zoom` come from a
 /// validated camera, so the `meters_per_pixel` inputs are in range.
-fn resolve_cluster_radius_px(radius: ClusterRadius, focal_lat: f64, snapped_zoom: u32) -> f64 {
+pub(crate) fn resolve_cluster_radius_px(
+    radius: ClusterRadius,
+    focal_lat: f64,
+    snapped_zoom: u32,
+) -> f64 {
     match radius {
         ClusterRadius::Pixels(px) => px as f64,
         ClusterRadius::Meters(m) => {
@@ -568,6 +573,9 @@ fn push_clustered_layer(
     markers: &[&Marker],
     cluster_style: &ClusterStyle,
     opts: ClusterOptions,
+    // The claiming layer's `max_zoom` — captured into the dissolve-zoom context (with
+    // `opts.max_zoom`, both gate `clusters_at`), NOT used for the emit at `snapped_zoom`.
+    layer_max_zoom: u32,
     z_index: i32,
     opacity: f32,
     snapped_zoom: u32,
@@ -592,6 +600,9 @@ fn push_clustered_layer(
     // alloc / one hash per marker) — keyed lookups for centroid/lat averaging and
     // singleton re-emit.
     let mut by_id: HashMap<MarkerId, (f64, f64, &Marker)> = HashMap::with_capacity(markers.len());
+    // ALL claimed markers at UN-scaled z0 world-px + clusterable, for the lazy
+    // dissolve-zoom re-clustering (which re-buckets the whole layer at trial zooms).
+    let mut points_z0: Vec<(MarkerId, (f64, f64), bool)> = Vec::with_capacity(markers.len());
     for &marker in markers {
         // Defensive: validated markers always project, so a failure just drops it
         // (same as `marker_to_instance` returning `None`).
@@ -600,13 +611,29 @@ fn push_clustered_layer(
         else {
             continue;
         };
+        let clusterable = marker.is_clusterable(store.is_selected(marker.id));
         points.push(ClusterPoint {
             id: marker.id,
             world_px: (z0_x * zoom_scale, z0_y * zoom_scale),
-            clusterable: marker.is_clusterable(store.is_selected(marker.id)),
+            clusterable,
         });
         by_id.insert(marker.id, (z0_x, z0_y, marker));
+        points_z0.push((marker.id, (z0_x, z0_y), clusterable));
     }
+
+    // Capture this layer's dissolve-zoom context (all claimed markers, the grouping
+    // params, and both ceilings) so a tap can lazily re-cluster the whole layer to
+    // find where the tapped cluster splits — without re-running this per rebuild.
+    hit_model.push_layer_context(super::hit_model::LayerClusterContext::new(
+        points_z0,
+        opts.radius,
+        opts.algorithm,
+        opts.min_points,
+        opts.max_zoom,
+        layer_max_zoom,
+        focal_lat,
+        snapped_zoom,
+    ));
 
     // Meters→px conversion lives HERE, at the caller, so `clustering` stays
     // pixel-only (AC-7). Both the points (world_px) and the radius scale with

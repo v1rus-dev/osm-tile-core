@@ -33,7 +33,7 @@ use osm_renderer::{
     ClusterOptions, ClusterRadius, DefaultPointStyle, GeoPoint, LayerId, Marker, MarkerFilter,
     MarkerIcon, MarkerLayer, MarkerOptions, MarkerShape, RgbaColor,
 };
-use osm_renderer::RenderViewport;
+use osm_renderer::{CameraAnimation, RenderViewport};
 use osm_tile_engine::HitTarget;
 use osm_tile_engine::MapCamera;
 use osm_tile_engine::android_renderer::{
@@ -72,9 +72,20 @@ const ROTATE_SENSITIVITY_DEG: f64 = 0.3;
 // A left press+release that never moved more than this many physical px is a tap
 // (hit-test), not a drag (pan). Above it, the gesture is a pan and taps are ignored.
 const TAP_MAX_MOVE_PX: f64 = 6.0;
-// Zoom levels a cluster tap adds in one step toward the tapped point. I4 will replace
-// this single step with a smooth "zoom until the cluster splits" animation.
+// Zoom levels a cluster tap adds in one step toward the tapped point (instant
+// fallback when camera animation is off / mid-animation / no dissolve target).
 const CLUSTER_TAP_ZOOM_STEP: f64 = 1.0;
+// Duration of the animated cluster dissolve-zoom (cursor-anchored ZoomAbout).
+const CLUSTER_DISSOLVE_MS: u64 = 400;
+// Duration of an animated fly-to (teleport presets / Reset view).
+const CAMERA_FLYTO_MS: u64 = 600;
+
+// Smoothstep easing (ease-in-out) for the camera-animation driver, on already-clamped
+// `t ∈ [0, 1]`. Matches the shape of `Easing::EaseInOut` without importing it.
+fn ease_smoothstep(t: f64) -> f64 {
+    t * t * (3.0 - 2.0 * t)
+}
+
 // Bearing step (degrees) for the HUD rotate-left / rotate-right buttons.
 const ROTATE_BUTTON_STEP_DEG: f64 = 15.0;
 // HUD right-panel width in logical points (egui works in points). The physical
@@ -1020,6 +1031,12 @@ struct DesktopMap {
     moved_since_press: bool,
     // Last tap hit-test outcome, shown in the HUD ("marker <id>" / "cluster (<n>)").
     last_hit: Option<String>,
+    // Camera-animation driver: when true, cluster taps animate a dissolve-zoom and
+    // teleport/reset presets fly-to instead of jumping instantly.
+    camera_anim_enabled: bool,
+    // Active camera animation: (animation, start instant, duration). Sampled each
+    // frame; cleared at completion or on manual input (drag/rotate/wheel).
+    camera_anim: Option<(CameraAnimation, Instant, Duration)>,
     // Latest keyboard modifier state; Shift/Ctrl + drag rotates instead of pans.
     modifiers: ModifiersState,
     // Tile source format, shown in the HUD.
@@ -1060,6 +1077,8 @@ impl DesktopMap {
             press_origin: None,
             moved_since_press: false,
             last_hit: None,
+            camera_anim_enabled: true,
+            camera_anim: None,
             modifiers: ModifiersState::empty(),
             format: TileFormat::Raster,
             egui_ctx: None,
@@ -1089,13 +1108,112 @@ impl DesktopMap {
         let Some(renderer) = self.renderer.as_ref() else {
             return;
         };
-        renderer.set_camera(MapCamera {
+        renderer.set_camera(self.current_camera());
+    }
+
+    // The camera mirrored by the app's scalar fields (pitch fixed at 0).
+    fn current_camera(&self) -> MapCamera {
+        MapCamera {
             center_lat: self.center_lat,
             center_lon: self.center_lon,
             zoom: self.zoom,
             bearing: self.bearing,
             pitch: 0.0,
-        });
+        }
+    }
+
+    // The render viewport (surface size/density + the HUD content inset) the worker
+    // uses each frame — needed to sample a `ZoomAbout` animation's pin. `None` until a
+    // surface size is known.
+    fn current_viewport(&self) -> Option<RenderViewport> {
+        let window = self.window.as_ref()?;
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return None;
+        }
+        let density = window.scale_factor();
+        RenderViewport::new(size.width, size.height, density)
+            .and_then(|viewport| {
+                viewport.with_content_insets(0.0, 0.0, HUD_PANEL_WIDTH_LOGICAL * density, 0.0)
+            })
+            .ok()
+    }
+
+    // Start a camera animation now (replaces any active one).
+    fn start_camera_anim(&mut self, anim: CameraAnimation, duration: Duration) {
+        self.camera_anim = Some((anim, Instant::now(), duration));
+    }
+
+    // Advance the active camera animation to `now`, writing the sampled camera into the
+    // app's scalar fields and pushing it. Cleared when progress reaches 1.0. Runs once
+    // per rendered frame (from `run_egui_frame`).
+    fn advance_camera_animation(&mut self) {
+        let Some((anim, start, duration)) = self.camera_anim else {
+            return;
+        };
+        let Some(viewport) = self.current_viewport() else {
+            return;
+        };
+        let secs = duration.as_secs_f64();
+        let t_raw = if secs > 0.0 {
+            (start.elapsed().as_secs_f64() / secs).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let t = ease_smoothstep(t_raw);
+        match anim.sample(viewport, t) {
+            Ok(cam) => {
+                self.center_lat = cam.center_lat;
+                self.center_lon = cam.center_lon;
+                self.zoom = cam.zoom;
+                self.bearing = cam.bearing;
+                self.send_camera();
+            }
+            Err(error) => {
+                log::warn!("camera animation sample failed: {error}");
+                self.camera_anim = None;
+                return;
+            }
+        }
+        if t_raw >= 1.0 {
+            self.camera_anim = None;
+        }
+    }
+
+    // Fly-to `to` when camera animation is enabled, else jump instantly. Used by the
+    // HUD teleport presets and Reset view (the general fly-to path).
+    fn fly_or_jump_to(&mut self, to: MapCamera) {
+        if self.camera_anim_enabled {
+            let from = self.current_camera();
+            self.start_camera_anim(
+                CameraAnimation::FlyTo { from, to },
+                Duration::from_millis(CAMERA_FLYTO_MS),
+            );
+        } else {
+            // Cancel any in-flight animation so a mid-flight toggle-off + instant
+            // jump isn't clobbered by the next frame's advance_camera_animation.
+            self.camera_anim = None;
+            self.center_lat = to.center_lat;
+            self.center_lon = to.center_lon;
+            self.zoom = to.zoom;
+            self.bearing = to.bearing;
+            self.send_camera();
+        }
+    }
+
+    // I2 instant cursor-anchored single-step zoom toward the cursor (cluster-tap
+    // fallback when animation is off / mid-animation / no dissolve target).
+    fn cluster_zoom_step_instant(&mut self) {
+        let new_zoom = (self.zoom + CLUSTER_TAP_ZOOM_STEP).clamp(MIN_ZOOM, MAX_ZOOM);
+        match self.zoomed_camera_about_cursor(new_zoom) {
+            Some(camera) => {
+                self.center_lat = camera.center_lat;
+                self.center_lon = camera.center_lon;
+                self.zoom = camera.zoom;
+            }
+            None => self.zoom = new_zoom,
+        }
+        self.send_camera();
     }
 
     // Compute a cursor-anchored zoom to `new_zoom`, keeping the geo point under
@@ -1162,18 +1280,40 @@ impl DesktopMap {
             }
             Some(HitTarget::Cluster { members }) => {
                 let count = members.len();
-                // One immediate cursor-anchored zoom step toward the cluster. The
-                // smooth "zoom until it splits" animation is deferred to I4.
-                let new_zoom = (self.zoom + CLUSTER_TAP_ZOOM_STEP).clamp(MIN_ZOOM, MAX_ZOOM);
-                match self.zoomed_camera_about_cursor(new_zoom) {
-                    Some(camera) => {
-                        self.center_lat = camera.center_lat;
-                        self.center_lon = camera.center_lon;
-                        self.zoom = camera.zoom;
+                if self.camera_anim.is_some() {
+                    // Mid-animation: ignore cluster taps so a running dissolve/fly-to
+                    // isn't interrupted (the user can still drag to cancel it).
+                } else if self.camera_anim_enabled {
+                    // Animate a cursor-anchored zoom to the dissolve zoom — where the
+                    // whole layer re-clustered no longer keeps these members in one
+                    // group. Fall back to the instant step if no target is resolvable.
+                    match self
+                        .renderer
+                        .as_ref()
+                        .and_then(|renderer| renderer.cluster_dissolve_zoom(&members))
+                    {
+                        // Only animate to a dissolve zoom the camera can actually
+                        // reach (demo MAX_ZOOM). The dissolve cap can exceed it
+                        // (cluster max_zoom + 1), and clamping the target to MAX_ZOOM
+                        // would finish the "dissolve" at a zoom where the cluster is
+                        // still intact — so fall back to the instant step instead.
+                        Some(target_zoom) if (target_zoom as f64) <= MAX_ZOOM => self
+                            .start_camera_anim(
+                                CameraAnimation::ZoomAbout {
+                                    from: self.current_camera(),
+                                    anchor_px: (self.cursor.x, self.cursor.y),
+                                    to_zoom: target_zoom as f64,
+                                },
+                                Duration::from_millis(CLUSTER_DISSOLVE_MS),
+                            ),
+                        // No target, or a target above the reachable ceiling → instant
+                        // single step (lets the user tap again to keep zooming in).
+                        _ => self.cluster_zoom_step_instant(),
                     }
-                    None => self.zoom = new_zoom,
+                } else {
+                    // Animation disabled: keep the I2 instant single-step behavior.
+                    self.cluster_zoom_step_instant();
                 }
-                self.send_camera();
                 self.last_hit = Some(format!("cluster ({count})"));
             }
             None => self.last_hit = None,
@@ -1198,6 +1338,9 @@ impl DesktopMap {
         let Some(ctx) = self.egui_ctx.clone() else {
             return;
         };
+        // Advance any active camera animation before building the UI, so the HUD shows
+        // the tweened camera and the trailing send_camera ships it.
+        self.advance_camera_animation();
         let raw_input = match self.egui_state.as_mut() {
             Some(state) => state.take_egui_input(&window),
             None => return,
@@ -1753,18 +1896,24 @@ impl DesktopMap {
                     "last tap: {}",
                     self.last_hit.as_deref().unwrap_or("—")
                 ));
+                ui.checkbox(&mut self.camera_anim_enabled, "Animate camera");
 
                 ui.label("Rotation");
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("⟲ -15°").clicked() {
+                        // Manual camera edit cancels any in-flight animation (else the
+                        // next frame's advance_camera_animation clobbers this).
+                        self.camera_anim = None;
                         self.bearing = (self.bearing - ROTATE_BUTTON_STEP_DEG).rem_euclid(360.0);
                         self.send_camera();
                     }
                     if ui.button("⟳ +15°").clicked() {
+                        self.camera_anim = None;
                         self.bearing = (self.bearing + ROTATE_BUTTON_STEP_DEG).rem_euclid(360.0);
                         self.send_camera();
                     }
                     if ui.button("North ⭯").clicked() {
+                        self.camera_anim = None;
                         self.bearing = 0.0;
                         self.send_camera();
                     }
@@ -1773,6 +1922,7 @@ impl DesktopMap {
                     .add(egui::Slider::new(&mut self.bearing, 0.0..=360.0).text("bearing"))
                     .changed()
                 {
+                    self.camera_anim = None;
                     self.send_camera();
                 }
 
@@ -1780,6 +1930,7 @@ impl DesktopMap {
                     .add(egui::Slider::new(&mut self.zoom, MIN_ZOOM..=MAX_ZOOM).text("zoom"))
                     .changed()
                 {
+                    self.camera_anim = None;
                     self.send_camera();
                 }
 
@@ -1787,6 +1938,7 @@ impl DesktopMap {
                 ui.horizontal_wrapped(|ui| {
                     for &z in ZOOM_PRESETS {
                         if ui.button(format!("z{}", z as i32)).clicked() {
+                            self.camera_anim = None;
                             self.zoom = z.clamp(MIN_ZOOM, MAX_ZOOM);
                         }
                     }
@@ -1796,18 +1948,27 @@ impl DesktopMap {
                 ui.horizontal_wrapped(|ui| {
                     for &(name, lat, lon) in TELEPORTS {
                         if ui.button(name).clicked() {
-                            self.center_lat = lat;
-                            self.center_lon = lon;
+                            // Fly to the preset (center only; keep current zoom/bearing)
+                            // when animation is on, else jump instantly.
+                            let to = MapCamera {
+                                center_lat: lat,
+                                center_lon: lon,
+                                ..self.current_camera()
+                            };
+                            self.fly_or_jump_to(to);
                         }
                     }
                 });
 
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Reset view").clicked() {
-                        self.center_lat = 0.0;
-                        self.center_lon = 0.0;
-                        self.zoom = DEFAULT_ZOOM;
-                        self.send_camera();
+                        let to = MapCamera {
+                            center_lat: 0.0,
+                            center_lon: 0.0,
+                            zoom: DEFAULT_ZOOM,
+                            ..self.current_camera()
+                        };
+                        self.fly_or_jump_to(to);
                     }
                 });
             });
@@ -2158,6 +2319,9 @@ impl ApplicationHandler for DesktopMap {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if self.dragging && !consumed {
+                    // Manual drag-pan / shift-rotate cancels any running camera
+                    // animation so the user regains control without fighting the tween.
+                    self.camera_anim = None;
                     let dx = position.x - self.cursor.x;
                     let dy = position.y - self.cursor.y;
                     let rotate = self.modifiers.shift_key() || self.modifiers.control_key();
@@ -2212,7 +2376,8 @@ impl ApplicationHandler for DesktopMap {
                     },
                 ..
             } if !consumed => {
-                // Reset rotation to north.
+                // Reset rotation to north. Manual edit → cancel any running animation.
+                self.camera_anim = None;
                 self.bearing = 0.0;
                 self.send_camera();
             }
@@ -2241,6 +2406,8 @@ impl ApplicationHandler for DesktopMap {
             }
             // Gated on `!consumed` so scrolling over the HUD doesn't also zoom.
             WindowEvent::MouseWheel { delta, .. } if !consumed => {
+                // Manual wheel-zoom cancels any running camera animation.
+                self.camera_anim = None;
                 // One wheel notch ~= one quarter zoom level; approximate.
                 let steps = match delta {
                     MouseScrollDelta::LineDelta(_, y) => f64::from(y),

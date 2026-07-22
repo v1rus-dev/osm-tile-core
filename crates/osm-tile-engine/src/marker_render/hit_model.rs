@@ -16,7 +16,12 @@
 //! [`build_marker_instances`]: super::pipeline::build_marker_instances
 //! [`MarkerStore`]: osm_renderer::MarkerStore
 
-use osm_renderer::{GeoPoint, HitCandidate, MapProjection, Marker, MarkerId};
+use osm_renderer::{
+    ClusterAlgorithm, ClusterParams, ClusterPoint, ClusterRadius, GeoPoint, HitCandidate,
+    MapProjection, Marker, MarkerId, TileId, cluster, members_separated,
+};
+
+use super::pipeline::resolve_cluster_radius_px;
 
 /// One individual (non-clustered) marker as it was emitted, owning a clone of the
 /// backing [`Marker`] so the footprint (point/anchor/icon/size) can be resolved
@@ -41,6 +46,104 @@ pub(crate) struct HitCluster {
     on_top: bool,
 }
 
+/// Per-clustering-layer context captured during a rebuild so the cluster
+/// dissolve-zoom (the zoom at which a tapped cluster breaks apart) can be computed
+/// LAZILY on tap — re-clustering the WHOLE layer at trial zooms — instead of eagerly
+/// per rebuild for every cluster.
+///
+/// `points_z0` holds EVERY claimed marker of the layer (not just one cluster's
+/// members) at its UN-scaled zoom-0 world-pixel position, because a grid re-bucket
+/// re-partitions all of them: the tapped members separate only relative to the rest.
+#[derive(Debug, Clone)]
+pub(crate) struct LayerClusterContext {
+    /// All claimed markers of the layer: `(id, un-scaled z0 world-px, clusterable)`.
+    points_z0: Vec<(MarkerId, (f64, f64), bool)>,
+    radius: ClusterRadius,
+    algorithm: ClusterAlgorithm,
+    min_points: usize,
+    /// `ClusterOptions::max_zoom` — clustering stops above this.
+    cluster_max_zoom: u32,
+    /// `MarkerLayer::max_zoom` — the layer stops contributing above this.
+    layer_max_zoom: u32,
+    /// Reference latitude captured at rebuild, for `Meters`-radius resolution.
+    focal_lat: f64,
+    /// Snapped zoom at capture; the dissolve scan starts at `from_zoom + 1`.
+    from_zoom: u32,
+}
+
+impl LayerClusterContext {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        points_z0: Vec<(MarkerId, (f64, f64), bool)>,
+        radius: ClusterRadius,
+        algorithm: ClusterAlgorithm,
+        min_points: usize,
+        cluster_max_zoom: u32,
+        layer_max_zoom: u32,
+        focal_lat: f64,
+        from_zoom: u32,
+    ) -> Self {
+        Self {
+            points_z0,
+            radius,
+            algorithm,
+            min_points,
+            cluster_max_zoom,
+            layer_max_zoom,
+            focal_lat,
+            from_zoom,
+        }
+    }
+
+    fn contains(&self, id: MarkerId) -> bool {
+        self.points_z0.iter().any(|(pid, _, _)| *pid == id)
+    }
+}
+
+/// The zoom at which the `tapped` cluster members are no longer all in ONE group when
+/// the whole layer is re-clustered — a PURE scan, unit-testable without the worker.
+///
+/// Linear scan (NOT binary) `z` in `from_zoom+1 ..= cap`, where `cap = min(cluster/
+/// layer max_zoom) + 1` clamped to [`TileId::MAX_ZOOM`] (both gate `clusters_at`, so
+/// above either ceiling the layer no longer clusters ⇒ dissolved). For each `z`, every
+/// point is projected to `z0 · 2^z` world-px (matching the pipeline's grouping scale),
+/// re-clustered, and tested with [`members_separated`]. Returns the first separating
+/// `z`, else the cap. Binary search would be wrong: a `Meters` radius is
+/// zoom-invariant, so the grouping is flat and only "separates" at the cap.
+pub(crate) fn dissolve_zoom(ctx: &LayerClusterContext, tapped: &[MarkerId]) -> u32 {
+    let ceiling = ctx.cluster_max_zoom.min(ctx.layer_max_zoom);
+    let cap = (ceiling + 1).min(TileId::MAX_ZOOM);
+    let mut z = ctx.from_zoom + 1;
+    while z <= cap {
+        // world(p, z) = world(p, 0) · 2^z — the same scale the pipeline uses for the
+        // grouping distance test (z ≤ MAX_ZOOM = 30, so 1u64<<z fits exactly).
+        let zoom_scale = (1u64 << z) as f64;
+        let points: Vec<ClusterPoint> = ctx
+            .points_z0
+            .iter()
+            .map(|&(id, (x, y), clusterable)| ClusterPoint {
+                id,
+                world_px: (x * zoom_scale, y * zoom_scale),
+                clusterable,
+            })
+            .collect();
+        let radius_px = resolve_cluster_radius_px(ctx.radius, ctx.focal_lat, z);
+        let groups = cluster(
+            &points,
+            &ClusterParams {
+                radius_px,
+                min_points: ctx.min_points,
+                algorithm: ctx.algorithm,
+            },
+        );
+        if members_separated(&groups, tapped) {
+            return z;
+        }
+        z += 1;
+    }
+    cap
+}
+
 /// An owned snapshot of one rebuild's individual markers + cluster representatives,
 /// publishable cross-thread and convertible to borrowed [`HitCandidate`]s for the
 /// pure [`osm_renderer::hit_test`].
@@ -48,6 +151,8 @@ pub(crate) struct HitCluster {
 pub(crate) struct HitModelSnapshot {
     markers: Vec<HitMarker>,
     clusters: Vec<HitCluster>,
+    /// One entry per clustering layer, for the lazy cluster dissolve-zoom.
+    layer_contexts: Vec<LayerClusterContext>,
 }
 
 impl HitModelSnapshot {
@@ -63,7 +168,22 @@ impl HitModelSnapshot {
         Self {
             markers: Vec::with_capacity(n),
             clusters: Vec::new(),
+            layer_contexts: Vec::new(),
         }
+    }
+
+    /// Record one clustering layer's dissolve-zoom context (see [`LayerClusterContext`]).
+    pub(crate) fn push_layer_context(&mut self, ctx: LayerClusterContext) {
+        self.layer_contexts.push(ctx);
+    }
+
+    /// Dissolve zoom for a tapped cluster: find the clustering layer whose captured
+    /// point set contains `members[0]`, then scan for the zoom at which those members
+    /// no longer share one group. `None` when `members` is empty or no layer owns them.
+    pub(crate) fn dissolve_zoom_for(&self, members: &[MarkerId]) -> Option<u32> {
+        let first = members.first().copied()?;
+        let ctx = self.layer_contexts.iter().find(|c| c.contains(first))?;
+        Some(dissolve_zoom(ctx, members))
     }
 
     /// Record an individual marker exactly as emitted (a clone of the store marker
@@ -148,5 +268,94 @@ impl HitCluster {
 
     pub(crate) fn size_px(&self) -> f64 {
         self.size_px
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Marker z0 world-pixel position for the fixtures.
+    fn z0(lat: f64, lon: f64) -> (f64, f64) {
+        MapProjection::WebMercator
+            .project_to_world_pixels(GeoPoint::new(lat, lon).unwrap(), 0)
+            .unwrap()
+    }
+
+    #[test]
+    fn dissolve_zoom_pixels_radius_returns_separation_zoom() {
+        // Three markers at lon 0.0 / 0.5 / 1.0 (lat 0) captured while clustered at
+        // from_zoom 3 with a Pixels radius. As zoom rises, world-px separation grows
+        // (× 2^z) against the FIXED pixel radius, so the group must split at some
+        // higher zoom; assert `dissolve_zoom` finds it and it is > from_zoom.
+        let ctx = LayerClusterContext::new(
+            vec![
+                (1, z0(0.0, 0.0), true),
+                (2, z0(0.0, 0.5), true),
+                (3, z0(0.0, 1.0), true),
+            ],
+            ClusterRadius::Pixels(60.0),
+            ClusterAlgorithm::Radial,
+            2,
+            20, // cluster_max_zoom
+            20, // layer_max_zoom
+            0.0,
+            3, // from_zoom
+        );
+        let tapped = [1, 2, 3];
+        // Sanity: still one group at from_zoom (they were captured clustered).
+        assert!(!members_separated_at(&ctx, &tapped, ctx.from_zoom));
+        let z = dissolve_zoom(&ctx, &tapped);
+        assert!(z > 3, "must separate above from_zoom, got {z}");
+        assert!(z <= 21, "within the cap");
+        // At the returned zoom the members really are separated, and NOT at z-1.
+        assert!(members_separated_at(&ctx, &tapped, z));
+        assert!(!members_separated_at(&ctx, &tapped, z - 1));
+    }
+
+    #[test]
+    fn dissolve_zoom_meters_radius_returns_cap() {
+        // A Meters radius is zoom-invariant (points and radius both scale by 2^z), so
+        // the grouping never changes with zoom → the scan never separates and returns
+        // the cap = min(cluster_max_zoom, layer_max_zoom) + 1.
+        let ctx = LayerClusterContext::new(
+            vec![
+                (1, z0(10.0, 20.0), true),
+                (2, z0(10.0, 20.0005), true),
+            ],
+            ClusterRadius::Meters(500.0),
+            ClusterAlgorithm::Radial,
+            2,
+            12, // cluster_max_zoom
+            15, // layer_max_zoom
+            10.0,
+            4, // from_zoom
+        );
+        assert_eq!(dissolve_zoom(&ctx, &[1, 2]), 13, "cap = min(12,15)+1");
+    }
+
+    // Test helper mirroring one scan step, so the assertions above can check a
+    // specific zoom without exposing the internals.
+    fn members_separated_at(ctx: &LayerClusterContext, tapped: &[MarkerId], z: u32) -> bool {
+        let zoom_scale = (1u64 << z) as f64;
+        let points: Vec<ClusterPoint> = ctx
+            .points_z0
+            .iter()
+            .map(|&(id, (x, y), clusterable)| ClusterPoint {
+                id,
+                world_px: (x * zoom_scale, y * zoom_scale),
+                clusterable,
+            })
+            .collect();
+        let radius_px = resolve_cluster_radius_px(ctx.radius, ctx.focal_lat, z);
+        let groups = cluster(
+            &points,
+            &ClusterParams {
+                radius_px,
+                min_points: ctx.min_points,
+                algorithm: ctx.algorithm,
+            },
+        );
+        members_separated(&groups, tapped)
     }
 }

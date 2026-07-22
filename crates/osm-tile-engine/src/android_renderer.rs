@@ -939,6 +939,21 @@ impl AndroidMapRenderer {
             .flatten()
     }
 
+    /// The zoom at which the tapped cluster (`members`) breaks apart when its whole
+    /// claiming layer is re-clustered — the target zoom for an animated dissolve-zoom.
+    /// Runs on the CALLER thread off the published snapshot (same lock discipline as
+    /// [`hit_test_at`](Self::hit_test_at)): lock, clone the model `Arc`, release, then
+    /// scan. `None` when no clustering layer owns the members (empty slice, stale ids,
+    /// or the owning layer no longer clusters). Not suppressed during a transition —
+    /// it reads only geo positions + grouping params, not interpolated screen state.
+    pub fn cluster_dissolve_zoom(&self, members: &[MarkerId]) -> Option<u32> {
+        let model = {
+            let published = self.hit_state.lock().ok()?;
+            published.model.clone()
+        };
+        model.dissolve_zoom_for(members)
+    }
+
     /// Update a marker's authoritative stored position (AC-8). Flows through the
     /// same `RenderCommand` channel as the other marker mutators; the worker
     /// bumps the store generation so the AC-25 dirty gate rebuilds once next
