@@ -34,6 +34,7 @@ use osm_renderer::{
     MarkerIcon, MarkerLayer, MarkerOptions, MarkerShape, RgbaColor,
 };
 use osm_renderer::RenderViewport;
+use osm_tile_engine::HitTarget;
 use osm_tile_engine::MapCamera;
 use osm_tile_engine::android_renderer::{
     AndroidMapRenderer, FrameOverlay, TelemetrySnapshot, TileEvent, TileFormat, TilePipelineStage,
@@ -68,6 +69,12 @@ const AUTO_PAN_STEP_DEG: f64 = 0.15;
 const DEFAULT_ZOOM: f64 = 2.0;
 // Degrees of bearing per pixel of horizontal drag when rotating (Shift/Ctrl + drag).
 const ROTATE_SENSITIVITY_DEG: f64 = 0.3;
+// A left press+release that never moved more than this many physical px is a tap
+// (hit-test), not a drag (pan). Above it, the gesture is a pan and taps are ignored.
+const TAP_MAX_MOVE_PX: f64 = 6.0;
+// Zoom levels a cluster tap adds in one step toward the tapped point. I4 will replace
+// this single step with a smooth "zoom until the cluster splits" animation.
+const CLUSTER_TAP_ZOOM_STEP: f64 = 1.0;
 // Bearing step (degrees) for the HUD rotate-left / rotate-right buttons.
 const ROTATE_BUTTON_STEP_DEG: f64 = 15.0;
 // HUD right-panel width in logical points (egui works in points). The physical
@@ -1006,6 +1013,13 @@ struct DesktopMap {
     // Pointer state for drag-to-pan (physical pixels).
     cursor: PhysicalPosition<f64>,
     dragging: bool,
+    // Tap-vs-drag detection: where the current left press started (None when no press
+    // is active or egui took it), and whether the pointer has since moved past
+    // `TAP_MAX_MOVE_PX`. A press+release with no move past the threshold is a tap.
+    press_origin: Option<PhysicalPosition<f64>>,
+    moved_since_press: bool,
+    // Last tap hit-test outcome, shown in the HUD ("marker <id>" / "cluster (<n>)").
+    last_hit: Option<String>,
     // Latest keyboard modifier state; Shift/Ctrl + drag rotates instead of pans.
     modifiers: ModifiersState,
     // Tile source format, shown in the HUD.
@@ -1043,6 +1057,9 @@ impl DesktopMap {
             bearing: 0.0,
             cursor: PhysicalPosition::new(0.0, 0.0),
             dragging: false,
+            press_origin: None,
+            moved_since_press: false,
+            last_hit: None,
             modifiers: ModifiersState::empty(),
             format: TileFormat::Raster,
             egui_ctx: None,
@@ -1124,6 +1141,42 @@ impl DesktopMap {
                 log::warn!("cursor-anchored zoom failed: {error}");
                 None
             }
+        }
+    }
+
+    // Resolve a tap at the current cursor against the rendered markers/clusters:
+    // a marker toggles its selection; a cluster zooms one step toward the tapped
+    // point; empty space clears the HUD readout. Called only for a genuine tap
+    // (see the MouseInput handler's tap-vs-drag gate).
+    fn handle_tap(&mut self) {
+        let hit = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.hit_test_at((self.cursor.x, self.cursor.y)));
+        match hit {
+            Some(HitTarget::Marker(id)) => {
+                if let Some(renderer) = self.renderer.as_ref() {
+                    renderer.toggle_marker_selection(id);
+                }
+                self.last_hit = Some(format!("marker {id}"));
+            }
+            Some(HitTarget::Cluster { members }) => {
+                let count = members.len();
+                // One immediate cursor-anchored zoom step toward the cluster. The
+                // smooth "zoom until it splits" animation is deferred to I4.
+                let new_zoom = (self.zoom + CLUSTER_TAP_ZOOM_STEP).clamp(MIN_ZOOM, MAX_ZOOM);
+                match self.zoomed_camera_about_cursor(new_zoom) {
+                    Some(camera) => {
+                        self.center_lat = camera.center_lat;
+                        self.center_lon = camera.center_lon;
+                        self.zoom = camera.zoom;
+                    }
+                    None => self.zoom = new_zoom,
+                }
+                self.send_camera();
+                self.last_hit = Some(format!("cluster ({count})"));
+            }
+            None => self.last_hit = None,
         }
     }
 
@@ -1696,6 +1749,10 @@ impl DesktopMap {
                     self.center_lat, self.center_lon
                 ));
                 ui.label(format!("Bearing: {:.0}°", self.bearing));
+                ui.label(format!(
+                    "last tap: {}",
+                    self.last_hit.as_deref().unwrap_or("—")
+                ));
 
                 ui.label("Rotation");
                 ui.horizontal_wrapped(|ui| {
@@ -2132,6 +2189,15 @@ impl ApplicationHandler for DesktopMap {
                         self.send_camera();
                     }
                 }
+                // Tap-vs-drag: once the pointer leaves the press point by more than the
+                // threshold, the gesture is a drag and a release will not tap.
+                if let Some(origin) = self.press_origin {
+                    let dx = position.x - origin.x;
+                    let dy = position.y - origin.y;
+                    if dx * dx + dy * dy > TAP_MAX_MOVE_PX * TAP_MAX_MOVE_PX {
+                        self.moved_since_press = true;
+                    }
+                }
                 self.cursor = position;
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -2152,9 +2218,25 @@ impl ApplicationHandler for DesktopMap {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if button == MouseButton::Left {
-                    // Only start a drag when egui didn't take the press (else a
-                    // click on the HUD would also grab the map).
-                    self.dragging = state == ElementState::Pressed && !consumed;
+                    match state {
+                        ElementState::Pressed => {
+                            // Only start a drag / tap when egui didn't take the press
+                            // (else a click on the HUD would also grab the map).
+                            self.dragging = !consumed;
+                            self.press_origin = (!consumed).then_some(self.cursor);
+                            self.moved_since_press = false;
+                        }
+                        ElementState::Released => {
+                            // A press that started on the map and never moved past the
+                            // threshold is a tap → hit-test. A drag (moved) or a press
+                            // that egui took (press_origin is None) is not.
+                            if self.press_origin.is_some() && !self.moved_since_press {
+                                self.handle_tap();
+                            }
+                            self.press_origin = None;
+                            self.dragging = false;
+                        }
+                    }
                 }
             }
             // Gated on `!consumed` so scrolling over the HUD doesn't also zoom.

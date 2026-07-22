@@ -44,6 +44,12 @@ use osm_renderer::{
 };
 // Marker command payloads — only reachable behind the GPU marker pass, so gated
 // with the `marker-render` feature (never in a `mobile`-only graph).
+// Hit-test plumbing types. `android_renderer` only ever compiles with `marker-render`
+// on (both `desktop` and `android-renderer` enable it), so these resolve; they are
+// left ungated so the ungated tile tests that construct a `RendererWorker` can pass a
+// `PublishedHitState` seed.
+use crate::marker_render::HitModelSnapshot;
+use osm_renderer::HitTarget;
 #[cfg(feature = "marker-render")]
 use osm_renderer::{
     ClusterAnimationConfig, Easing, LayerGrouping, Marker, MarkerId, MarkerLayer, MarkerStore,
@@ -641,6 +647,27 @@ impl std::fmt::Debug for SurfaceSource {
     }
 }
 
+/// Cross-thread hit-test inputs published by the worker on every committed rebuild
+/// and camera/viewport change, read on the caller thread by [`AndroidMapRenderer::hit_test_at`].
+///
+/// The worker owns the authoritative [`MarkerStore`]; the caller thread cannot reach
+/// it, so the worker publishes an owned [`HitModelSnapshot`] (behind an `Arc` so the
+/// query clones only a refcount, not the model) plus the camera and viewport that
+/// were current when it was committed. `viewport` is `None` until the first
+/// `Resize` — the query returns no hit before a surface size is known. Mirrors the
+/// `stats: Arc<Mutex<..>>` publication pattern.
+struct PublishedHitState {
+    model: Arc<HitModelSnapshot>,
+    camera: MapCamera,
+    viewport: Option<RenderViewport>,
+    // True while a cluster break-apart/merge tween is in flight: the GPU shows
+    // interpolated positions the published `model` does not track, so `hit_test_at`
+    // must decline rather than resolve against a stale footprint. Set at seed, cleared
+    // by the settle rebuild's `commit_full_rebuild` (both branches) — see
+    // `publish_hit_state`.
+    transition_active: bool,
+}
+
 pub struct AndroidMapRenderer {
     commands: Sender<RenderCommand>,
     tile_requests: Sender<TileLoaderRequest>,
@@ -650,6 +677,10 @@ pub struct AndroidMapRenderer {
     // that reads/writes them is desktop-only), so left unconditional.
     stats: Arc<Mutex<TelemetrySnapshot>>,
     latency_ms: Arc<AtomicU64>,
+    // Cross-thread hit-test inputs (marker model + camera/viewport) published by the
+    // worker; read by `hit_test_at` on the caller thread. Same Arc-sharing model as
+    // `stats`.
+    hit_state: Arc<Mutex<PublishedHitState>>,
 }
 
 impl AndroidMapRenderer {
@@ -693,6 +724,14 @@ impl AndroidMapRenderer {
         let (tile_requests, tile_request_receiver) = mpsc::channel();
         let stats = Arc::new(Mutex::new(TelemetrySnapshot::default()));
         let latency_ms = Arc::new(AtomicU64::new(0));
+        // Seed the published hit state with the initial camera (no viewport / empty
+        // model yet — both land on the first Resize + rebuild).
+        let hit_state = Arc::new(Mutex::new(PublishedHitState {
+            model: Arc::new(HitModelSnapshot::new()),
+            camera: state.camera(),
+            viewport: None,
+            transition_active: false,
+        }));
         // Shared pipeline telemetry: loader writes stage counts + events, worker
         // samples them into each snapshot (same Arc-sharing model as latency_ms).
         let pipeline_telemetry = PipelineTelemetry::new();
@@ -721,6 +760,7 @@ impl AndroidMapRenderer {
         let worker_tile_requests = tile_requests.clone();
         let worker_stats = stats.clone();
         let worker_pipeline = pipeline_telemetry.clone();
+        let worker_hit_state = hit_state.clone();
         let worker = thread::Builder::new()
             .name("osm-map-renderer".to_owned())
             .spawn(move || {
@@ -731,6 +771,7 @@ impl AndroidMapRenderer {
                     format,
                     worker_stats,
                     worker_pipeline,
+                    Some(worker_hit_state),
                 )
                 .run(receiver)
             })
@@ -747,6 +788,7 @@ impl AndroidMapRenderer {
             tile_loader: Some(tile_loader),
             stats,
             latency_ms,
+            hit_state,
         })
     }
 
@@ -858,6 +900,43 @@ impl AndroidMapRenderer {
     /// Select or deselect a marker by id.
     pub fn set_marker_selected(&self, id: MarkerId, selected: bool) {
         self.send(RenderCommand::Select { id, selected });
+    }
+
+    /// Toggle a marker's selection (marker-tap). Enqueues a command the worker applies
+    /// against the authoritative store, so the caller needn't know the current state.
+    /// Fire-and-forget over the same channel as `set_marker_selected`.
+    pub fn toggle_marker_selection(&self, id: MarkerId) {
+        self.send(RenderCommand::ToggleMarkerSelection(id));
+    }
+
+    /// Hit-test a screen point (physical px, `x` right / `y` down) against the markers
+    /// and cluster representatives of the last committed rebuild, returning the
+    /// top-most [`HitTarget`] under the point or `None` (empty space / no surface yet).
+    ///
+    /// Runs on the CALLER thread off a cross-thread snapshot: it locks `hit_state` only
+    /// long enough to clone the model `Arc` and copy the camera/viewport, releases the
+    /// lock, then runs the pure `osm_renderer::hit_test`. Returns `None` before the
+    /// first `Resize` (no viewport) or if the transform rejects the inputs.
+    ///
+    /// Hit-testing is suppressed (returns `None`) during a cluster break-apart/merge
+    /// tween — the GPU shows interpolated positions the published snapshot doesn't
+    /// track (I4 may add live-position hit-testing).
+    pub fn hit_test_at(&self, screen_point: (f64, f64)) -> Option<HitTarget> {
+        let (model, camera, viewport) = {
+            let published = self.hit_state.lock().ok()?;
+            if published.transition_active {
+                return None;
+            }
+            (
+                published.model.clone(),
+                published.camera,
+                published.viewport?,
+            )
+        };
+        let candidates = model.candidates();
+        osm_renderer::hit_test(&candidates, camera, viewport, screen_point)
+            .ok()
+            .flatten()
     }
 
     /// Update a marker's authoritative stored position (AC-8). Flows through the
@@ -1012,6 +1091,11 @@ enum RenderCommand {
         id: MarkerId,
         selected: bool,
     },
+    // Toggle a marker's selection (marker-tap): the worker reads the authoritative
+    // store state and flips it, so the caller needn't track selection. Distinct from
+    // `Select`, which sets an explicit target state.
+    #[cfg(feature = "marker-render")]
+    ToggleMarkerSelection(MarkerId),
     // Dynamic marker position updates (Phase B, Conservative). Single + batch;
     // the batch is one send per frame so N moves coalesce to one rebuild.
     #[cfg(feature = "marker-render")]
@@ -1136,6 +1220,10 @@ impl std::fmt::Debug for RenderCommand {
                 .field("id", id)
                 .field("selected", selected)
                 .finish(),
+            #[cfg(feature = "marker-render")]
+            RenderCommand::ToggleMarkerSelection(id) => {
+                f.debug_tuple("ToggleMarkerSelection").field(id).finish()
+            }
             #[cfg(feature = "marker-render")]
             RenderCommand::SetMarkerPosition { id, lat, lon } => f
                 .debug_struct("SetMarkerPosition")
@@ -1500,6 +1588,15 @@ struct RendererWorker {
     // of `prepare_marker_instances_at` and populated only when the trace is enabled.
     #[cfg(feature = "marker-render")]
     marker_trace: MarkerFrameTrace,
+    // Latest committed hit-test model (individual markers + cluster reps), retained
+    // so `publish_hit_state` can republish it alongside a fresh camera/viewport on a
+    // camera-only move (which performs no rebuild — AC-25). Replaced on every
+    // `commit_full_rebuild`; empty until the first rebuild.
+    #[cfg(feature = "marker-render")]
+    hit_model: Arc<HitModelSnapshot>,
+    // Cross-thread publication target for `hit_model` + the current camera/viewport,
+    // read by `AndroidMapRenderer::hit_test_at`. Same Arc-sharing model as `stats`.
+    hit_state: Arc<Mutex<PublishedHitState>>,
     // Shared, last-writer-wins telemetry snapshot published once per frame.
     stats: Arc<Mutex<TelemetrySnapshot>>,
     // Cross-thread pipeline telemetry written by the tile-loader thread; sampled
@@ -1777,7 +1874,18 @@ impl RendererWorker {
         format: TileFormat,
         stats: Arc<Mutex<TelemetrySnapshot>>,
         pipeline: PipelineTelemetry,
+        // The shared publication target, or `None` to create a private one (tests that
+        // never query hit state). Seeded with the state's current camera.
+        hit_state: Option<Arc<Mutex<PublishedHitState>>>,
     ) -> Self {
+        let hit_state = hit_state.unwrap_or_else(|| {
+            Arc::new(Mutex::new(PublishedHitState {
+                model: Arc::new(HitModelSnapshot::new()),
+                camera: state.camera(),
+                viewport: None,
+                transition_active: false,
+            }))
+        });
         Self {
             state,
             surface_width_px: 0,
@@ -1845,6 +1953,9 @@ impl RendererWorker {
                 .unwrap_or(false),
             #[cfg(feature = "marker-render")]
             marker_trace: MarkerFrameTrace::default(),
+            #[cfg(feature = "marker-render")]
+            hit_model: Arc::new(HitModelSnapshot::new()),
+            hit_state,
             stats,
             pipeline,
             prefetch_enabled: true,
@@ -2058,6 +2169,10 @@ impl RendererWorker {
                         self.apply_select(id, selected);
                     }
                     #[cfg(feature = "marker-render")]
+                    RenderCommand::ToggleMarkerSelection(id) => {
+                        self.apply_toggle_marker_selection(id);
+                    }
+                    #[cfg(feature = "marker-render")]
                     RenderCommand::SetMarkerPosition { id, lat, lon } => {
                         self.apply_set_marker_position(id, lat, lon);
                     }
@@ -2147,6 +2262,16 @@ impl RendererWorker {
         }
         self.mark_markers_dirty();
         self.mark_needs_render();
+    }
+
+    /// Toggle a marker's selection against the authoritative store state (marker-tap).
+    /// Reads `is_selected` on the worker so the caller (which cannot see the store)
+    /// needn't track it. The store's generation bump on a real change arms the rebuild
+    /// so the AC-29 stacking key (selected → on top) refreshes next frame.
+    #[cfg(feature = "marker-render")]
+    fn apply_toggle_marker_selection(&mut self, id: MarkerId) {
+        let selected = self.state.markers().is_selected(id);
+        self.apply_select(id, !selected);
     }
 
     /// Remove all markers from the store, arming a rebuild so the emptied set is
@@ -2495,6 +2620,7 @@ impl RendererWorker {
             &output.instances,
             &output.slots,
             output.groupings,
+            output.hit_model,
             new_origin,
             snapped,
             new_clustered,
@@ -2530,11 +2656,13 @@ impl RendererWorker {
     /// taken by value so the instant path can MOVE `output.groupings` (no clone) while the
     /// break-apart path passes an owned clone (it still needs `output` afterwards).
     #[cfg(feature = "marker-render")]
+    #[allow(clippy::too_many_arguments)]
     fn commit_full_rebuild(
         &mut self,
         instances: &[crate::marker_render::MarkerInstance],
         slots: &[crate::marker_render::SlotOwner],
         groupings: Option<Vec<LayerGrouping>>,
+        hit_model: HitModelSnapshot,
         new_origin: (f64, f64),
         snapped: u32,
         new_clustered: bool,
@@ -2549,8 +2677,58 @@ impl RendererWorker {
             self.marker_trace.slotmap_ms += dur_ms(t.elapsed());
         }
         self.prev_grouping = groupings;
+        // Adopt the freshly built hit model as the live one and publish it (with the
+        // current camera/viewport) for `hit_test_at`. Bound to the commit point so hit
+        // timing tracks the on-screen buffer: a break-apart commits now, a merge defers
+        // its commit to settle — both keep the published model in sync automatically.
+        self.hit_model = Arc::new(hit_model);
+        self.publish_hit_state();
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.upload_marker_instances(instances, new_origin);
+        }
+    }
+
+    /// Publish the FULL hit-test inputs — committed `model` + live camera/viewport +
+    /// the transition flag — into the shared `hit_state` for the caller thread's
+    /// `hit_test_at`. Used ONLY by the model-owning paths (`commit_full_rebuild` and
+    /// the `try_seed_transition` seed tail); a camera/viewport-only refresh must use
+    /// [`refresh_published_camera_viewport`](Self::refresh_published_camera_viewport)
+    /// instead, so it can never republish `transition_active`/`model` together.
+    /// Locks only briefly; a poisoned lock is ignored (best-effort, like `latest_stats`).
+    ///
+    /// `transition_active` mirrors the worker's own flag, which stays true from the
+    /// seed until the last tween completes. It is deliberately NOT re-published inside
+    /// `advance_animations`' settle nor `cancel_active_transition`: the model only
+    /// becomes consistent with the settled GPU buffer at the settle+1
+    /// `commit_full_rebuild` (break-apart re-affirms the static buffer; merge
+    /// materialises the reps), so leaving the flag true until that commit republishes
+    /// it `false` — atomically with the settled `model` — keeps the suppression window
+    /// exactly as long as the model is out of sync. Because ONLY this method writes the
+    /// flag+model pair, the flag can transition true→false solely alongside the
+    /// settled model swap; the camera/viewport refresh path cannot clear it early.
+    #[cfg(feature = "marker-render")]
+    fn publish_hit_state(&self) {
+        if let Ok(mut published) = self.hit_state.lock() {
+            published.model = self.hit_model.clone();
+            published.camera = self.state.camera();
+            published.viewport = self.state.viewport();
+            published.transition_active = self.transition_active;
+        }
+    }
+
+    /// Refresh ONLY the published `camera`/`viewport` (the transform `hit_test_at` maps
+    /// taps through), leaving `model` and `transition_active` exactly as last published.
+    /// Used by the camera-only move (AC-25: no rebuild) and the viewport rebuild, which
+    /// must never republish the transition flag: doing so could pair a `false` flag with
+    /// a still-pre-settle `model` in the tick between a tween completing / a structural
+    /// cancel (both flip the worker flag without publishing) and the settle
+    /// `commit_full_rebuild`. Keeping this path off `model`/`transition_active` preserves
+    /// the true→false-only-with-settled-model invariant. O(1) under the lock.
+    #[cfg(feature = "marker-render")]
+    fn refresh_published_camera_viewport(&self) {
+        if let Ok(mut published) = self.hit_state.lock() {
+            published.camera = self.state.camera();
+            published.viewport = self.state.viewport();
         }
     }
 
@@ -2746,6 +2924,7 @@ impl RendererWorker {
                 &output.instances,
                 &output.slots,
                 output.groupings.clone(),
+                output.hit_model.clone(),
                 new_origin,
                 new_snapped,
                 new_clustered,
@@ -2810,6 +2989,12 @@ impl RendererWorker {
             );
         }
         self.transition_active = true;
+        // Raise the published transition flag so `hit_test_at` declines during the
+        // tween: the GPU now animates interpolated positions the published model does
+        // not track (break-apart committed the final model at the rebuild above; merge
+        // deferred it entirely). The settle+1 `commit_full_rebuild` republishes it
+        // `false` once the buffer is static and matches the model again.
+        self.publish_hit_state();
         // Sustain the redraw pump; `advance_animations` runs the first tick this frame.
         self.mark_needs_render();
         true
@@ -2926,6 +3111,12 @@ impl RendererWorker {
                 self.request_generation = self.request_generation.saturating_add(1);
                 self.update_camera_motion(camera);
                 self.telemetry.camera_updates_applied += 1;
+                // Refresh the published hit transform: a camera-only move performs no
+                // rebuild (AC-25), so without this a tap after a pan/zoom would resolve
+                // against the stale pre-move camera. Camera/viewport-only — must NOT
+                // republish `model`/`transition_active` (see the method doc).
+                #[cfg(feature = "marker-render")]
+                self.refresh_published_camera_viewport();
             }
             Err(error) => log_warn(format!("failed to set camera: {error}")),
         }
@@ -3003,7 +3194,14 @@ impl RendererWorker {
                 base
             });
         match self.state.set_viewport(viewport) {
-            Ok(()) => self.mark_needs_render(),
+            Ok(()) => {
+                self.mark_needs_render();
+                // Refresh so `hit_test_at` maps taps through the current viewport (size +
+                // content insets), which the screen-space footprints depend on.
+                // Camera/viewport-only — must NOT republish `model`/`transition_active`.
+                #[cfg(feature = "marker-render")]
+                self.refresh_published_camera_viewport();
+            }
             Err(error) => log_warn(format!("failed to set render viewport: {error}")),
         }
     }
@@ -5726,6 +5924,7 @@ mod tests {
             TileFormat::Raster,
             Arc::new(Mutex::new(TelemetrySnapshot::default())),
             PipelineTelemetry::new(),
+            None,
         );
         worker.last_stable_tile_ids = vec![tile(4, 9, 8), tile(4, 10, 8)];
 
@@ -5746,6 +5945,7 @@ mod tests {
             TileFormat::Raster,
             Arc::new(Mutex::new(TelemetrySnapshot::default())),
             PipelineTelemetry::new(),
+            None,
         );
         let ids = (0..64).map(|x| tile(6, x, 20)).collect::<Vec<_>>();
 
@@ -5764,6 +5964,7 @@ mod tests {
             TileFormat::Raster,
             Arc::new(Mutex::new(TelemetrySnapshot::default())),
             PipelineTelemetry::new(),
+            None,
         );
         worker.last_visible_zoom = Some(4);
         worker.last_stable_tile_ids = vec![tile(4, 8, 8)];
@@ -5795,6 +5996,7 @@ mod tests {
             TileFormat::Raster,
             Arc::new(Mutex::new(TelemetrySnapshot::default())),
             PipelineTelemetry::new(),
+            None,
         );
         let visible = tile(4, 8, 8);
         worker.last_stable_tile_ids = vec![visible];
@@ -5848,6 +6050,7 @@ mod tests {
             TileFormat::Raster,
             Arc::new(Mutex::new(TelemetrySnapshot::default())),
             PipelineTelemetry::new(),
+            None,
         );
 
         assert!(worker.should_keep_late_tile(tile(3, 4, 4)));
@@ -5869,6 +6072,7 @@ mod tests {
             TileFormat::Raster,
             Arc::new(Mutex::new(TelemetrySnapshot::default())),
             PipelineTelemetry::new(),
+            None,
         )
     }
 
@@ -5947,6 +6151,95 @@ mod tests {
 
         assert!(worker.markers_dirty);
         assert!(worker.state.markers().is_selected(1));
+    }
+
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn toggle_marker_selection_flips_store_state_and_arms_dirty() {
+        // The command reads the authoritative store and flips it, so a first tap
+        // selects and a second deselects; each real change arms the rebuild gate.
+        // (The full command→worker channel is exercised manually in the desktop
+        // example; this drives the worker's apply method directly.)
+        let mut worker = marker_worker();
+        worker.apply_upsert_markers(vec![test_marker(1)]);
+        assert!(worker.take_markers_dirty());
+        assert!(!worker.state.markers().is_selected(1));
+
+        worker.apply_toggle_marker_selection(1);
+        assert!(worker.state.markers().is_selected(1), "first toggle selects");
+        assert!(worker.markers_dirty);
+        assert!(worker.take_markers_dirty());
+
+        worker.apply_toggle_marker_selection(1);
+        assert!(
+            !worker.state.markers().is_selected(1),
+            "second toggle deselects"
+        );
+        assert!(worker.markers_dirty);
+    }
+
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn transition_flag_is_published_and_suppresses_hit_test() {
+        // `hit_test_at` declines while `PublishedHitState::transition_active` is set. It
+        // is fed by `publish_hit_state` mirroring the worker's flag (raised at a
+        // transition seed, cleared by the settle rebuild's commit). Driving a real
+        // ~250ms tween in a unit test is impractical (needs a GPU surface + wall clock),
+        // so this asserts that publish path directly; the full seed→settle→hit_test_at
+        // wiring is exercised manually in the desktop example.
+        let hit_state = Arc::new(Mutex::new(PublishedHitState {
+            model: Arc::new(HitModelSnapshot::new()),
+            camera: MapCamera::new(0.0, 0.0, 2.0).unwrap(),
+            viewport: Some(RenderViewport::new(256, 256, 1.0).unwrap()),
+            transition_active: false,
+        }));
+        let (tx, rx) = mpsc::channel();
+        std::mem::forget(rx);
+        let mut worker = RendererWorker::new(
+            RenderState::new(),
+            tx,
+            TileFormat::Raster,
+            Arc::new(Mutex::new(TelemetrySnapshot::default())),
+            PipelineTelemetry::new(),
+            Some(hit_state.clone()),
+        );
+
+        // Seed → the flag is published true (hit_test_at's guard would return None).
+        worker.transition_active = true;
+        worker.publish_hit_state();
+        assert!(
+            hit_state.lock().unwrap().transition_active,
+            "an active transition must be published so hit_test_at declines"
+        );
+        let model_at_seed = Arc::as_ptr(&hit_state.lock().unwrap().model);
+
+        // A camera-only refresh mid-tween must NOT clear the flag or swap the model —
+        // even though the worker flag might momentarily be false between tween-complete
+        // and the settle rebuild. It updates only the transform. (Regression guard for
+        // the pre-settle wrong-hit race.)
+        worker.transition_active = false; // simulate advance_animations' settle flip
+        worker
+            .state
+            .set_camera(MapCamera::new(1.0, 2.0, 3.0).unwrap())
+            .unwrap();
+        worker.refresh_published_camera_viewport();
+        {
+            let published = hit_state.lock().unwrap();
+            assert!(
+                published.transition_active,
+                "camera-only refresh must leave transition_active as last published"
+            );
+            assert_eq!(
+                Arc::as_ptr(&published.model),
+                model_at_seed,
+                "camera-only refresh must not swap the model"
+            );
+            assert_eq!(published.camera, MapCamera::new(1.0, 2.0, 3.0).unwrap());
+        }
+
+        // Settle rebuild → the flag is published false again, atomically with the model.
+        worker.publish_hit_state();
+        assert!(!hit_state.lock().unwrap().transition_active);
     }
 
     #[cfg(feature = "marker-render")]

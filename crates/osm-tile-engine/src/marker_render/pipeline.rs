@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::HitModelSnapshot;
 use osm_core::meters_per_pixel;
 use osm_renderer::{
     ClusterAnimationConfig, ClusterOptions, ClusterParams, ClusterPoint, ClusterRadius,
@@ -152,6 +153,12 @@ pub(crate) struct MarkerBuildOutput {
     pub instances: Vec<MarkerInstance>,
     pub slots: Vec<SlotOwner>,
     pub groupings: Option<Vec<LayerGrouping>>,
+    /// Owned, GPU-free snapshot of the individual markers + cluster representatives
+    /// this rebuild placed — captured at the SAME emission points as `instances`, so
+    /// it mirrors the exact render grouping. Published cross-thread and fed to the
+    /// pure `osm_renderer::hit_test` (see [`HitModelSnapshot`]). Unconditional (unlike
+    /// `groupings`): hit-testing does not depend on the animation config.
+    pub hit_model: HitModelSnapshot,
 }
 
 /// Per-instance vertex attributes (`step_mode Instance`), locations `1..=12`
@@ -393,6 +400,12 @@ pub(crate) fn build_marker_instances(
     let mut pairs: Vec<(StackingEntry, MarkerInstance, SlotOwner)> =
         Vec::with_capacity(state.markers().len());
 
+    // Owned hit-test snapshot, filled at the SAME emission points as `pairs` so it
+    // reproduces the render grouping 1:1 (no second clustering pass). Returned in
+    // `MarkerBuildOutput` and published cross-thread for `hit_test_at`. Sized like
+    // `pairs` to avoid rebuild reallocation churn.
+    let mut hit_model = HitModelSnapshot::with_capacity(state.markers().len());
+
     // Per-layer multi-member grouping snapshot, built ONLY when cluster animations
     // are enabled (arch n-2 / perf MAJOR): on the disabled path this stays `None` and
     // no snapshot work happens, so the rebuild keeps its pre-Phase-C cost.
@@ -403,13 +416,12 @@ pub(crate) fn build_marker_instances(
         // No marker layers ⇒ implicit default layer (never clusters — no config).
         for marker in store.iter() {
             if let Some(instance) = marker_to_instance(marker, DEFAULT_LAYER_OPACITY, origin_z0) {
-                let entry = StackingEntry::new(
-                    marker,
-                    DEFAULT_LAYER_Z,
-                    DEFAULT_LAYER_OPACITY,
-                    store.is_selected(marker.id),
-                );
+                let is_selected = store.is_selected(marker.id);
+                let entry =
+                    StackingEntry::new(marker, DEFAULT_LAYER_Z, DEFAULT_LAYER_OPACITY, is_selected);
                 pairs.push((entry, instance, SlotOwner::Marker(marker.id)));
+                // (a) implicit-default-layer emission: one individual per marker.
+                hit_model.push_marker(marker, DEFAULT_LAYER_Z, is_selected);
             }
         }
     } else {
@@ -457,6 +469,7 @@ pub(crate) fn build_marker_instances(
                     origin_z0,
                     store,
                     &mut pairs,
+                    &mut hit_model,
                     groupings.is_some(),
                     &mut layer_groups,
                 );
@@ -473,13 +486,11 @@ pub(crate) fn build_marker_instances(
                 // renders individually (the unchanged per-marker path).
                 for marker in markers {
                     if let Some(instance) = marker_to_instance(marker, opacity, origin_z0) {
-                        let entry = StackingEntry::new(
-                            marker,
-                            z_index,
-                            opacity,
-                            store.is_selected(marker.id),
-                        );
+                        let is_selected = store.is_selected(marker.id);
+                        let entry = StackingEntry::new(marker, z_index, opacity, is_selected);
                         pairs.push((entry, instance, SlotOwner::Marker(marker.id)));
+                        // (b) non-clustered layer emission: one individual per marker.
+                        hit_model.push_marker(marker, z_index, is_selected);
                     }
                 }
             }
@@ -501,6 +512,7 @@ pub(crate) fn build_marker_instances(
         instances,
         slots,
         groupings,
+        hit_model,
     }
 }
 
@@ -563,6 +575,10 @@ fn push_clustered_layer(
     origin_z0: (f64, f64),
     store: &MarkerStore,
     pairs: &mut Vec<(StackingEntry, MarkerInstance, SlotOwner)>,
+    // Hit-test snapshot, filled in lockstep with `pairs`: a singleton pushes an
+    // individual marker, a `count >= 2` group pushes a cluster candidate carrying the
+    // SAME centroid/size/members/z the rep instance uses.
+    hit_model: &mut HitModelSnapshot,
     // When `true`, push a `GroupSnapshot` per `count >= 2` group into `snapshots`
     // (cluster-animation path). When `false`, `snapshots` is left untouched.
     capture_snapshot: bool,
@@ -613,9 +629,12 @@ fn push_clustered_layer(
             // projected above — the marker is already in `by_id` (projection
             // succeeded), so no re-projection (FIX 2).
             let (z0_x, z0_y, marker) = by_id[&group.member_ids[0]];
+            let is_selected = store.is_selected(marker.id);
             let instance = instance_from_z0(marker, (z0_x, z0_y), opacity, origin_z0);
-            let entry = StackingEntry::new(marker, z_index, opacity, store.is_selected(marker.id));
+            let entry = StackingEntry::new(marker, z_index, opacity, is_selected);
             pairs.push((entry, instance, SlotOwner::Marker(marker.id)));
+            // (c-singleton) a `len == 1` group emits its member individually.
+            hit_model.push_marker(marker, z_index, is_selected);
             continue;
         }
 
@@ -659,12 +678,13 @@ fn push_clustered_layer(
         // UNCONDITIONALLY shader-visible (`[0, MAX_ZOOM]`): the CPU already gated
         // whether this cluster exists at this zoom.
         let point = &cluster_style.point;
+        let size_px = cluster_size_px(cluster_style, count);
         let instance = MarkerInstance {
             rel_offset_z0: [
                 (centroid_z0.0 - origin_z0.0) as f32,
                 (centroid_z0.1 - origin_z0.1) as f32,
             ],
-            size_px: cluster_size_px(cluster_style, count),
+            size_px,
             screen_rotation: 0.0,
             color: rgba_to_f32(point.color),
             stroke_color: rgba_to_f32(point.stroke_color),
@@ -687,6 +707,10 @@ fn push_clustered_layer(
             id: min_id,
         };
         pairs.push((entry, instance, SlotOwner::Rep(min_id)));
+        // (c-cluster) a `count >= 2` group emits ONE cluster candidate carrying the
+        // rep's z0 centroid, count-driven size, and members — matched to the rep
+        // instance above so a tap resolves to the same footprint that is drawn.
+        hit_model.push_cluster(centroid_z0, size_px as f64, group.member_ids, z_index);
     }
 }
 
@@ -1238,7 +1262,8 @@ mod tests {
     use super::*;
     use osm_core::GeoPoint;
     use osm_renderer::{
-        ClusterSizeBucket, IconId, LayerId, MapCamera, MarkerFilter, MarkerIcon, MarkerOptions,
+        ClusterSizeBucket, HitCandidate, HitTarget, IconId, LayerId, MapCamera, MarkerFilter,
+        MarkerIcon, MarkerOptions, RenderViewport, hit_test, project_geo_to_screen,
     };
 
     /// Test shim: run the full rebuild and take just the ordered instance list, so
@@ -2124,5 +2149,117 @@ mod tests {
             rep_off, expected,
             "rep centroid must come from the shared cluster_centroid helper"
         );
+    }
+
+    // --- I2: hit-test model snapshot capture ---------------------------------
+
+    #[test]
+    fn hit_model_individual_markers_match_emitted_instances() {
+        // No clustering layer → the implicit default layer emits every marker
+        // individually; the hit model must hold exactly those markers, no clusters,
+        // with ids matching the emitted instances' slot owners.
+        let mut state = RenderState::new();
+        for id in 1..=4u64 {
+            state.markers_mut().upsert(marker_at(id, 10.0, 20.0 + id as f64));
+        }
+        let out = build_marker_instances(&state, (0.0, 0.0), &ClusterAnimationConfig::default());
+
+        assert_eq!(out.hit_model.marker_count(), out.instances.len());
+        assert!(out.hit_model.clusters().is_empty());
+
+        let cands = out.hit_model.candidates();
+        let mut hit_ids: Vec<MarkerId> = cands
+            .iter()
+            .filter_map(|c| match c {
+                HitCandidate::Marker { marker, .. } => Some(marker.id),
+                HitCandidate::Cluster { .. } => None,
+            })
+            .collect();
+        hit_ids.sort_unstable();
+        let mut slot_ids: Vec<MarkerId> = out
+            .slots
+            .iter()
+            .map(|s| match s {
+                SlotOwner::Marker(id) | SlotOwner::Rep(id) => *id,
+            })
+            .collect();
+        slot_ids.sort_unstable();
+        assert_eq!(hit_ids, slot_ids, "hit-model marker ids == emitted instances");
+    }
+
+    #[test]
+    fn hit_model_cluster_matches_group_members_and_size() {
+        // Two tight markers → one cluster; a far marker stays individual. The cluster
+        // candidate must carry that group's members and the count-driven size.
+        let mut state = RenderState::new();
+        add_cluster_layer(
+            &mut state,
+            "c",
+            Some(ClusterOptions::default()),
+            cluster_style_sized(40.0),
+        );
+        state
+            .set_camera(MapCamera::new(10.0, 25.0, 4.0).unwrap())
+            .unwrap();
+        state.markers_mut().upsert(marker_at(1, 10.0, 20.0));
+        state.markers_mut().upsert(marker_at(2, 10.0, 20.0002));
+        state.markers_mut().upsert(marker_at(3, 10.0, 30.0));
+
+        let out = build_marker_instances(&state, (0.0, 0.0), &ClusterAnimationConfig::default());
+        let clusters = out.hit_model.clusters();
+        assert_eq!(clusters.len(), 1, "one count>=2 group");
+        let mut members = clusters[0].member_ids().to_vec();
+        members.sort_unstable();
+        assert_eq!(members, vec![1, 2]);
+        assert_eq!(
+            clusters[0].size_px(),
+            cluster_size_px(&cluster_style_sized(40.0), 2) as f64,
+            "cluster size matches cluster_size_px"
+        );
+        assert_eq!(out.hit_model.marker_count(), 1, "the far marker is individual");
+    }
+
+    #[test]
+    fn hit_model_candidates_resolve_marker_and_cluster_hits() {
+        // Feed the captured candidates into the pure hit_test at real projected screen
+        // points: the individual marker's own point resolves to it, and the cluster
+        // centroid (mean of member screen points — world->screen is affine) resolves
+        // to the cluster with its members.
+        let camera = MapCamera::new(10.0, 25.0, 4.0).unwrap();
+        let viewport = RenderViewport::new(600, 400, 1.0).unwrap();
+        let mut state = RenderState::new();
+        state.set_camera(camera).unwrap();
+        add_cluster_layer(
+            &mut state,
+            "c",
+            Some(ClusterOptions::default()),
+            cluster_style_sized(40.0),
+        );
+        state.markers_mut().upsert(marker_at(1, 10.0, 20.0));
+        state.markers_mut().upsert(marker_at(2, 10.0, 20.0002));
+        state.markers_mut().upsert(marker_at(3, 10.0, 30.0));
+
+        let out = build_marker_instances(&state, (0.0, 0.0), &ClusterAnimationConfig::default());
+        let cands = out.hit_model.candidates();
+
+        // Individual marker 3 at its own projected point.
+        let m3 = project_geo_to_screen(camera, viewport, GeoPoint::new(10.0, 30.0).unwrap()).unwrap();
+        assert_eq!(
+            hit_test(&cands, camera, viewport, m3).unwrap(),
+            Some(HitTarget::Marker(3))
+        );
+
+        // Cluster centroid = mean of the two members' screen points.
+        let s1 = project_geo_to_screen(camera, viewport, GeoPoint::new(10.0, 20.0).unwrap()).unwrap();
+        let s2 =
+            project_geo_to_screen(camera, viewport, GeoPoint::new(10.0, 20.0002).unwrap()).unwrap();
+        let centroid = ((s1.0 + s2.0) / 2.0, (s1.1 + s2.1) / 2.0);
+        match hit_test(&cands, camera, viewport, centroid).unwrap() {
+            Some(HitTarget::Cluster { mut members }) => {
+                members.sort_unstable();
+                assert_eq!(members, vec![1, 2]);
+            }
+            other => panic!("expected a cluster hit, got {other:?}"),
+        }
     }
 }

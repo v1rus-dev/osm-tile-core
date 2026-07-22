@@ -20,6 +20,11 @@ pub mod android_renderer;
 #[cfg(any(feature = "desktop", feature = "android-renderer"))]
 pub use osm_renderer::MapCamera;
 
+// Re-exported so a harness can match on `AndroidMapRenderer::hit_test_at`'s result
+// without depending on `osm-renderer` directly (like `MapCamera`).
+#[cfg(any(feature = "desktop", feature = "android-renderer"))]
+pub use osm_renderer::HitTarget;
+
 // CPU-side vector tile tessellation (plain mesh types always compile; the lyon
 // path is behind `vector`). Used by the shared GPU core's vector render path.
 #[cfg(any(feature = "desktop", feature = "android-renderer"))]
