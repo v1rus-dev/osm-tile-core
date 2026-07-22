@@ -14,9 +14,10 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use osm_core::meters_per_pixel;
 use osm_renderer::{
-    ClusterOptions, ClusterParams, ClusterPoint, ClusterStyle, DefaultPointStyle, MapLayer,
-    MapProjection, Marker, MarkerIcon, MarkerId, MarkerLayer, MarkerShape, MarkerStore,
+    ClusterOptions, ClusterParams, ClusterPoint, ClusterRadius, ClusterStyle, DefaultPointStyle,
+    MapLayer, MapProjection, Marker, MarkerIcon, MarkerId, MarkerLayer, MarkerShape, MarkerStore,
     RenderState, RgbaColor, StackingEntry, TileId, cluster, stacking_cmp,
 };
 
@@ -338,6 +339,9 @@ pub(crate) fn build_marker_instances(
     // Snapped (floor + clamped) integer zoom — matches the shader's AC-5 gate and
     // `MarkerFilter::matches`' `zoom` argument. See the AC-25 note above.
     let snapped_zoom = state.camera().lower_tile_zoom();
+    // One reference latitude per layer set (the viewport/layer center) drives any
+    // meters→px cluster-radius conversion — screen-consistent, not geodesic (AC-7).
+    let focal_lat = state.camera().center_lat;
 
     // Marker layers in ascending-`z_index` order (first-match-wins walks this).
     let marker_layers: Vec<&MarkerLayer> = state
@@ -407,6 +411,7 @@ pub(crate) fn build_marker_instances(
                     z_index,
                     opacity,
                     snapped_zoom,
+                    focal_lat,
                     origin_z0,
                     store,
                     &mut pairs,
@@ -437,6 +442,26 @@ pub(crate) fn build_marker_instances(
     pairs.into_iter().map(|(_, instance)| instance).collect()
 }
 
+/// Resolve a [`ClusterRadius`] to a world-pixel radius at the snapped zoom for the
+/// grouping distance test (AC-4). `Pixels` passes through unchanged (behavior-
+/// preserving). `Meters` converts via [`meters_per_pixel`] at the focal reference
+/// latitude and the SAME snapped zoom the cluster points are projected into, so
+/// the ratio `world_px / radius_px` is zoom-invariant (AC-5, AC-7).
+///
+/// `radius` is already validated finite & strictly positive by
+/// `ClusterOptions::validate` (AC-6), and `focal_lat`/`snapped_zoom` come from a
+/// validated camera, so the `meters_per_pixel` inputs are in range.
+fn resolve_cluster_radius_px(radius: ClusterRadius, focal_lat: f64, snapped_zoom: u32) -> f64 {
+    match radius {
+        ClusterRadius::Pixels(px) => px as f64,
+        ClusterRadius::Meters(m) => {
+            let m_per_px = meters_per_pixel(focal_lat, snapped_zoom as f64)
+                .expect("focal_lat and snapped_zoom come from a validated camera");
+            m as f64 / m_per_px
+        }
+    }
+}
+
 /// Pick a cluster representative's `size_px` from the style's size buckets by
 /// member `count`: the bucket with the greatest `min_count` that is still
 /// `<= count` (larger clusters render larger). Falls back to the backing point's
@@ -460,6 +485,10 @@ fn cluster_size_px(style: &ClusterStyle, count: usize) -> f32 {
 /// grouping distance test; the representative's position is converted back to a z0
 /// `rel_offset_z0` by averaging the members' z0 world positions and subtracting
 /// `origin_z0` — the exact offset convention `marker_to_instance` uses.
+///
+/// `focal_lat` is the viewport/layer center latitude, used only to convert a
+/// `ClusterRadius::Meters` radius to world pixels at `snapped_zoom` (AC-4/AC-7).
+/// The pure `clustering` module only ever sees the resolved pixel radius.
 #[allow(clippy::too_many_arguments)]
 fn push_clustered_layer(
     markers: &[&Marker],
@@ -468,6 +497,7 @@ fn push_clustered_layer(
     z_index: i32,
     opacity: f32,
     snapped_zoom: u32,
+    focal_lat: f64,
     origin_z0: (f64, f64),
     store: &MarkerStore,
     pairs: &mut Vec<(StackingEntry, MarkerInstance)>,
@@ -496,10 +526,15 @@ fn push_clustered_layer(
         by_id.insert(marker.id, (z0_x, z0_y, marker));
     }
 
+    // Meters→px conversion lives HERE, at the caller, so `clustering` stays
+    // pixel-only (AC-7). Both the points (world_px) and the radius scale with
+    // `2^snapped_zoom`, so `world_px / radius_px` is constant across zoom and the
+    // grouping is zoom-invariant (AC-5).
+    let radius_px = resolve_cluster_radius_px(opts.radius, focal_lat, snapped_zoom);
     let groups = cluster(
         &points,
         &ClusterParams {
-            radius_px: opts.radius_px,
+            radius_px,
             min_points: opts.min_points,
             algorithm: opts.algorithm,
         },
@@ -1298,13 +1333,16 @@ mod tests {
 
     /// A `ClusterStyle` whose backing point uses a distinctive `size_px`, so a
     /// cluster-representative instance is identifiable in the built list (real
-    /// markers keep the default 16.0).
+    /// markers keep the default 16.0). `size_buckets` is cleared so `cluster_size_px`
+    /// falls back to this exact `point.size_px` — the default style now ships
+    /// count-driven tiers (AC-1) that would otherwise override it.
     fn cluster_style_sized(size_px: f32) -> ClusterStyle {
         ClusterStyle {
             point: DefaultPointStyle {
                 size_px,
                 ..DefaultPointStyle::default()
             },
+            size_buckets: Vec::new(),
             ..ClusterStyle::default()
         }
     }
@@ -1351,9 +1389,126 @@ mod tests {
         assert_eq!(cluster_size_px(&style, 5), 30.0, "≥2 but <10");
         assert_eq!(cluster_size_px(&style, 10), 60.0, "≥10 wins over ≥2");
         assert_eq!(cluster_size_px(&style, 100), 60.0);
-        // Empty buckets → the backing point size.
-        let empty = ClusterStyle::default();
+        // Empty buckets → the backing point size (the default style now ships
+        // tiers, so build an explicitly bucket-free style for this fallback).
+        let empty = ClusterStyle {
+            size_buckets: Vec::new(),
+            ..ClusterStyle::default()
+        };
         assert_eq!(cluster_size_px(&empty, 50), empty.point.size_px);
+    }
+
+    #[test]
+    fn default_cluster_style_sizes_exceed_regular_marker_and_are_monotonic() {
+        // AC-1/AC-3a: with the default ClusterStyle, cluster_size_px(count) is
+        // strictly greater than a regular marker (16 px) for all counts, and
+        // monotonically non-decreasing across the default bucket thresholds.
+        let style = ClusterStyle::default();
+        let regular = DefaultPointStyle::default().size_px; // 16.0
+        let mut prev = 0.0_f32;
+        for count in [1usize, 2, 3, 9, 10, 30, 50, 100, 1000] {
+            let size = cluster_size_px(&style, count);
+            assert!(
+                size > regular,
+                "count {count}: cluster size {size} must exceed regular {regular}"
+            );
+            assert!(size >= prev, "count {count}: size must be non-decreasing");
+            prev = size;
+        }
+    }
+
+    #[test]
+    fn cluster_size_bucket_updates_on_membership_change_at_fixed_zoom() {
+        // AC-2: at a FIXED zoom, changing the member count across a bucket
+        // threshold changes the rep's size bucket. No dynamic-position path.
+        let mut state = RenderState::new();
+        let style = ClusterStyle {
+            size_buckets: vec![
+                ClusterSizeBucket {
+                    min_count: 2,
+                    size_px: 30.0,
+                },
+                ClusterSizeBucket {
+                    min_count: 5,
+                    size_px: 60.0,
+                },
+            ],
+            ..ClusterStyle::default()
+        };
+        add_cluster_layer(&mut state, "c", Some(ClusterOptions::default()), style);
+        // Fixed zoom for the whole fixture.
+        state
+            .set_camera(MapCamera::new(0.0, 0.0, 0.0).unwrap())
+            .unwrap();
+
+        // 3 tightly-packed markers → one cluster in the min_count=2 tier.
+        for id in 1..=3u64 {
+            state
+                .markers_mut()
+                .upsert(marker_at(id, 10.0, 20.0 + (id as f64) * 0.0001));
+        }
+        let three = build_marker_instances(&state, (0.0, 0.0));
+        assert_eq!(three.len(), 1);
+        assert_eq!(three[0].size_px, 30.0, "count 3 → min_count=2 tier");
+
+        // Add two more (count 5) crossing the min_count=5 threshold → larger tier.
+        for id in 4..=5u64 {
+            state
+                .markers_mut()
+                .upsert(marker_at(id, 10.0, 20.0 + (id as f64) * 0.0001));
+        }
+        let five = build_marker_instances(&state, (0.0, 0.0));
+        assert_eq!(five.len(), 1);
+        assert_eq!(five[0].size_px, 60.0, "count 5 crosses into the min_count=5 tier");
+
+        // Remove one (count 4) → back below the threshold → smaller tier again.
+        state.markers_mut().remove(5);
+        let four = build_marker_instances(&state, (0.0, 0.0));
+        assert_eq!(four.len(), 1);
+        assert_eq!(
+            four[0].size_px, 30.0,
+            "dropping a member falls back to the lower tier"
+        );
+    }
+
+    #[test]
+    fn meters_radius_groups_are_zoom_invariant() {
+        // AC-5: the same points clustered under a Meters radius at zoom z and z+2
+        // yield identical group membership. Exercises the caller/GPU conversion
+        // seam (push_clustered_layer → resolve_cluster_radius_px → ClusterParams).
+        let style = cluster_style_sized(40.0);
+        let opts = ClusterOptions {
+            radius: ClusterRadius::Meters(500.0),
+            max_zoom: 30,
+            ..ClusterOptions::default()
+        };
+
+        let build_at = |zoom: f64| -> Vec<MarkerInstance> {
+            let mut state = RenderState::new();
+            add_cluster_layer(&mut state, "c", Some(opts), style.clone());
+            // focal_lat = camera center lat = the markers' latitude.
+            state
+                .set_camera(MapCamera::new(10.0, 20.0, zoom).unwrap())
+                .unwrap();
+            // Two tight pairs one degree apart + a far loner ⇒ 2 clusters + 1
+            // singleton at both zooms (radius/px and world/px both scale by 2^z).
+            state.markers_mut().upsert(marker_at(1, 10.0, 20.0));
+            state.markers_mut().upsert(marker_at(2, 10.0, 20.0005));
+            state.markers_mut().upsert(marker_at(3, 10.0, 21.0));
+            state.markers_mut().upsert(marker_at(4, 10.0, 21.0005));
+            state.markers_mut().upsert(marker_at(5, 10.0, 25.0));
+            build_marker_instances(&state, (0.0, 0.0))
+        };
+
+        let at_z = build_at(6.0);
+        let at_z2 = build_at(8.0);
+        // rel_offset_z0 is zoom-independent, so identical membership ⇒ identical
+        // instance lists (positions + count-driven sizes).
+        assert_eq!(at_z.len(), 3, "2 clusters + 1 singleton");
+        assert_eq!(
+            at_z, at_z2,
+            "Meters grouping is invariant across zoom (AC-5)"
+        );
     }
 
     #[test]

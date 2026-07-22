@@ -21,8 +21,9 @@ pub use map_state::MapState;
 pub use marker::{Marker, MarkerCluster, MarkerId, MarkerOptions, MarkerRenderItem};
 pub use marker_store::{MarkerStore, StackingEntry, stacking_cmp, stacking_order};
 pub use marker_style::{
-    Anchor, AnchorPoint, ClusterAlgorithm, ClusterOptions, ClusterSizeBucket, ClusterStyle,
-    DefaultPointStyle, Easing, FontWeight, IconId, IconSource, LabelPlacement, LabelPosition,
+    Anchor, AnchorPoint, ClusterAlgorithm, ClusterOptions, ClusterRadius, ClusterSizeBucket,
+    ClusterStyle, DefaultPointStyle, Easing, FontWeight, IconId, IconSource, LabelPlacement,
+    LabelPosition,
     MarkerAnimation, MarkerFilter, MarkerIcon, MarkerLabel, MarkerShape, MarkerStyle, NamedAnchor,
     RgbaColor, TextStyle,
 };

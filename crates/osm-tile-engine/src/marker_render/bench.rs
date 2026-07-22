@@ -184,6 +184,9 @@ pub struct MarkerBench {
     /// against; the per-frame uniform carries `R − camera_center`. Fixed at the
     /// distribution box center so markers stay near `R` (small `rel_offset_z0`).
     origin_z0: (f64, f64),
+    /// Mover ids for the AC-13 position-update scenario (the markers whose position
+    /// is drifted each frame). Empty outside that scenario.
+    movers: Vec<MarkerId>,
 }
 
 impl MarkerBench {
@@ -300,6 +303,7 @@ impl MarkerBench {
                         .ok()
                 })
                 .unwrap_or((0.0, 0.0)),
+            movers: Vec::new(),
         })
     }
 
@@ -429,22 +433,7 @@ impl MarkerBench {
     /// [`timed_frame_recompute`](Self::timed_frame_recompute) rebuilds it every
     /// measured frame so the recompute cost is inside the timing bracket.
     pub fn prepare_clustered(&mut self, count: usize, distribution: Distribution) {
-        self.state.markers_mut().clear();
-        // One clustering layer claiming every marker (`MarkerFilter::All` default).
-        let mut layer = MarkerLayer::new(
-            LayerId::new("cluster-bench").expect("static bench layer id is valid"),
-            0,
-        );
-        layer.cluster = Some(ClusterOptions::default());
-        let _ = self
-            .state
-            .layers_mut()
-            .add_or_replace(MapLayer::Marker(layer));
-        if count > 0 {
-            self.state
-                .markers_mut()
-                .upsert_many(generate_markers(count, distribution));
-        }
+        install_clustered_markers(&mut self.state, count, distribution);
         self.frame_index = 0;
     }
 
@@ -481,6 +470,274 @@ impl MarkerBench {
         let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
         start.elapsed()
     }
+
+    /// Set up the AC-13 continuous-position-update scenario: a clustering-enabled
+    /// layer over `count` markers, of which the first `movers` are drifted every
+    /// measured frame. Fixes the camera (position updates, not camera motion, are
+    /// what is measured — a fixed camera keeps `snapped_zoom` / cluster radius
+    /// constant so the p95 reflects the marker-move rebuild cost, not zoom churn),
+    /// writes the uniform once, and records the mover ids.
+    pub fn prepare_position(&mut self, count: usize, movers: usize, distribution: Distribution) {
+        install_clustered_markers(&mut self.state, count, distribution);
+        // Fixed representative camera for the whole run (valid; markers stay near R).
+        let camera = camera_at(0);
+        let _ = self.state.set_camera(camera);
+        self.pipeline
+            .write_uniform(&self.gpu.queue, &build_uniform(camera, self.origin_z0));
+        self.movers = (0..movers.min(count) as MarkerId).collect();
+        self.frame_index = 0;
+    }
+
+    /// Drive one AC-13 position-update frame and return the CPU-build / upload /
+    /// GPU-pass breakdown.
+    ///
+    /// **Faithful-to-shipped equivalence.** The Conservative strategy coalesces N
+    /// same-frame `set_marker_position` calls into ONE rebuild via the edge-gated
+    /// `take_markers_dirty` (each mutator bumps the store `generation` once; the
+    /// batch `set_positions` bumps it once for the whole slice), and the batch
+    /// `RenderCommand` makes the channel cost O(1)/frame. So the shipped per-frame
+    /// cost is exactly: mutate the movers' positions once (here via the same
+    /// `MarkerStore::set_positions` mutator the command handler calls), then run one
+    /// full `build_marker_instances` + upload + render. This method reproduces that
+    /// path; it deliberately omits the worker channel/`take_markers_dirty` plumbing
+    /// because those collapse to the single rebuild measured here (they add no
+    /// per-frame CPU beyond one flag read).
+    ///
+    /// **What is NOT reproduced.** The shipped `apply_set_marker_position(s)` handler
+    /// also runs a per-mover `arm_marker_rebase_if_far` — one WebMercator projection
+    /// of each moved marker's new position (the AC-12 O(1) origin guard). This bench
+    /// mutates positions straight through `MarkerStore::set_positions` and skips that
+    /// per-mover projection, so its cost is EXCLUDED here. It is O(movers): negligible
+    /// at the ship-gate (20 movers), but for the 100%-move stress rows (up to 10k
+    /// movers) it means those rows understate real per-frame cost — treat them as a
+    /// lower bound. The ship-gate row is unaffected.
+    ///
+    /// The three stages are timed separately (not fused) so the CPU-build (the
+    /// AC-13 open question) is isolated from upload and the GPU pass. `upload` wraps
+    /// only the `queue.write_buffer` staging call; the actual DMA is flushed at the
+    /// `submit` inside the GPU-pass timer.
+    pub fn timed_frame_position_update(&mut self) -> FrameBreakdown {
+        apply_position_drift(&mut self.state, &self.movers);
+        self.frame_index = self.frame_index.wrapping_add(1);
+
+        // (1) CPU build: clustering + projection + centroid + stacking + instance
+        // build — the full Conservative rebuild triggered by the moved markers.
+        let t_build = Instant::now();
+        let instances = build_marker_instances(&self.state, self.origin_z0);
+        let cpu_build = t_build.elapsed();
+
+        // (2) Upload: the instance-buffer staging write (grows the buffer if the
+        // instance count changed as members crossed the cluster radius).
+        let t_upload = Instant::now();
+        self.pipeline
+            .upload_instances(&self.gpu.device, &self.gpu.queue, &instances);
+        let upload = t_upload.elapsed();
+
+        // (3) GPU pass: render only, fenced on GPU completion (timestamp bracket
+        // when available, else CPU-poll wall-clock — same terms as the other benches).
+        let gpu_pass = match self.timing {
+            TimingMethod::GpuTimestamp => self.frame_gpu_timed(),
+            TimingMethod::CpuPoll => self.frame_cpu_timed(),
+        };
+
+        FrameBreakdown {
+            cpu_build,
+            upload,
+            gpu_pass,
+        }
+    }
+}
+
+/// Install a single clustering-enabled marker layer (`MarkerFilter::All` default)
+/// claiming `count` markers in `distribution` into `state`, clearing any prior
+/// markers. Shared by [`MarkerBench::prepare_clustered`],
+/// [`MarkerBench::prepare_position`], and [`CpuPositionBench`].
+fn install_clustered_markers(state: &mut RenderState, count: usize, distribution: Distribution) {
+    state.markers_mut().clear();
+    let mut layer = MarkerLayer::new(
+        LayerId::new("cluster-bench").expect("static bench layer id is valid"),
+        0,
+    );
+    layer.cluster = Some(ClusterOptions::default());
+    let _ = state.layers_mut().add_or_replace(MapLayer::Marker(layer));
+    if count > 0 {
+        state
+            .markers_mut()
+            .upsert_many(generate_markers(count, distribution));
+    }
+}
+
+/// Apply one deterministic drift step to the `movers` and commit it through the
+/// **real** batch mutator `MarkerStore::set_positions` (one `generation` bump for
+/// the whole slice — the exact coalescing the Conservative
+/// `RenderCommand::SetMarkerPositions` handler relies on). Each mover steps by a
+/// small fixed delta whose sign varies by id, so movers spread and some cross the
+/// cluster radius over a run while staying within valid lat/lon; the CPU rebuild
+/// cost is dominated by processing all N regardless of how far movers travel.
+fn apply_position_drift(state: &mut RenderState, movers: &[MarkerId]) {
+    if movers.is_empty() {
+        return;
+    }
+    // ~0.0001° ≈ 11 m at this latitude; a mover crosses a 60 px (~1.5 km @ z12)
+    // cluster radius over ~130 frames, so real de-clustering happens across a run.
+    const STEP_DEG: f64 = 0.0001;
+    let mut batch: Vec<(MarkerId, f64, f64)> = Vec::with_capacity(movers.len());
+    for &id in movers {
+        if let Some(marker) = state.markers().get(id) {
+            let dlat = if id % 2 == 0 { STEP_DEG } else { -STEP_DEG };
+            let dlon = if id % 3 == 0 { STEP_DEG } else { -STEP_DEG };
+            batch.push((id, marker.lat + dlat, marker.lon + dlon));
+        }
+    }
+    // Best-effort partial success; one generation bump. Err only on invalid coords
+    // (unreachable for these bounded deltas) — treated as a no-op for the bench.
+    let _ = state.markers_mut().set_positions(&batch);
+}
+
+/// One AC-13 frame's three-stage cost breakdown (measured separately, not fused).
+#[derive(Debug, Clone, Copy)]
+pub struct FrameBreakdown {
+    /// `build_marker_instances` — clustering + projection + centroid + stacking +
+    /// instance build. The AC-13 open question (CPU rebuild cost).
+    pub cpu_build: Duration,
+    /// `queue.write_buffer` staging of the instance buffer.
+    pub upload: Duration,
+    /// The marker render pass (GPU-timestamp or CPU-poll fence).
+    pub gpu_pass: Duration,
+}
+
+/// GPU-less AC-13 harness: owns just a [`RenderState`] (no wgpu device) so the
+/// **CPU-build + cluster** term — the primary AC-13 gate metric — is measurable in
+/// a headless sandbox where [`MarkerBench::create`] finds no adapter. It runs the
+/// same [`build_marker_instances`] rebuild the shipped path runs, driven by the
+/// same [`MarkerStore::set_positions`] mutator; only the upload + GPU pass (which
+/// genuinely need a device) are unavailable and reported as NOT-MEASURED. Like
+/// [`MarkerBench::timed_frame_position_update`], the per-mover
+/// `arm_marker_rebase_if_far` projection is also excluded — see that method's note
+/// (100%-move stress rows are a lower bound; the ship-gate row is unaffected).
+pub struct CpuPositionBench {
+    state: RenderState,
+    origin_z0: (f64, f64),
+    movers: Vec<MarkerId>,
+}
+
+impl CpuPositionBench {
+    /// Build the CPU-only scenario: a clustering layer over `count` markers with
+    /// the first `movers` drifted each frame.
+    pub fn new(count: usize, movers: usize, distribution: Distribution) -> Self {
+        let mut state = RenderState::new();
+        // A viewport + camera must exist for `build_marker_instances`' zoom/filter
+        // gates; a headless CPU run needs no GPU surface behind them.
+        if let Ok(viewport) = RenderViewport::new(VIEWPORT_W, VIEWPORT_H, 1.0) {
+            let _ = state.set_viewport(viewport);
+        }
+        let _ = state.set_camera(camera_at(0));
+        install_clustered_markers(&mut state, count, distribution);
+        let origin_z0 = GeoPoint::new(BOX_CENTER_LAT, BOX_CENTER_LON)
+            .ok()
+            .and_then(|c| MapProjection::WebMercator.project_to_world_pixels(c, 0).ok())
+            .unwrap_or((0.0, 0.0));
+        Self {
+            state,
+            origin_z0,
+            movers: (0..movers.min(count) as MarkerId).collect(),
+        }
+    }
+
+    /// Drift the movers (real batch mutator) then time exactly the CPU rebuild
+    /// (`build_marker_instances`). Same operation the shipped Conservative path runs
+    /// per frame; see [`MarkerBench::timed_frame_position_update`] for the equivalence.
+    pub fn timed_cpu_build(&mut self) -> Duration {
+        apply_position_drift(&mut self.state, &self.movers);
+        let start = Instant::now();
+        let instances = build_marker_instances(&self.state, self.origin_z0);
+        let elapsed = start.elapsed();
+        // Keep the rebuild from being optimized away.
+        std::hint::black_box(instances.len());
+        elapsed
+    }
+}
+
+/// One AC-13 position-update workload.
+#[derive(Debug, Clone, Copy)]
+pub struct PositionWorkload {
+    pub label: &'static str,
+    pub count: usize,
+    pub movers: usize,
+    /// True for the single release-gating workload (1k, ~tens of movers).
+    pub is_ship_gate: bool,
+    pub distribution: Distribution,
+}
+
+/// AC-13 workloads: the ship-gate (1k / 20 movers) plus informational stress points
+/// (N=10k, and 100%-moving at both N). Only the ship-gate is a release gate.
+pub const POSITION_WORKLOADS: &[PositionWorkload] = &[
+    PositionWorkload {
+        label: "ship_gate_1k_20movers",
+        count: 1_000,
+        movers: 20,
+        is_ship_gate: true,
+        distribution: Distribution::Spread,
+    },
+    PositionWorkload {
+        label: "stress_10k_20movers",
+        count: 10_000,
+        movers: 20,
+        is_ship_gate: false,
+        distribution: Distribution::Spread,
+    },
+    PositionWorkload {
+        label: "stress_1k_100pct",
+        count: 1_000,
+        movers: 1_000,
+        is_ship_gate: false,
+        distribution: Distribution::Spread,
+    },
+    PositionWorkload {
+        label: "stress_10k_100pct",
+        count: 10_000,
+        movers: 10_000,
+        is_ship_gate: false,
+        distribution: Distribution::Spread,
+    },
+];
+
+/// A-priori AC-13 ship-gate bar (spec): ship-gate CPU-build + cluster p95 ≤ 6.0 ms
+/// (= `CLUSTER_CPU_BUDGET_MS` 4.0 + ~2.0 ms build/upload/GPU), inside the 16 ms
+/// fused frame. Set before the bench ran; loosening it needs explicit sign-off.
+pub const POSITION_SHIP_GATE_P95_MS: f64 = 6.0;
+
+/// One AC-13 workload's measured outcome. Upload / GPU-pass are `None` when no GPU
+/// adapter was present (headless CPU-build-only run).
+#[derive(Debug, Clone)]
+pub struct PositionOutcome {
+    pub workload: PositionWorkload,
+    pub cpu_build_p95: Duration,
+    pub cpu_build_p99: Duration,
+    pub upload_p95: Option<Duration>,
+    pub upload_p99: Option<Duration>,
+    pub gpu_pass_p95: Option<Duration>,
+    pub gpu_pass_p99: Option<Duration>,
+    pub sample_count: usize,
+}
+
+/// Repo-relative path of the committed AC-13 position-update artifact.
+pub const POSITION_ARTIFACT_REL_PATH: &str = "docs/plans/live-clustering/ac13-position-bench.md";
+
+/// Resolve a workspace-relative path from the package manifest dir up to the
+/// workspace root (independent of the process CWD at bench time). Shared by the
+/// committed-artifact path helpers below.
+fn workspace_path(rel: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join(rel)
+}
+
+/// Absolute path of the AC-13 artifact, resolved from the package manifest dir up
+/// to the workspace root (independent of the process CWD at bench time).
+pub fn position_artifact_path() -> PathBuf {
+    workspace_path(POSITION_ARTIFACT_REL_PATH)
 }
 
 /// Scripted camera at frame `i`: a pan (circular), zoom (10..14), and continuous
@@ -608,10 +865,7 @@ pub const ARTIFACT_REL_PATH: &str = "docs/plans/marker-phase0/benchmark-results.
 /// dir (`crates/osm-tile-engine`) up to the workspace root — independent of the
 /// process CWD at bench time.
 pub fn artifact_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join(ARTIFACT_REL_PATH)
+    workspace_path(ARTIFACT_REL_PATH)
 }
 
 fn ms(d: Duration) -> f64 {
@@ -1077,6 +1331,178 @@ pub fn render_cluster_section(
             );
         }
     }
+    out
+}
+
+/// Format an optional measured duration as `"X.XXXX ms"` or `NOT-MEASURED`.
+fn opt_ms(d: Option<Duration>) -> String {
+    match d {
+        Some(d) => format!("{:.4} ms", ms(d)),
+        None => "NOT-MEASURED".to_string(),
+    }
+}
+
+/// Render the committed AC-13 position-update artifact. `machine` / `timing` are
+/// `None` in a headless (no-adapter) run, where only the CPU-build + cluster term
+/// (the primary gate metric) is populated and upload / GPU-pass read NOT-MEASURED.
+pub fn render_position_report(
+    machine: Option<&MachineSpec>,
+    timing: Option<TimingMethod>,
+    outcomes: &[PositionOutcome],
+    warmup: usize,
+) -> String {
+    let mut out = String::new();
+    out.push_str("# Live clustering — AC-13 position-update benchmark (Conservative)\n\n");
+    out.push_str(
+        "Per-frame cost of the **Conservative** dynamic-position strategy: moving markers bump the \
+         store `generation` (coalesced once per frame), triggering one full `build_marker_instances` \
+         rebuild + upload + render. Measured on an **offscreen** target (no window/vsync). Regenerate \
+         with:\n\n",
+    );
+    out.push_str("```\ncargo bench -p osm-tile-engine --features desktop\n```\n\n");
+
+    out.push_str("## Faithful-to-shipped equivalence\n\n");
+    out.push_str(
+        "The Conservative coalesce gate (`take_markers_dirty`) collapses N same-frame \
+         `set_marker_position` calls into ONE rebuild, and the batch `RenderCommand::SetMarkerPositions` \
+         makes the channel cost O(1)/frame. So each measured frame mutates the movers' positions once — \
+         through the **same** `MarkerStore::set_positions` mutator the command handler calls (one \
+         `generation` bump for the whole batch) — then runs the full rebuild the shipped worker runs. \
+         The worker channel / `take_markers_dirty` plumbing is omitted because it collapses to exactly \
+         this single rebuild (one flag read, no extra per-frame CPU).\n\n",
+    );
+    out.push_str(
+        "**Excluded — per-mover rebase projection.** The shipped handler also runs a per-mover \
+         `arm_marker_rebase_if_far` (one WebMercator projection of each moved marker, the AC-12 origin \
+         guard); this bench mutates positions directly and does NOT reproduce it. That cost is O(movers): \
+         negligible at the ship-gate (20 movers), but the **100%-move stress rows** (up to 10k movers) \
+         omit it and are therefore a **lower bound** on real per-frame cost. The ship-gate row is \
+         unaffected.\n\n",
+    );
+
+    out.push_str("## Reference machine\n\n");
+    match machine {
+        Some(m) => {
+            out.push_str("| Field | Value |\n|---|---|\n");
+            out.push_str(&format!("| CPU | {} |\n", m.cpu));
+            out.push_str(&format!("| GPU | {} |\n", m.gpu));
+            out.push_str(&format!("| GPU device type | {} |\n", m.device_type));
+            out.push_str(&format!("| Driver | {} |\n", m.driver));
+            out.push_str(&format!("| wgpu backend | {} |\n", m.backend));
+            out.push_str(&format!("| OS | {} |\n", m.os));
+            out.push_str(&format!(
+                "| Timing method | {} |\n\n",
+                timing.map(TimingMethod::label).unwrap_or("n/a")
+            ));
+        }
+        None => {
+            out.push_str(&format!(
+                "**No GPU adapter in this environment.** CPU (`{}`) only — the **CPU-build + cluster** \
+                 term (the primary AC-13 gate metric, since CPU rebuild is the open question) is \
+                 measured; **upload** and **GPU-pass** need a device and are reported NOT-MEASURED. \
+                 Numbers are never invented. Re-run on the reference machine to fill in upload / \
+                 GPU-pass.\n\n",
+                detect_cpu()
+            ));
+        }
+    }
+
+    out.push_str("## Methodology\n\n");
+    out.push_str(&format!(
+        "- Clustering-enabled layer (`ClusterOptions::default()`, radius {radius} px) over N default \
+         markers; the first `movers` are drifted ~0.0001°/frame (sign by id) through \
+         `MarkerStore::set_positions`, crossing the cluster radius over a run.\n",
+        radius = CLUSTER_RADIUS_PX
+    ));
+    out.push_str(
+        "- Camera is **fixed** for the whole run: position updates (not camera motion) are what is \
+         measured, so a constant `snapped_zoom` / cluster radius keeps the p95 reflecting the \
+         marker-move rebuild cost, not zoom churn.\n",
+    );
+    out.push_str(
+        "- Three stages timed **separately** (not fused): **CPU-build** = `build_marker_instances` \
+         (clustering + projection + centroid + stacking + instance build); **upload** = the \
+         `queue.write_buffer` staging call; **GPU-pass** = the marker render pass (timestamp bracket \
+         or CPU-poll fence). `upload` wraps only the staging call — the DMA flushes at the submit \
+         inside the GPU-pass timer.\n",
+    );
+    out.push_str(&format!(
+        "- {warmup} warm-up frames discarded, then ≥{measured} measured frames; p95 and p99 computed \
+         manually (nearest-rank) from the sorted per-frame samples.\n\n",
+        measured = DEFAULT_MEASURED_FRAMES
+    ));
+
+    out.push_str("## A-priori gate\n\n");
+    out.push_str(&format!(
+        "Ship-gate **CPU-build + cluster p95 ≤ {bar:.1} ms** (spec bar = `CLUSTER_CPU_BUDGET_MS` 4.0 + \
+         ~2.0 ms build/upload/GPU), inside the `INFRAME_BUDGET_MS` = {frame:.1} ms fused frame. Set \
+         **before** the bench ran. Only the `ship_gate_1k_20movers` workload is a release gate; the \
+         stress rows are informational and inform slot-map escalation, not shipping.\n\n",
+        bar = POSITION_SHIP_GATE_P95_MS,
+        frame = INFRAME_BUDGET_MS,
+    ));
+
+    out.push_str("## Results\n\n");
+    out.push_str(
+        "| Workload | N | Movers | CPU-build p95 | CPU-build p99 | Upload p95 | Upload p99 | \
+         GPU-pass p95 | GPU-pass p99 | Ship-gate verdict |\n",
+    );
+    out.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---|\n");
+    for o in outcomes {
+        let w = o.workload;
+        let verdict = if w.is_ship_gate {
+            threshold_verdict(ms(o.cpu_build_p95), POSITION_SHIP_GATE_P95_MS)
+        } else {
+            "— (informational)"
+        };
+        out.push_str(&format!(
+            "| `{}` | {} | {} | {:.4} ms | {:.4} ms | {} | {} | {} | {} | {} |\n",
+            w.label,
+            w.count,
+            w.movers,
+            ms(o.cpu_build_p95),
+            ms(o.cpu_build_p99),
+            opt_ms(o.upload_p95),
+            opt_ms(o.upload_p99),
+            opt_ms(o.gpu_pass_p95),
+            opt_ms(o.gpu_pass_p99),
+            verdict,
+        ));
+    }
+    out.push('\n');
+
+    // Ship-gate verdict + strategy conclusion.
+    if let Some(gate) = outcomes.iter().find(|o| o.workload.is_ship_gate) {
+        let p95_ms = ms(gate.cpu_build_p95);
+        let pass = p95_ms <= POSITION_SHIP_GATE_P95_MS;
+        out.push_str("## Verdict\n\n");
+        out.push_str(&format!(
+            "Ship-gate CPU-build + cluster p95 = **{p95_ms:.4} ms** vs bar **{bar:.1} ms** → **{verdict}**. ",
+            bar = POSITION_SHIP_GATE_P95_MS,
+            verdict = if pass { "PASS" } else { "FAIL" },
+        ));
+        if pass {
+            out.push_str(
+                "The Conservative full-rebuild strategy **ships** at the ship-gate workload; no \
+                 escalation (Conservative tune-ups / Classic slot-map) is indicated by this metric.\n\n",
+            );
+        } else {
+            out.push_str(
+                "The Conservative full-rebuild strategy **fails** the ship-gate bar → escalation is \
+                 indicated (Conservative tune-ups first, Classic slot-map last per the spec ladder). \
+                 Loosening the bar requires explicit user sign-off.\n\n",
+            );
+        }
+        if gate.gpu_pass_p95.is_none() {
+            out.push_str(
+                "> Note: upload / GPU-pass were NOT-MEASURED (no adapter). The gate metric is \
+                 CPU-build + cluster, which the spec identifies as the open question; upload bytes are \
+                 cheap at all tested N and the GPU pass is the same instanced draw the AC-6 bench \
+                 already characterizes.\n\n",
+            );
+        }
+    }
+
     out
 }
 

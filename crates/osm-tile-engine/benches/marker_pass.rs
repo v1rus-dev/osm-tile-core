@@ -16,21 +16,36 @@
 
 use std::cell::RefCell;
 use std::hint::black_box;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use criterion::Criterion;
 use osm_renderer::{ClusterAlgorithm, ClusterParams, cluster};
 use osm_tile_engine::marker_bench::{
-    self, CLUSTER_RADIUS_PX, ClusterCpuOutcome, ClusterFixture, DEFAULT_MEASURED_FRAMES,
-    DEFAULT_WARMUP_FRAMES, Distribution, InFrameOutcome, MarkerBench, SCENARIOS, ScenarioOutcome,
+    self, CLUSTER_RADIUS_PX, ClusterCpuOutcome, ClusterFixture, CpuPositionBench,
+    DEFAULT_MEASURED_FRAMES, DEFAULT_WARMUP_FRAMES, Distribution, InFrameOutcome, MarkerBench,
+    POSITION_WORKLOADS, PositionOutcome, PositionWorkload, SCENARIOS, ScenarioOutcome,
 };
 
-fn write_artifact(contents: &str) {
-    let path = marker_bench::artifact_path();
+/// Write `contents` to `path`, creating the parent dir if needed (some artifact
+/// dirs, e.g. `docs/plans/live-clustering/`, may not exist yet). `create_dir_all`
+/// on an already-existing dir is a no-op, so it is always safe to run.
+fn write_to(path: PathBuf, contents: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     match std::fs::write(&path, contents) {
         Ok(()) => eprintln!("marker_pass: wrote {}", path.display()),
         Err(error) => eprintln!("marker_pass: failed to write {}: {error}", path.display()),
     }
+}
+
+fn write_artifact(contents: &str) {
+    write_to(marker_bench::artifact_path(), contents);
+}
+
+fn write_position_artifact(contents: &str) {
+    write_to(marker_bench::position_artifact_path(), contents);
 }
 
 /// AC-18 part (1): the CPU-only `clustering::cluster` recompute bench. Runs on ANY
@@ -111,6 +126,94 @@ fn run_inframe_cluster_bench(bench: &mut MarkerBench) -> InFrameOutcome {
     }
 }
 
+/// AC-13 (blocking bench-gate): the Conservative continuous-position-update path.
+/// GPU present → full CPU-build / upload / GPU-pass p95+p99 breakdown, all three
+/// from the same measured frames via `timed_frame_position_update`.
+fn run_position_bench_gpu(bench: &mut MarkerBench) -> Vec<PositionOutcome> {
+    let mut outcomes = Vec::new();
+    for &w in POSITION_WORKLOADS {
+        bench.prepare_position(w.count, w.movers, w.distribution);
+        for _ in 0..DEFAULT_WARMUP_FRAMES {
+            bench.timed_frame_position_update();
+        }
+        let (mut cpu, mut upload, mut gpu) = (
+            Vec::with_capacity(DEFAULT_MEASURED_FRAMES),
+            Vec::with_capacity(DEFAULT_MEASURED_FRAMES),
+            Vec::with_capacity(DEFAULT_MEASURED_FRAMES),
+        );
+        while cpu.len() < DEFAULT_MEASURED_FRAMES {
+            let f = bench.timed_frame_position_update();
+            cpu.push(f.cpu_build);
+            upload.push(f.upload);
+            gpu.push(f.gpu_pass);
+        }
+        outcomes.push(position_outcome(w, cpu, Some(upload), Some(gpu)));
+    }
+    outcomes
+}
+
+/// Headless (no adapter): measure only the CPU-build + cluster term — the primary
+/// AC-13 gate metric — via the GPU-less `CpuPositionBench`. Upload / GPU-pass stay
+/// `None` (NOT-MEASURED), never invented.
+fn run_position_bench_cpu() -> Vec<PositionOutcome> {
+    let mut outcomes = Vec::new();
+    for &w in POSITION_WORKLOADS {
+        let mut cpu_bench = CpuPositionBench::new(w.count, w.movers, w.distribution);
+        for _ in 0..DEFAULT_WARMUP_FRAMES {
+            cpu_bench.timed_cpu_build();
+        }
+        let mut cpu = Vec::with_capacity(DEFAULT_MEASURED_FRAMES);
+        while cpu.len() < DEFAULT_MEASURED_FRAMES {
+            cpu.push(cpu_bench.timed_cpu_build());
+        }
+        outcomes.push(position_outcome(w, cpu, None, None));
+    }
+    outcomes
+}
+
+/// Assemble a `PositionOutcome` (p95 + p99 per stage) from raw per-frame samples.
+fn position_outcome(
+    workload: PositionWorkload,
+    mut cpu: Vec<Duration>,
+    upload: Option<Vec<Duration>>,
+    gpu: Option<Vec<Duration>>,
+) -> PositionOutcome {
+    let sample_count = cpu.len();
+    let cpu_build_p95 = marker_bench::percentile(&mut cpu, 95.0);
+    let cpu_build_p99 = marker_bench::percentile(&mut cpu, 99.0);
+    let (upload_p95, upload_p99) = pctiles(upload);
+    let (gpu_pass_p95, gpu_pass_p99) = pctiles(gpu);
+    eprintln!(
+        "marker_pass[position]: {} (N={}, movers={}) → cpu-build p95 {:.4} ms / p99 {:.4} ms ({sample_count} samples)",
+        workload.label,
+        workload.count,
+        workload.movers,
+        cpu_build_p95.as_secs_f64() * 1000.0,
+        cpu_build_p99.as_secs_f64() * 1000.0,
+    );
+    PositionOutcome {
+        workload,
+        cpu_build_p95,
+        cpu_build_p99,
+        upload_p95,
+        upload_p99,
+        gpu_pass_p95,
+        gpu_pass_p99,
+        sample_count,
+    }
+}
+
+/// (p95, p99) of an optional sample vector — `(None, None)` when NOT-MEASURED.
+fn pctiles(samples: Option<Vec<Duration>>) -> (Option<Duration>, Option<Duration>) {
+    match samples {
+        Some(mut s) => (
+            Some(marker_bench::percentile(&mut s, 95.0)),
+            Some(marker_bench::percentile(&mut s, 99.0)),
+        ),
+        None => (None, None),
+    }
+}
+
 fn main() {
     // Part (1) — CPU clustering recompute. Independent of any GPU adapter, so it
     // runs first and its numbers are recorded even when `MarkerBench::create()`
@@ -123,8 +226,19 @@ fn main() {
         let mut contents = marker_bench::render_not_measured();
         contents.push_str(&marker_bench::render_cluster_section(&cpu_outcomes, None));
         write_artifact(&contents);
+
+        // AC-13 gate metric is CPU-build + cluster, measurable without a GPU: run
+        // the CPU-only position bench and write its artifact (upload/GPU NOT-MEASURED).
+        let position = run_position_bench_cpu();
+        write_position_artifact(&marker_bench::render_position_report(
+            None,
+            None,
+            &position,
+            DEFAULT_WARMUP_FRAMES,
+        ));
         eprintln!(
-            "marker_pass: no GPU adapter — wrote NOT-MEASURED AC-6 artifact + CPU clustering numbers"
+            "marker_pass: no GPU adapter — wrote NOT-MEASURED AC-6 artifact + CPU clustering + \
+             AC-13 CPU-build numbers"
         );
         return;
     };
@@ -210,4 +324,13 @@ fn main() {
         Some(&inframe),
     ));
     write_artifact(&contents);
+
+    // AC-13 — Conservative position-update bench (full CPU/upload/GPU breakdown).
+    let position = run_position_bench_gpu(&mut bench);
+    write_position_artifact(&marker_bench::render_position_report(
+        Some(&machine),
+        Some(timing),
+        &position,
+        DEFAULT_WARMUP_FRAMES,
+    ));
 }

@@ -30,8 +30,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use osm_renderer::{
-    ClusterOptions, DefaultPointStyle, GeoPoint, LayerId, Marker, MarkerFilter, MarkerIcon,
-    MarkerLayer, MarkerOptions, MarkerShape, RgbaColor,
+    ClusterOptions, ClusterRadius, DefaultPointStyle, GeoPoint, LayerId, Marker, MarkerFilter,
+    MarkerIcon, MarkerLayer, MarkerOptions, MarkerShape, RgbaColor,
 };
 use osm_tile_engine::MapCamera;
 use osm_tile_engine::android_renderer::{
@@ -973,7 +973,7 @@ impl MarkerGroupConfig {
         // demo's zoom ceiling so the collapse stays visible across the whole range.
         if self.cluster_enabled {
             layer.cluster = Some(ClusterOptions {
-                radius_px: self.cluster_radius_px,
+                radius: ClusterRadius::Pixels(self.cluster_radius_px as f32),
                 max_zoom: MARKER_ZOOM_MAX,
                 ..ClusterOptions::default()
             });

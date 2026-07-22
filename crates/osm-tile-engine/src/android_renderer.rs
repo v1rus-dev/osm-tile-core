@@ -45,7 +45,9 @@ use osm_renderer::{
 // Marker command payloads — only reachable behind the GPU marker pass, so gated
 // with the `marker-render` feature (never in a `mobile`-only graph).
 #[cfg(feature = "marker-render")]
-use osm_renderer::{Marker, MarkerId, MarkerLayer};
+use osm_renderer::{
+    Marker, MarkerId, MarkerLayer, TileError, validate_latitude, validate_longitude,
+};
 
 const DEFAULT_TILE_LAYER_ID: &str = "base";
 // Android logcat tag + priority levels — only referenced by the Android log sink.
@@ -856,6 +858,50 @@ impl AndroidMapRenderer {
         self.send(RenderCommand::Select { id, selected });
     }
 
+    /// Update a marker's authoritative stored position (AC-8). Flows through the
+    /// same `RenderCommand` channel as the other marker mutators; the worker
+    /// bumps the store generation so the AC-25 dirty gate rebuilds once next
+    /// frame (Conservative — no separate position channel). lat/lon are
+    /// validated up front (mirroring `Marker::new`), returning the existing
+    /// [`TileError`] on an invalid coordinate — no panic, no silent clamp
+    /// (AC-15). An unknown/removed id is a silent no-op on the worker.
+    ///
+    /// Unlike `MarkerStore::set_position` (which returns `Result<bool, TileError>`
+    /// where `false` = unknown-id no-op), this facade returns `Result<(), TileError>`
+    /// and does NOT surface the no-op/unknown-id signal: the update is dispatched
+    /// fire-and-forget over the async `RenderCommand` channel, so whether the id
+    /// existed cannot be reported synchronously here.
+    pub fn set_marker_position(&self, id: MarkerId, lat: f64, lon: f64) -> Result<(), TileError> {
+        validate_latitude(lat)?;
+        validate_longitude(lon)?;
+        self.send(RenderCommand::SetMarkerPosition { id, lat, lon });
+        Ok(())
+    }
+
+    /// Batch form of [`Self::set_marker_position`] (AC-8): one channel send and
+    /// one coalesced rebuild for the whole slice — load-bearing for the AC-13
+    /// bench (N moves ≠ N sends). Every entry's lat/lon is validated first, so
+    /// any invalid coordinate rejects the whole call before sending (no partial
+    /// send). On the worker it is best-effort partial success — unknown ids are
+    /// skipped and a duplicate id → last write wins (AC-15).
+    ///
+    /// Like [`Self::set_marker_position`], the returned `Result<(), TileError>`
+    /// carries only the up-front validation outcome, NOT the worker's per-id
+    /// applied/no-op result: the batch is dispatched fire-and-forget over the
+    /// async `RenderCommand` channel and cannot synchronously report which ids
+    /// existed.
+    pub fn set_marker_positions(
+        &self,
+        positions: &[(MarkerId, f64, f64)],
+    ) -> Result<(), TileError> {
+        for &(_, lat, lon) in positions {
+            validate_latitude(lat)?;
+            validate_longitude(lon)?;
+        }
+        self.send(RenderCommand::SetMarkerPositions(positions.to_vec()));
+        Ok(())
+    }
+
     /// Remove all markers from the shared marker store. Needed because
     /// `upsert_markers` only inserts/replaces and can never shrink the set — a
     /// caller respawning a smaller set (or clearing entirely) must clear first,
@@ -955,6 +1001,16 @@ enum RenderCommand {
         id: MarkerId,
         selected: bool,
     },
+    // Dynamic marker position updates (Phase B, Conservative). Single + batch;
+    // the batch is one send per frame so N moves coalesce to one rebuild.
+    #[cfg(feature = "marker-render")]
+    SetMarkerPosition {
+        id: MarkerId,
+        lat: f64,
+        lon: f64,
+    },
+    #[cfg(feature = "marker-render")]
+    SetMarkerPositions(Vec<(MarkerId, f64, f64)>),
     #[cfg(feature = "marker-render")]
     ClearMarkers,
     Shutdown,
@@ -1064,6 +1120,18 @@ impl std::fmt::Debug for RenderCommand {
                 .debug_struct("Select")
                 .field("id", id)
                 .field("selected", selected)
+                .finish(),
+            #[cfg(feature = "marker-render")]
+            RenderCommand::SetMarkerPosition { id, lat, lon } => f
+                .debug_struct("SetMarkerPosition")
+                .field("id", id)
+                .field("lat", lat)
+                .field("lon", lon)
+                .finish(),
+            #[cfg(feature = "marker-render")]
+            RenderCommand::SetMarkerPositions(positions) => f
+                .debug_tuple("SetMarkerPositions")
+                .field(positions)
                 .finish(),
             #[cfg(feature = "marker-render")]
             RenderCommand::ClearMarkers => f.write_str("ClearMarkers"),
@@ -1732,6 +1800,14 @@ impl RendererWorker {
                         self.apply_select(id, selected);
                     }
                     #[cfg(feature = "marker-render")]
+                    RenderCommand::SetMarkerPosition { id, lat, lon } => {
+                        self.apply_set_marker_position(id, lat, lon);
+                    }
+                    #[cfg(feature = "marker-render")]
+                    RenderCommand::SetMarkerPositions(positions) => {
+                        self.apply_set_marker_positions(positions);
+                    }
+                    #[cfg(feature = "marker-render")]
                     RenderCommand::ClearMarkers => {
                         self.apply_clear_markers();
                     }
@@ -1813,6 +1889,91 @@ impl RendererWorker {
         self.state.markers_mut().clear();
         self.mark_markers_dirty();
         self.mark_needs_render();
+    }
+
+    /// Update one marker's stored position (Phase B, Conservative — AC-8/AC-11).
+    /// The store bump (like `upsert`) arms the AC-25 gate so `take_markers_dirty`
+    /// coalesces N same-frame moves into one full rebuild; the direct
+    /// `mark_markers_dirty` mirrors the other command arms. Invalid lat/lon are
+    /// rejected at the facade, so an `Err` here is defensive only (logged, never
+    /// panics). An unknown/removed id is a silent no-op (AC-15) — nothing to
+    /// redraw. AC-12: an O(1) rebase check for the moved marker at this call site
+    /// (not a per-frame O(N) scan of all markers).
+    #[cfg(feature = "marker-render")]
+    fn apply_set_marker_position(&mut self, id: MarkerId, lat: f64, lon: f64) {
+        match self.state.markers_mut().set_position(id, lat, lon) {
+            Ok(true) => {
+                self.arm_marker_rebase_if_far(lat, lon);
+                self.mark_markers_dirty();
+                self.mark_needs_render();
+            }
+            Ok(false) => {} // unknown/removed id → silent no-op
+            Err(error) => log_warn(format!("ignored invalid marker position: {error}")),
+        }
+    }
+
+    /// Batch position update (AC-8/AC-15). One store bump (like `upsert_many`)
+    /// for the whole slice → one coalesced rebuild — load-bearing for AC-13.
+    /// `set_positions` handles best-effort partial success and returns the
+    /// **deduped** ids it actually applied, so the O(1) AC-12 rebase check runs
+    /// exactly once per moved marker — against its FINAL persisted position (read
+    /// back from the store), never a second membership lookup and never a stale
+    /// duplicate coordinate. Stays O(batch), never an O(all-markers) scan.
+    #[cfg(feature = "marker-render")]
+    fn apply_set_marker_positions(&mut self, positions: Vec<(MarkerId, f64, f64)>) {
+        match self.state.markers_mut().set_positions(&positions) {
+            Ok(applied) if !applied.is_empty() => {
+                for id in applied {
+                    // Read the marker's actually-persisted final position once
+                    // (last-write-wins already resolved by the store) and run the
+                    // AC-12 rebase check against it — not the raw batch entry,
+                    // which for a duplicate id could be the overwritten stale one.
+                    if let Some((lat, lon)) = self.state.markers().get(id).map(|m| (m.lat, m.lon)) {
+                        self.arm_marker_rebase_if_far(lat, lon);
+                    }
+                }
+                self.mark_markers_dirty();
+                self.mark_needs_render();
+            }
+            Ok(_) => {} // no known ids matched → silent no-op
+            Err(error) => log_warn(format!("ignored invalid marker positions batch: {error}")),
+        }
+    }
+
+    /// AC-12: O(1) floating-origin guard at the position-update call site. Projects
+    /// the moved marker's NEW geo position to zoom-0 world px, measures its distance
+    /// from the current instance-buffer origin `R` in current-zoom SCREEN px, and if
+    /// it exceeds [`MARKER_ORIGIN_REBASE_PX`] arms the existing rebase/full-rebuild
+    /// path (`force_marker_resync`), which re-bases `R` on the next rebuild. The
+    /// per-frame pan check (`prepare_marker_instances`) only catches the CAMERA
+    /// panning away from `R`; a marker that jumps far from `R` while the camera is
+    /// stationary needs this call-site check. In Conservative the generation bump
+    /// already guarantees a rebuild, so this is belt-and-suspenders for the extreme
+    /// case; it is the precision guard AC-12 mandates be present at the call site.
+    /// Whether a zoom-0 world-px point lies outside the origin-rebase budget: its
+    /// delta from the current instance-buffer origin `R` (`marker_origin_z0`),
+    /// projected to current-zoom SCREEN px, exceeds [`MARKER_ORIGIN_REBASE_PX`]
+    /// (squared comparison, no sqrt). Shared by the AC-12 call-site guard
+    /// (`arm_marker_rebase_if_far`) and the per-frame pan check
+    /// (`prepare_marker_instances`) so the identical geometry lives in one place.
+    #[cfg(feature = "marker-render")]
+    fn z0_exceeds_rebase_budget(&self, z0: (f64, f64)) -> bool {
+        let scale = 2_f64.powf(self.state.camera().zoom);
+        let dx_px = (z0.0 - self.marker_origin_z0.0) * scale;
+        let dy_px = (z0.1 - self.marker_origin_z0.1) * scale;
+        dx_px * dx_px + dy_px * dy_px > MARKER_ORIGIN_REBASE_PX * MARKER_ORIGIN_REBASE_PX
+    }
+
+    #[cfg(feature = "marker-render")]
+    fn arm_marker_rebase_if_far(&mut self, lat: f64, lon: f64) {
+        let Ok(z0) = osm_renderer::GeoPoint::new(lat, lon).and_then(|point| {
+            osm_renderer::MapProjection::WebMercator.project_to_world_pixels(point, 0)
+        }) else {
+            return;
+        };
+        if self.z0_exceeds_rebase_budget(z0) {
+            self.force_marker_resync();
+        }
     }
 
     /// Arm the marker instance-buffer dirty gate directly (command-arm path).
@@ -1913,13 +2074,8 @@ impl RendererWorker {
         // against a fresh `R` (kept near the camera → f32-precise at high zoom).
         // Gated on a non-empty store: with nothing to place there is nothing to
         // re-base, and the initial `R` (0,0) would otherwise spuriously trip this.
-        if !self.state.markers().is_empty() {
-            let scale = 2_f64.powf(self.state.camera().zoom);
-            let dx_px = (center_z0.0 - self.marker_origin_z0.0) * scale;
-            let dy_px = (center_z0.1 - self.marker_origin_z0.1) * scale;
-            if dx_px * dx_px + dy_px * dy_px > MARKER_ORIGIN_REBASE_PX * MARKER_ORIGIN_REBASE_PX {
-                self.markers_dirty = true;
-            }
+        if !self.state.markers().is_empty() && self.z0_exceeds_rebase_budget(center_z0) {
+            self.markers_dirty = true;
         }
 
         // Clustering output depends on the SNAPPED integer zoom (T-6 projects to
@@ -4896,6 +5052,22 @@ mod tests {
     }
 
     #[cfg(feature = "marker-render")]
+    fn test_marker_at(id: MarkerId, lat: f64, lon: f64) -> Marker {
+        use osm_core::GeoPoint;
+        use osm_renderer::MarkerOptions;
+        Marker::new(id, GeoPoint::new(lat, lon).unwrap(), MarkerOptions::default()).unwrap()
+    }
+
+    // z0 world-pixel position of a geo point, for asserting instance offsets.
+    #[cfg(feature = "marker-render")]
+    fn z0_of(lat: f64, lon: f64) -> (f64, f64) {
+        use osm_renderer::{GeoPoint, MapProjection};
+        MapProjection::WebMercator
+            .project_to_world_pixels(GeoPoint::new(lat, lon).unwrap(), 0)
+            .unwrap()
+    }
+
+    #[cfg(feature = "marker-render")]
     #[test]
     fn upsert_markers_command_arms_dirty_and_bumps_generation() {
         let mut worker = marker_worker();
@@ -5269,6 +5441,290 @@ mod tests {
         assert_eq!(
             worker.marker_rebuild_count, 2,
             "a steady frame above the band must not rebuild again"
+        );
+    }
+
+    // --- Phase B: dynamic marker positions (Conservative) ------------------
+    //
+    // AC-8/9/10/11/12/14a/16. Conservative reuses the AC-25 gate: a position
+    // update bumps the store generation exactly like `upsert`, so N updates in
+    // one frame coalesce to one rebuild; the output is a full rebuild via
+    // `build_marker_instances`, so it is byte-identical to a fresh build.
+
+    // AC-11: N position updates in ONE frame → exactly one rebuild (coalesced by
+    // the existing `take_markers_dirty` edge gate), single + batch forms.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn n_position_updates_in_one_frame_cause_one_rebuild() {
+        let mut worker = marker_worker();
+        worker.apply_upsert_markers(vec![test_marker(1)]);
+        worker.prepare_marker_instances();
+        assert_eq!(worker.marker_rebuild_count, 1, "baseline rebuild");
+
+        // Five single-marker moves with NO frame between them.
+        for i in 0..5 {
+            worker.apply_set_marker_position(1, 53.9 + f64::from(i) * 0.001, 27.56);
+        }
+        worker.prepare_marker_instances();
+        assert_eq!(
+            worker.marker_rebuild_count, 2,
+            "N same-frame single moves coalesce to exactly one rebuild"
+        );
+
+        // A batch of moves (incl. a duplicate id) is one store bump → one rebuild.
+        worker.apply_set_marker_positions(vec![(1, 54.0, 27.5), (1, 54.1, 27.4)]);
+        worker.prepare_marker_instances();
+        assert_eq!(
+            worker.marker_rebuild_count, 3,
+            "a batch move is a single coalesced rebuild"
+        );
+    }
+
+    // AC-11: a position update does not desync the generation gate — after the
+    // move's rebuild is consumed, an unrelated frame reports clean (zero rebuild).
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn position_update_does_not_desync_generation_gate() {
+        let mut worker = marker_worker();
+        worker.apply_upsert_markers(vec![test_marker(1)]);
+        assert!(worker.take_markers_dirty()); // consume the upsert
+
+        worker.apply_set_marker_position(1, 40.0, 10.0);
+        // Exactly one dirty edge, then clean — the gate is not left desynced.
+        assert!(worker.take_markers_dirty());
+        assert!(
+            !worker.take_markers_dirty(),
+            "a consumed position update must not report dirty again"
+        );
+    }
+
+    // AC-15 at the command layer: an unknown id is a silent no-op — no store bump,
+    // no armed rebuild.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn set_position_unknown_id_arms_no_rebuild() {
+        let mut worker = marker_worker();
+        worker.apply_upsert_markers(vec![test_marker(1)]);
+        assert!(worker.take_markers_dirty()); // consume the upsert
+        let gen_before = worker.state.markers().generation();
+
+        worker.apply_set_marker_position(99, 40.0, 10.0);
+
+        assert_eq!(
+            worker.state.markers().generation(),
+            gen_before,
+            "an unknown id must not bump the store generation"
+        );
+        assert!(
+            !worker.take_markers_dirty(),
+            "an unknown-id position update arms no rebuild"
+        );
+    }
+
+    // AC-9: a non-clustered marker renders at the new projected position next
+    // frame, byte-identical to a full rebuild from a fresh store (same
+    // `rel_offset_z0` while the origin `R` is unchanged).
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn moved_non_clustered_marker_is_byte_identical_to_full_rebuild() {
+        let origin = z0_of(53.9, 27.56);
+
+        // Live worker: upsert at the old position, then move.
+        let mut worker = marker_worker();
+        worker.apply_upsert_markers(vec![test_marker_at(1, 53.9, 27.56)]);
+        worker.apply_set_marker_position(1, 54.0, 28.0);
+        let moved = crate::marker_render::build_marker_instances(&worker.state, origin);
+
+        // Reference: a fresh store built directly with the marker at the new pos.
+        let mut reference_worker = marker_worker();
+        reference_worker.apply_upsert_markers(vec![test_marker_at(1, 54.0, 28.0)]);
+        let reference =
+            crate::marker_render::build_marker_instances(&reference_worker.state, origin);
+
+        assert_eq!(
+            moved, reference,
+            "a moved marker must be byte-identical to a full rebuild at the new pos"
+        );
+    }
+
+    // AC-10: a clustered marker moved across the radius de-clusters, and the
+    // source cluster's count-driven size updates. 10 tightly-grouped markers form
+    // one rep (count 10 → 44 px bucket); moving one far leaves a rep of 9 (32 px
+    // bucket) plus a singleton (16 px point) — 1 instance becomes 2.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn moved_clustered_marker_declusters_and_updates_count() {
+        let origin = z0_of(53.9, 27.56);
+        let mut worker = marker_worker();
+        worker.apply_set_marker_layer(clustering_layer(16));
+        worker.apply_upsert_markers((1..=10).map(|id| test_marker_at(id, 53.9, 27.56)).collect());
+        set_zoom(&mut worker, 4.0);
+
+        let before = crate::marker_render::build_marker_instances(&worker.state, origin);
+        assert_eq!(before.len(), 1, "10 grouped markers form one cluster rep");
+        assert_eq!(
+            before[0].size_px, 44.0,
+            "count 10 selects the medium (>=10) size bucket"
+        );
+
+        // Move marker 1 far away (crosses the radius) → de-clusters.
+        worker.apply_set_marker_position(1, 0.0, 0.0);
+        let after = crate::marker_render::build_marker_instances(&worker.state, origin);
+        assert_eq!(
+            after.len(),
+            2,
+            "the departed marker de-clusters: cluster rep (9) + one singleton"
+        );
+        assert!(
+            after.iter().any(|i| i.size_px == 32.0),
+            "the source cluster's count drops to 9 → small (<10) size bucket"
+        );
+        assert!(
+            after.iter().any(|i| i.size_px == 16.0),
+            "the departed marker renders as a normal 16 px point"
+        );
+    }
+
+    // AC-16: a member moved WITHIN the cluster (no radius crossing) drags the
+    // representative's centroid — the rep is the mean of member positions, so the
+    // rep offset shifts by (member delta) / count. Two members at zoom 4 stay
+    // grouped (60 px radius spans several degrees at z4); move one member and
+    // assert the rep offset shifts by exactly half the member's z0 delta.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn within_cluster_move_drifts_representative_centroid() {
+        let origin = z0_of(53.9, 27.5);
+        let mut worker = marker_worker();
+        worker.apply_set_marker_layer(clustering_layer(16));
+        worker.apply_upsert_markers(vec![
+            test_marker_at(1, 53.9, 27.0),
+            test_marker_at(2, 53.9, 28.0),
+        ]);
+        set_zoom(&mut worker, 4.0);
+
+        let before = crate::marker_render::build_marker_instances(&worker.state, origin);
+        assert_eq!(before.len(), 1, "two nearby markers form one cluster rep");
+        let rep_before = before[0].rel_offset_z0;
+
+        // Move member 2 by +0.5° lon; 28.5° is still within the radius of member 1
+        // (27.0°) at zoom 4, so no radius crossing — the cluster stays formed.
+        worker.apply_set_marker_position(2, 53.9, 28.5);
+        let after = crate::marker_render::build_marker_instances(&worker.state, origin);
+        assert_eq!(after.len(), 1, "the member stayed within the cluster");
+        let rep_after = after[0].rel_offset_z0;
+
+        // Expected: centroid shifts by (member2_new_z0 − member2_old_z0) / 2.
+        let (old_x, old_y) = z0_of(53.9, 28.0);
+        let (new_x, new_y) = z0_of(53.9, 28.5);
+        let expect_dx = ((new_x - old_x) / 2.0) as f32;
+        let expect_dy = ((new_y - old_y) / 2.0) as f32;
+        let got_dx = rep_after[0] - rep_before[0];
+        let got_dy = rep_after[1] - rep_before[1];
+        assert!(
+            (got_dx - expect_dx).abs() < 1e-4 && (got_dy - expect_dy).abs() < 1e-4,
+            "rep centroid must shift by delta/count: got ({got_dx}, {got_dy}), \
+             expected ({expect_dx}, {expect_dy})"
+        );
+    }
+
+    // AC-14a: the Conservative full rebuild re-sorts (AC-29), so after a move the
+    // instance order still honors the stacking key. For a single non-clustered
+    // layer the key reduces to descending latitude = ascending Web-Mercator y, so
+    // the emitted instances' `rel_offset_z0[1]` must be non-decreasing — before
+    // AND after a move that changes a marker's latitude rank.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn stacking_order_holds_after_move() {
+        let origin = z0_of(40.0, 10.0);
+        let mut worker = marker_worker();
+        worker.apply_upsert_markers(vec![
+            test_marker_at(1, 10.0, 10.0),
+            test_marker_at(2, 60.0, 10.0),
+            test_marker_at(3, 35.0, 10.0),
+        ]);
+
+        let ys_sorted = |instances: &[crate::marker_render::MarkerInstance]| {
+            instances
+                .windows(2)
+                .all(|w| w[0].rel_offset_z0[1] <= w[1].rel_offset_z0[1])
+        };
+
+        let before = crate::marker_render::build_marker_instances(&worker.state, origin);
+        assert_eq!(before.len(), 3);
+        assert!(
+            ys_sorted(&before),
+            "AC-29 order: instances ascending in Web-Mercator y (descending latitude)"
+        );
+
+        // Move marker 1 to the highest latitude — its stacking rank changes; the
+        // re-sort must keep the output ordered.
+        worker.apply_set_marker_position(1, 80.0, 10.0);
+        let after = crate::marker_render::build_marker_instances(&worker.state, origin);
+        assert_eq!(after.len(), 3);
+        assert!(
+            ys_sorted(&after),
+            "the full rebuild re-sorts, so AC-29 order still holds after the move"
+        );
+    }
+
+    // AC-12: a marker jumping far from the origin `R` (past the rebase budget)
+    // while the camera is stationary arms the origin-rebase / full-rebuild path at
+    // the O(1) call site (here observed via `force_marker_resync` clearing the
+    // recorded cluster zoom). A small move leaves the origin state untouched.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn far_marker_move_arms_origin_rebase_at_call_site() {
+        let mut worker = marker_worker();
+        worker.apply_upsert_markers(vec![test_marker_at(1, 0.0, 0.0)]);
+        // High zoom: the rebase budget is in current-zoom SCREEN px (2^21), and the
+        // z0 world is only 256 px wide, so a geographic jump only trips the budget at
+        // a high zoom where `dz0 · 2^zoom` can exceed 2^21.
+        set_zoom(&mut worker, 20.0);
+        worker.prepare_marker_instances();
+        // A rebuild records the snapped cluster zoom; `R` is the camera center (0,0).
+        assert_eq!(worker.last_cluster_zoom, Some(20));
+
+        // A tiny move near `R` must NOT trip the rebase (origin state preserved).
+        worker.apply_set_marker_position(1, 0.001, 0.001);
+        assert_eq!(
+            worker.last_cluster_zoom,
+            Some(20),
+            "a small move must not arm a rebase"
+        );
+
+        // A several-degree jump at zoom 20 is millions of screen px from `R`
+        // (> 2^21), so the O(1) call-site check must arm `force_marker_resync`,
+        // which resets the recorded cluster zoom to `None`.
+        worker.apply_set_marker_position(1, 0.0, 5.0);
+        assert_eq!(
+            worker.last_cluster_zoom, None,
+            "a far jump arms the origin rebase / full rebuild at the call site"
+        );
+    }
+
+    // AC-12 + AC-15: a batch carrying a DUPLICATE id must run the call-site rebase
+    // check against the marker's FINAL persisted position, not a stale earlier
+    // entry. Here the first (overwritten) entry is a far jump that WOULD trip the
+    // rebase, but the winning last entry lands back at `R`; the check must see the
+    // final position and arm NO rebase (guards against the pre-fix double-lookup
+    // that evaluated the stale coordinate).
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn batch_duplicate_id_rebase_check_uses_final_position() {
+        let mut worker = marker_worker();
+        worker.apply_upsert_markers(vec![test_marker_at(1, 0.0, 0.0)]);
+        set_zoom(&mut worker, 20.0);
+        worker.prepare_marker_instances();
+        assert_eq!(worker.last_cluster_zoom, Some(20));
+
+        // Duplicate id: the stale first entry (0, 5.0) is a far jump that would
+        // trip the rebase; the winning last entry (0, 0) is back at `R`. The
+        // check must use the FINAL persisted (0, 0) → no rebase armed.
+        worker.apply_set_marker_positions(vec![(1, 0.0, 5.0), (1, 0.0, 0.0)]);
+        assert_eq!(
+            worker.last_cluster_zoom,
+            Some(20),
+            "the rebase check must evaluate the final persisted position, not the stale duplicate"
         );
     }
 
