@@ -1,4 +1,6 @@
+pub mod anim;
 pub mod camera;
+pub mod cluster_transition;
 pub mod clustering;
 pub mod error;
 pub mod hit_test;
@@ -10,8 +12,13 @@ pub mod marker_style;
 pub mod render_state;
 pub mod tile_plan;
 
+pub use anim::{ClusterAnimationConfig, ease, lerp_z0};
 pub use camera::{
     MapCamera, RenderViewport, VisibleTile, position_tile, project_geo_to_screen, visible_tiles,
+};
+pub use cluster_transition::{
+    GroupSnapshot, LayerGrouping, MarkerTransition, cluster_centroid, diff_transitions,
+    groupings_topologically_equal, layer_fingerprints, topology_fingerprint,
 };
 pub use clustering::{ClusterGroup, ClusterParams, ClusterPoint, cluster};
 pub use error::RenderError;

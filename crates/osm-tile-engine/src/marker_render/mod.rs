@@ -24,7 +24,10 @@ pub mod bench;
 
 #[cfg(test)]
 pub(crate) use pipeline::project_marker_anchor_px;
-pub(crate) use pipeline::{MarkerInstance, MarkerPipeline, MarkerUniform, build_marker_instances};
+pub(crate) use pipeline::{
+    MarkerBuildOutput, MarkerInstance, MarkerPipeline, MarkerUniform, SlotOwner,
+    build_marker_instances,
+};
 
 /// A windowless wgpu device plus the adapter metadata the caller needs to make
 /// decisions (feature probing) and to report the reference machine (the AC-6

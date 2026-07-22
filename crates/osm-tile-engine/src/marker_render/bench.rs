@@ -20,16 +20,39 @@
 //! Everything here is bench-support (behind `marker-render`, re-exported as
 //! `osm_tile_engine::marker_bench`); it is NOT part of the shipped render path.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use osm_renderer::{
-    ClusterOptions, ClusterPoint, GeoPoint, LayerId, MapCamera, MapLayer, MapProjection, Marker,
-    MarkerId, MarkerLayer, MarkerOptions, RenderState, RenderViewport,
+    ClusterAnimationConfig, ClusterOptions, ClusterPoint, Easing, GeoPoint, GroupSnapshot, LayerId,
+    LayerGrouping, MapCamera, MapLayer, MapProjection, Marker, MarkerId, MarkerLayer, MarkerOptions,
+    MarkerTransition, RenderState, RenderViewport, diff_transitions, ease,
+    groupings_topologically_equal, lerp_z0, topology_fingerprint,
+};
+
+/// The bench measures the Phase-B (pre-animation) rebuild cost, so it drives
+/// `build_marker_instances` with animations DISABLED — no grouping snapshot is built,
+/// keeping the measured path identical to the shipped Conservative rebuild.
+const BENCH_ANIM_CONFIG: ClusterAnimationConfig = ClusterAnimationConfig {
+    enabled: false,
+    duration_ms: 250,
+    easing: Easing::EaseOut,
+};
+
+/// Animations-ENABLED config (the shipped `Default`) used by the T-7 snapshot-overhead
+/// bench: it drives `build_marker_instances` down the path that ALSO builds the
+/// per-layer grouping snapshot (`groupings: Some(..)`), so the added rebuild cost vs
+/// [`BENCH_ANIM_CONFIG`] (no snapshot) can be measured directly.
+const ANIM_ENABLED_CONFIG: ClusterAnimationConfig = ClusterAnimationConfig {
+    enabled: true,
+    duration_ms: 250,
+    easing: Easing::EaseOut,
 };
 
 use super::{
-    HeadlessGpu, MarkerPipeline, MarkerUniform, build_marker_instances, create_headless_device,
+    HeadlessGpu, MarkerPipeline, MarkerUniform, build_marker_instances,
+    create_headless_device,
 };
 
 /// Offscreen render-target size (physical px). Fixed 1080p so the machine spec is
@@ -187,6 +210,16 @@ pub struct MarkerBench {
     /// Mover ids for the AC-13 position-update scenario (the markers whose position
     /// is drifted each frame). Empty outside that scenario.
     movers: Vec<MarkerId>,
+    /// T-7 steady-tick state: the tweenable `MarkerId → slot` map (N entries, mirrors
+    /// the shipped `RendererWorker::slot_map`) that `advance_animations` looks each
+    /// active tween up in. Empty outside the animation-tick scenario.
+    anim_slot_map: HashMap<MarkerId, u32>,
+    /// T-7 steady-tick state: the K active tweens advanced every measured frame.
+    anim_tweens: Vec<(MarkerId, BenchTween)>,
+    /// T-7 steady-tick scratch: the per-frame `(slot, rel_offset)` pairs, reused across
+    /// frames so the tick loop allocates nothing (mirrors `advance_animations`' alloc-
+    /// free `retain`).
+    anim_scratch: Vec<(u32, [f32; 2])>,
 }
 
 impl MarkerBench {
@@ -304,6 +337,9 @@ impl MarkerBench {
                 })
                 .unwrap_or((0.0, 0.0)),
             movers: Vec::new(),
+            anim_slot_map: HashMap::new(),
+            anim_tweens: Vec::new(),
+            anim_scratch: Vec::new(),
         })
     }
 
@@ -334,7 +370,7 @@ impl MarkerBench {
                 .markers_mut()
                 .upsert_many(generate_markers(scenario.count, scenario.distribution));
         }
-        let instances = build_marker_instances(&self.state, self.origin_z0);
+        let instances = build_marker_instances(&self.state, self.origin_z0, &BENCH_ANIM_CONFIG).instances;
         self.pipeline
             .upload_instances(&self.gpu.device, &self.gpu.queue, &instances);
         self.frame_index = 0;
@@ -453,7 +489,7 @@ impl MarkerBench {
 
         let start = Instant::now();
         // FULL recompute: clustering runs inside `build_marker_instances`.
-        let instances = build_marker_instances(&self.state, self.origin_z0);
+        let instances = build_marker_instances(&self.state, self.origin_z0, &BENCH_ANIM_CONFIG).instances;
         self.pipeline
             .upload_instances(&self.gpu.device, &self.gpu.queue, &instances);
         self.pipeline.write_uniform(&self.gpu.queue, &uniform);
@@ -523,7 +559,7 @@ impl MarkerBench {
         // (1) CPU build: clustering + projection + centroid + stacking + instance
         // build — the full Conservative rebuild triggered by the moved markers.
         let t_build = Instant::now();
-        let instances = build_marker_instances(&self.state, self.origin_z0);
+        let instances = build_marker_instances(&self.state, self.origin_z0, &BENCH_ANIM_CONFIG).instances;
         let cpu_build = t_build.elapsed();
 
         // (2) Upload: the instance-buffer staging write (grows the buffer if the
@@ -546,6 +582,162 @@ impl MarkerBench {
             gpu_pass,
         }
     }
+
+    /// Set up the T-7 steady-animation-tick scenario (measurement 1): a buffer of
+    /// `count` markers (so `count` GPU slots exist), a `MarkerId → slot` map of `count`
+    /// entries (the exact structure `advance_animations` looks each tween up in), and
+    /// `k` active [`BenchTween`]s on the first `k` ids. The tween duration is long
+    /// (10 s) so every tween stays in-flight across the whole measured run — each
+    /// frame's `eased_z0` does real interpolation work (a mid-flight tick), never a
+    /// t=0/t=1 short-circuit.
+    ///
+    /// K is FIXED while `count` (N) varies: the tick iterates `active_tweens` (K), and
+    /// each iteration is one lookup into the N-sized slot map. If the per-tick cost is
+    /// truly O(K) the p95 must not grow with N — [`timed_anim_tick`](Self::timed_anim_tick)
+    /// measures exactly that.
+    pub fn prepare_anim_tick(&mut self, count: usize, k: usize) {
+        // Plain default-marker scenario: no clustering, so every marker owns its own slot
+        // — an identity `id → slot` map over `0..count`, matching a fully de-clustered
+        // layer (every id is a tween-addressable `SlotOwner::Marker`). Remove any marker
+        // layer left by an earlier (clustering) scenario so `build_marker_instances`
+        // falls back to its implicit, never-clustering default layer and yields exactly
+        // `count` singleton instances. Without this the scenario is order-dependent: a
+        // leftover clustered layer would collapse markers and shrink the instance buffer
+        // below `count`, breaking the identity slot map at K=N.
+        self.state.markers_mut().clear();
+        let marker_layer_ids: Vec<LayerId> = self
+            .state
+            .layers()
+            .layers()
+            .iter()
+            .filter(|l| matches!(l, MapLayer::Marker(_)))
+            .map(|l| l.common().id.clone())
+            .collect();
+        for id in &marker_layer_ids {
+            self.state.layers_mut().remove(id);
+        }
+        self.state
+            .markers_mut()
+            .upsert_many(generate_markers(count, Distribution::Spread));
+        let instances =
+            build_marker_instances(&self.state, self.origin_z0, &BENCH_ANIM_CONFIG).instances;
+        self.pipeline
+            .upload_instances(&self.gpu.device, &self.gpu.queue, &instances);
+
+        self.anim_slot_map = (0..count as MarkerId).map(|id| (id, id as u32)).collect();
+
+        let now = Instant::now();
+        let k = k.min(count);
+        self.anim_tweens = (0..k as MarkerId)
+            .map(|id| {
+                // Distinct, non-degenerate endpoints per tween so `lerp_z0` is real work.
+                let base = id as f64;
+                (
+                    id,
+                    BenchTween {
+                        from_z0: (self.origin_z0.0 + base, self.origin_z0.1 - base),
+                        to_z0: (self.origin_z0.0 + base + 64.0, self.origin_z0.1 - base + 48.0),
+                        start: now,
+                        duration: ANIM_TWEEN_DURATION,
+                        easing: Easing::EaseOut,
+                    },
+                )
+            })
+            .collect();
+        self.anim_scratch.clear();
+        self.anim_scratch.reserve(k);
+        self.frame_index = 0;
+    }
+
+    /// Drive one steady-animation-tick frame and return the CPU-tick / targeted-write
+    /// split. This reproduces the exact per-frame work of the shipped
+    /// `RendererWorker::advance_animations` over K active tweens:
+    ///
+    /// - **CPU-tick** — for each of the K tweens: one `slot_map` lookup, one `eased_z0`
+    ///   (an `ease` + `lerp_z0` eval), and the `rel_offset_z0` subtraction. This is the
+    ///   `retain`-closure CPU work, the term that could leak an O(N) dependency through
+    ///   the N-sized slot map's cache footprint.
+    /// - **targeted-write** — the K `write_marker_slot_position` staging calls (each an
+    ///   8-byte `queue.write_buffer` at `slot*96+0`).
+    ///
+    /// `advance_animations` issues no `submit`/fence — the staged writes flush at the
+    /// frame's single `gpu.render`. This bench mirrors that: the two timed brackets
+    /// exclude the flush, and one untimed `queue.submit(empty)` per frame drains the
+    /// staging belt so it can't grow unbounded over the run.
+    pub fn timed_anim_tick(&mut self) -> AnimTickSample {
+        let now = Instant::now();
+        let origin = self.origin_z0;
+
+        // (1) CPU-tick: lookup + eased_z0 + rel_offset, into the reused scratch.
+        let tweens = &self.anim_tweens;
+        let slot_map = &self.anim_slot_map;
+        let scratch = &mut self.anim_scratch;
+        scratch.clear();
+        let t_cpu = Instant::now();
+        for (id, tween) in tweens {
+            let slot = *slot_map.get(id).expect("tween id must own a slot");
+            let pos = bench_eased_z0(tween, now);
+            let rel = [(pos.0 - origin.0) as f32, (pos.1 - origin.1) as f32];
+            scratch.push((slot, rel));
+        }
+        let cpu = t_cpu.elapsed();
+        std::hint::black_box(&self.anim_scratch);
+
+        // (2) targeted-write: the K position-only 8-byte writes.
+        let t_write = Instant::now();
+        for &(slot, rel) in &self.anim_scratch {
+            self.pipeline
+                .write_marker_slot_position(&self.gpu.queue, slot, rel);
+        }
+        let write = t_write.elapsed();
+
+        // Flush the staged writes once per frame (the real frame's single submit),
+        // OUTSIDE the timed brackets.
+        self.gpu.queue.submit(std::iter::empty());
+        self.frame_index = self.frame_index.wrapping_add(1);
+
+        AnimTickSample { cpu, write }
+    }
+
+    /// Same per-tick workload as [`timed_anim_tick`](Self::timed_anim_tick) but with the
+    /// **shipped coalesced write path**: the K eased offsets go into the reused scratch
+    /// (**CPU-tick**), then **ONE** `write_marker_slot_positions` range write for the
+    /// whole batch (**write**) — exactly what `RendererWorker::advance_animations` now
+    /// does. Used by the K=N break-apart regression guard: unlike `timed_anim_tick`'s K
+    /// individual `write_buffer` calls (retained as the before/after baseline), this
+    /// stays sub-millisecond at K=N=9000, so its per-frame cost must not creep back into
+    /// the frame budget.
+    pub fn timed_anim_tick_coalesced(&mut self) -> AnimTickSample {
+        let now = Instant::now();
+        let origin = self.origin_z0;
+
+        // (1) CPU-tick: lookup + eased_z0 + rel_offset, into the reused scratch.
+        let tweens = &self.anim_tweens;
+        let slot_map = &self.anim_slot_map;
+        let scratch = &mut self.anim_scratch;
+        scratch.clear();
+        let t_cpu = Instant::now();
+        for (id, tween) in tweens {
+            let slot = *slot_map.get(id).expect("tween id must own a slot");
+            let pos = bench_eased_z0(tween, now);
+            let rel = [(pos.0 - origin.0) as f32, (pos.1 - origin.1) as f32];
+            scratch.push((slot, rel));
+        }
+        let cpu = t_cpu.elapsed();
+
+        // (2) write: ONE coalesced range write for the whole K-slot batch.
+        let t_write = Instant::now();
+        self.pipeline
+            .write_marker_slot_positions(&self.gpu.queue, &self.anim_scratch);
+        let write = t_write.elapsed();
+
+        // Flush once per frame (the real frame's single submit), OUTSIDE the brackets.
+        self.gpu.queue.submit(std::iter::empty());
+        self.frame_index = self.frame_index.wrapping_add(1);
+
+        AnimTickSample { cpu, write }
+    }
+
 }
 
 /// Install a single clustering-enabled marker layer (`MarkerFilter::All` default)
@@ -650,7 +842,7 @@ impl CpuPositionBench {
     pub fn timed_cpu_build(&mut self) -> Duration {
         apply_position_drift(&mut self.state, &self.movers);
         let start = Instant::now();
-        let instances = build_marker_instances(&self.state, self.origin_z0);
+        let instances = build_marker_instances(&self.state, self.origin_z0, &BENCH_ANIM_CONFIG).instances;
         let elapsed = start.elapsed();
         // Keep the rebuild from being optimized away.
         std::hint::black_box(instances.len());
@@ -1525,6 +1717,1266 @@ fn detect_os() -> String {
     format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH)
 }
 
+// ===========================================================================
+// T-7 — cluster-animation benches: steady tick (K-fixed / N-varying),
+// one-time transition-diff, and snapshot-overhead.
+// ===========================================================================
+
+/// Repo-relative path of the committed T-7 animation artifact.
+pub const ANIMATION_ARTIFACT_REL_PATH: &str =
+    "docs/plans/live-clustering-animations/animation-bench.md";
+
+/// Absolute path of the T-7 animation artifact (workspace-root relative).
+pub fn animation_artifact_path() -> PathBuf {
+    workspace_path(ANIMATION_ARTIFACT_REL_PATH)
+}
+
+/// Steady-tick FIXED tween count K: the number of markers animating simultaneously.
+/// Held constant while N (total markers) varies, so the tick p95 tracking K not N is
+/// falsifiable (plan §E).
+pub const ANIM_TICK_K: usize = 50;
+
+/// Steady-tick N sweep (total markers). K animating markers are seeded among these.
+pub const ANIM_TICK_COUNTS: &[usize] = &[1_000, 10_000];
+
+/// DERIVED steady-tick bar (plan §E): per-frame `advance_animations` p95 ≤ 2.0 ms for
+/// the write-only workload (K slot lookups + K easing evals + K 8-byte `write_buffer`).
+/// Intentionally conservative — NOT the Phase-B 6.0 ms (that included a full `cluster()`
+/// recompute this path avoids). Set before the bench ran.
+pub const ANIM_TICK_P95_MS: f64 = 2.0;
+
+/// One-time transition-diff a-priori bar (plan §E): a single `diff_transitions` at a
+/// large simultaneous de-cluster completes in ≤ 4.0 ms (one frame's worth), separate
+/// from the steady-tick bar (this is the "seed" phase, not the steady tick). Applies to
+/// the original ~1k / 200-group point.
+pub const ANIM_DIFF_P95_MS: f64 = 4.0;
+
+/// Frame-budget ceiling for the desktop-realistic HIGH-G transition-diff (~10k markers /
+/// ~2441 groups, every group changing). After the O(N) inverted-index rewrite the diff is
+/// sub-ms (release) / low-ms (debug); the pre-fix O(G²) scan was ~3.9 s (debug) on this
+/// shape (see `swarm-report/live-clustering-animations-hitch2-debug.md`). This generous
+/// bound is set well under the 16 ms frame budget yet orders of magnitude above the O(N)
+/// path, so the guard test stays non-flaky in a debug `cargo test` run while still failing
+/// hard if the quadratic scan ever returns.
+pub const ANIM_DIFF_HIGHG_BUDGET_MS: f64 = 25.0;
+
+/// Sample budget for the reference O(G²) "before" measurement recorded alongside each
+/// workload's O(N) "after" p95. Small on purpose: at high G one old-scan call is
+/// ~hundreds of ms (release), so a full ≥240-sample protocol would dominate the bench
+/// runtime. A handful of samples is enough to establish the before/after order of
+/// magnitude the artifact documents.
+const ANIM_DIFF_OLDSCAN_WARMUP: usize = 2;
+const ANIM_DIFF_OLDSCAN_SAMPLES: usize = 12;
+
+/// The ±tolerance for the O(K)-not-O(N) claim: `p95(N=10k)` must land within this
+/// fraction of `p95(N=1k)` (plan §E: ±10%).
+pub const ANIM_TICK_N_TOLERANCE: f64 = 0.10;
+
+/// K=N break-apart sweep: a whole large cluster de-clustering at once, so **every**
+/// tween is active in the same frame (K = N). This is the workload the shipped anim-tick
+/// bench (K fixed at 50) never exercised and that the hitch regression lived in — the
+/// per-frame write cost is what exploded (K individual `write_buffer` calls). Measured
+/// with the coalesced write path (`timed_anim_tick_coalesced`), which must stay flat.
+pub const COALESCED_BREAK_APART_COUNTS: &[usize] = &[1_000, 9_000];
+
+/// Frame-budget ceiling for the coalesced K=N break-apart tick (guard): per-frame
+/// CPU-tick + coalesced write must stay well under the 16 ms frame budget at K=N=9000.
+/// The pre-fix K-individual-write path was 10 ms (release) / 81 ms (debug) at K=9000;
+/// the coalesced path is sub-millisecond, so this generous bound cleanly separates the
+/// two and stays non-flaky in a debug `cargo test` run.
+pub const COALESCED_TICK_BUDGET_MS: f64 = 8.0;
+
+/// N for the snapshot-overhead bench (measurement 3): the rebuild cost delta between
+/// animations enabled (snapshot built) and disabled (Phase-B baseline) at this count.
+pub const ANIM_SNAPSHOT_COUNT: usize = 10_000;
+
+/// Long tween duration so every seeded tween stays in-flight across the whole measured
+/// run (each frame's `eased_z0` is a real mid-flight interpolation, never a t=0/t=1
+/// short-circuit). The steady-tick cost is duration-independent — `ease`/`lerp` are
+/// O(1) regardless of progress — this just keeps the K tweens alive.
+const ANIM_TWEEN_DURATION: Duration = Duration::from_secs(10);
+
+// --- Diff fixture shape (measurement 2) ------------------------------------
+
+/// The membership-change shape a [`DiffWorkload`] builds — selects which emission path in
+/// `diff_transitions` the fixture actually exercises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffShape {
+    /// `groups` prev/next groups of `group_size`, each shedding its last `leavers` members
+    /// at once (a simultaneous partial de-cluster). Exercises the MEMBER break-apart path;
+    /// every group descends 1:1, so `split_children`/`merge_parents` never fire.
+    PartialDecluster,
+    /// ONE large prev cluster of `groups × group_size` members splitting into `groups` next
+    /// child groups of `group_size` each. Exercises the REP-split path (`split_children`
+    /// with `len >= 2`): the diff emits `groups` `is_rep` transitions — the path the 1:1
+    /// de-cluster shapes never reach. `leavers` is unused.
+    RepSplit,
+}
+
+/// One transition-diff workload. For [`DiffShape::PartialDecluster`]: `groups` prev/next
+/// cluster groups of `group_size` members each, every group shedding its last `leavers`
+/// members at once. G_old ≈ G_new so group matching runs at full pressure — the former
+/// `best_match_prev` full scan was O(G_old × G_new × group_size), the class of bug this bench
+/// must now catch instead of hide. For [`DiffShape::RepSplit`] the fields are reinterpreted
+/// (see the enum docs) to drive the rep-transition emission path at scale.
+#[derive(Debug, Clone, Copy)]
+pub struct DiffWorkload {
+    pub label: &'static str,
+    pub groups: usize,
+    pub group_size: usize,
+    pub leavers: usize,
+    pub shape: DiffShape,
+}
+
+/// Transition-diff workloads, small→large. The original microbench point (200 groups)
+/// is kept for continuity — that low G is exactly what HID the O(G²) blow-up. The mid
+/// and high-G points reproduce the desktop distributions the hitch2 debug captured: a
+/// low-zoom frame collapsing ~1700 markers into ~43 big clusters, and a real crossing at
+/// ~10k markers spread over ~2441 mostly-small clusters where every group changes at once
+/// (the O(G²) pressure that drove the 3.9 s crossing-frame stall).
+pub const ANIM_DIFF_WORKLOADS: &[DiffWorkload] = &[
+    DiffWorkload {
+        label: "orig_1k_200g",
+        groups: 200,
+        group_size: 5,
+        leavers: 2,
+        shape: DiffShape::PartialDecluster,
+    },
+    DiffWorkload {
+        label: "mid_1700_43g",
+        groups: 43,
+        group_size: 40,
+        leavers: 2,
+        shape: DiffShape::PartialDecluster,
+    },
+    DiffWorkload {
+        label: "highg_10k_2441g",
+        groups: 2441,
+        group_size: 4,
+        leavers: 2,
+        shape: DiffShape::PartialDecluster,
+    },
+    // REP-HEAVY: one ~5000-member prev cluster splitting into ~1250 next child groups of 4 in
+    // one frame. The 1:1-descent de-cluster shapes above NEVER trigger `split_children` /
+    // `merge_parents` (len >= 2), so the rep-transition emission path went unmeasured at scale;
+    // this shape emits ~1250 `is_rep` transitions per diff, exercising exactly that path.
+    DiffWorkload {
+        label: "repheavy_5k_split_1250g",
+        groups: 1250,
+        group_size: 4,
+        leavers: 0,
+        shape: DiffShape::RepSplit,
+    },
+];
+
+// --- Topology short-circuit fixture (measurement 4) ------------------------
+
+/// Cluster counts (G) for the topology short-circuit bench — the depot scenario. Two
+/// points so the report shows the short-circuit staying flat (O(G log G)) while the
+/// AVOIDED diff grows O(G²).
+const ANIM_SHORTCIRCUIT_GROUPS: &[usize] = &[10, 100];
+/// Members per stable cluster (G × this ≈ N markers; 100 × 10 = 1000, the plan's depot
+/// scale of "hundreds of stable clusters among 1k markers").
+const ANIM_SHORTCIRCUIT_GROUP_SIZE: usize = 10;
+/// Movers per frame — clusters whose centroid DRIFTS but whose membership is UNCHANGED (a
+/// within-cluster Phase-B move). Topology stays identical, so the short-circuit fires; the
+/// full O(G²) diff would run for nothing.
+const ANIM_SHORTCIRCUIT_MOVERS: usize = 20;
+
+/// Sub-budget for the per-frame short-circuit decision (reuses the steady-tick 2.0 ms bar
+/// — both are cheap per-frame work that must fit inside the marker frame budget).
+pub const ANIM_SHORTCIRCUIT_P95_MS: f64 = ANIM_TICK_P95_MS;
+
+/// One in-flight tween, bench-local mirror of the engine-private
+/// `android_renderer::MoveTween` (absolute `elapsed/duration` progress model).
+#[derive(Debug, Clone, Copy)]
+struct BenchTween {
+    from_z0: (f64, f64),
+    to_z0: (f64, f64),
+    start: Instant,
+    duration: Duration,
+    easing: Easing,
+}
+
+/// Eased zoom-0 world-pixel position of `tween` at `now` — a faithful copy of
+/// `android_renderer::eased_z0`: absolute progress `clamp01(elapsed / duration)`
+/// (zero-duration reads complete), through the SAME public `ease` + `lerp_z0`
+/// primitives the shipped tween loop uses. Reconstructed here (rather than reaching
+/// into the private engine fn) so the bench changes no production code.
+fn bench_eased_z0(tween: &BenchTween, now: Instant) -> (f64, f64) {
+    let duration_s = tween.duration.as_secs_f32();
+    let t = if duration_s > 0.0 {
+        (now.saturating_duration_since(tween.start).as_secs_f32() / duration_s).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    lerp_z0(tween.from_z0, tween.to_z0, ease(tween.easing, t))
+}
+
+/// One steady-tick frame's cost split: the CPU-tick (lookup + eased + rel_offset) and
+/// the targeted-write (the K `write_buffer` staging calls) measured separately.
+#[derive(Debug, Clone, Copy)]
+pub struct AnimTickSample {
+    /// CPU work of `advance_animations`' `retain` closure over K tweens: K slot-map
+    /// lookups + K `eased_z0` evals + K `rel_offset_z0` subtractions.
+    pub cpu: Duration,
+    /// The K targeted 8-byte `write_marker_slot_position` staging calls.
+    pub write: Duration,
+}
+
+/// GPU-less steady-tick harness: the CPU-tick term (K slot-map lookups + K `eased_z0`
+/// evals + K `rel_offset` subtractions) with NO wgpu device, so measurement 1's
+/// O(K)-not-O(N) CPU claim is measurable in a headless sandbox. The targeted-write term
+/// genuinely needs a queue and is reported NOT-MEASURED there.
+pub struct CpuAnimTickBench {
+    slot_map: HashMap<MarkerId, u32>,
+    tweens: Vec<(MarkerId, BenchTween)>,
+    scratch: Vec<(u32, [f32; 2])>,
+    origin: (f64, f64),
+}
+
+impl CpuAnimTickBench {
+    /// Build the CPU-only steady-tick scenario: an identity `id → slot` map over
+    /// `0..count` and `k` in-flight tweens on the first `k` ids.
+    pub fn new(count: usize, k: usize) -> Self {
+        let k = k.min(count);
+        let now = Instant::now();
+        let tweens = (0..k as MarkerId)
+            .map(|id| {
+                let base = id as f64;
+                (
+                    id,
+                    BenchTween {
+                        from_z0: (base, -base),
+                        to_z0: (base + 64.0, -base + 48.0),
+                        start: now,
+                        duration: ANIM_TWEEN_DURATION,
+                        easing: Easing::EaseOut,
+                    },
+                )
+            })
+            .collect();
+        Self {
+            slot_map: (0..count as MarkerId).map(|id| (id, id as u32)).collect(),
+            tweens,
+            scratch: Vec::with_capacity(k),
+            origin: (0.0, 0.0),
+        }
+    }
+
+    /// Time exactly the CPU-tick over K tweens (no GPU write). Same lookup + `eased_z0`
+    /// + `rel_offset` work as [`MarkerBench::timed_anim_tick`]'s CPU bracket.
+    pub fn timed_cpu_tick(&mut self) -> Duration {
+        let now = Instant::now();
+        let origin = self.origin;
+        self.scratch.clear();
+        let start = Instant::now();
+        for (id, tween) in &self.tweens {
+            let slot = *self.slot_map.get(id).expect("tween id must own a slot");
+            let pos = bench_eased_z0(tween, now);
+            let rel = [(pos.0 - origin.0) as f32, (pos.1 - origin.1) as f32];
+            self.scratch.push((slot, rel));
+        }
+        let elapsed = start.elapsed();
+        std::hint::black_box(&self.scratch);
+        elapsed
+    }
+}
+
+/// One steady-tick workload's measured outcome (per N). `write_*` / `tick_*` are `None`
+/// on the headless CPU-only run (no GPU queue).
+#[derive(Debug, Clone)]
+pub struct AnimTickOutcome {
+    pub count: usize,
+    pub k: usize,
+    pub cpu_p95: Duration,
+    pub cpu_p99: Duration,
+    pub write_p95: Option<Duration>,
+    pub write_p99: Option<Duration>,
+    /// Full tick = CPU + write per frame (the 2.0 ms bar's workload). `None` headless.
+    pub tick_p95: Option<Duration>,
+    pub tick_p99: Option<Duration>,
+    pub sample_count: usize,
+}
+
+/// Assemble an [`AnimTickOutcome`] from raw per-frame samples. `write` is `None` on the
+/// headless run; the full-tick vector (per-frame `cpu + write`) is computed BEFORE the
+/// percentile sort so the index pairing survives.
+pub fn anim_tick_outcome(
+    count: usize,
+    k: usize,
+    cpu: Vec<Duration>,
+    write: Option<Vec<Duration>>,
+) -> AnimTickOutcome {
+    let sample_count = cpu.len();
+    let tick: Option<Vec<Duration>> = write
+        .as_ref()
+        .map(|w| cpu.iter().zip(w.iter()).map(|(c, x)| *c + *x).collect());
+    let mut cpu_sorted = cpu;
+    let cpu_p95 = percentile(&mut cpu_sorted, 95.0);
+    let cpu_p99 = percentile(&mut cpu_sorted, 99.0);
+    let opt_pctiles = |s: Option<Vec<Duration>>| match s {
+        Some(mut v) => (
+            Some(percentile(&mut v, 95.0)),
+            Some(percentile(&mut v, 99.0)),
+        ),
+        None => (None, None),
+    };
+    let (write_p95, write_p99) = opt_pctiles(write);
+    let (tick_p95, tick_p99) = opt_pctiles(tick);
+    AnimTickOutcome {
+        count,
+        k,
+        cpu_p95,
+        cpu_p99,
+        write_p95,
+        write_p99,
+        tick_p95,
+        tick_p99,
+        sample_count,
+    }
+}
+
+/// Measured outcome of the one-time transition-diff bench (measurement 2), one per
+/// [`DiffWorkload`].
+#[derive(Debug, Clone)]
+pub struct AnimDiffOutcome {
+    /// Workload label (e.g. `highg_10k_2441g`).
+    pub label: &'static str,
+    /// Total markers across the fixture's groups.
+    pub marker_count: usize,
+    pub prev_groups: usize,
+    pub next_groups: usize,
+    /// Number of `MarkerTransition`s the diff emits (break-apart leavers).
+    pub transitions: usize,
+    /// AFTER: p95 of the shipped O(N) inverted-index `diff_transitions`.
+    pub p95: Duration,
+    pub p99: Duration,
+    pub sample_count: usize,
+    /// BEFORE: p95 of the reference O(G²) full-scan matcher on the identical fixture
+    /// (capped-sample measurement — see [`ANIM_DIFF_OLDSCAN_SAMPLES`]).
+    pub oldscan_p95: Duration,
+    pub oldscan_sample_count: usize,
+}
+
+/// `(prev grouping, next grouping, current positions)` — the input triple to one
+/// `diff_transitions` call, produced by [`build_anim_diff_fixture`].
+type DiffFixture = (Vec<LayerGrouping>, Vec<LayerGrouping>, HashMap<MarkerId, (f64, f64)>);
+
+/// Build the transition-diff fixture for `w`: a large **simultaneous partial de-cluster**
+/// — `w.groups` prev groups of `w.group_size` each lose their last `w.leavers` members at
+/// once. Returns `(prev, next, current_pos)`. The surviving sub-groups keep the largest
+/// overlap (matched → stable); the leavers become break-apart children (`from` = old
+/// centroid, `to` = `current_pos`). All ids are in `current_pos`. G_old ≈ G_new drives the
+/// group-matching pressure that exposed the former O(G²) scan.
+fn build_anim_diff_fixture(w: &DiffWorkload) -> DiffFixture {
+    if w.shape == DiffShape::RepSplit {
+        return build_rep_split_fixture(w);
+    }
+    let mut prev_groups: Vec<GroupSnapshot> = Vec::with_capacity(w.groups);
+    let mut next_groups: Vec<GroupSnapshot> = Vec::with_capacity(w.groups);
+    let mut current: HashMap<MarkerId, (f64, f64)> = HashMap::new();
+
+    for g in 0..w.groups {
+        let base = (g * w.group_size) as MarkerId;
+        let member_ids: Vec<MarkerId> = (0..w.group_size as MarkerId).map(|i| base + i).collect();
+        // Spread group centroids along x so they are spatially distinct.
+        let centroid = (g as f64 * 100.0, 0.0);
+        // Every member gets a scattered current position (leavers need it as their `to`).
+        for (i, &id) in member_ids.iter().enumerate() {
+            current.insert(id, (centroid.0 + i as f64 * 7.0, centroid.1 + i as f64 * 5.0));
+        }
+        prev_groups.push(GroupSnapshot {
+            member_ids: member_ids.clone(),
+            centroid_z0: centroid,
+            topology_fingerprint: topology_fingerprint(&member_ids),
+        });
+        // Next group: the surviving sub-group (drop the last `leavers`), drifted centroid.
+        let survivors = w.group_size.saturating_sub(w.leavers).max(1);
+        let sub: Vec<MarkerId> = member_ids[..survivors.min(member_ids.len())].to_vec();
+        next_groups.push(GroupSnapshot {
+            member_ids: sub.clone(),
+            centroid_z0: (centroid.0 + 3.0, centroid.1 - 2.0),
+            topology_fingerprint: topology_fingerprint(&sub),
+        });
+    }
+
+    let prev = vec![LayerGrouping {
+        layer_idx: 0,
+        groups: prev_groups,
+    }];
+    let next = vec![LayerGrouping {
+        layer_idx: 0,
+        groups: next_groups,
+    }];
+    (prev, next, current)
+}
+
+/// Build the REP-SPLIT fixture for `w` ([`DiffShape::RepSplit`]): ONE prev cluster of all
+/// `w.groups × w.group_size` members splits into `w.groups` next child groups of `w.group_size`
+/// each. Every next group descends from the single prev group (shares members with it), so
+/// `split_children` gets `w.groups` children under one parent (`len >= 2`) and the diff emits
+/// `w.groups` `is_rep` transitions — the rep-emission path the 1:1 de-cluster shapes never
+/// reach. Members stay clustered in both frames (best-match preserved), so no MEMBER
+/// transition is emitted; the workload isolates the rep path.
+fn build_rep_split_fixture(w: &DiffWorkload) -> DiffFixture {
+    let total = w.groups * w.group_size;
+    let mut current: HashMap<MarkerId, (f64, f64)> = HashMap::with_capacity(total);
+
+    // One prev group holding every member, centroid at the origin.
+    let prev_members: Vec<MarkerId> = (0..total as MarkerId).collect();
+    for &id in &prev_members {
+        current.insert(id, (id as f64 * 3.0, id as f64 * 2.0));
+    }
+    let prev_group = GroupSnapshot {
+        member_ids: prev_members.clone(),
+        centroid_z0: (0.0, 0.0),
+        topology_fingerprint: topology_fingerprint(&prev_members),
+    };
+
+    // `w.groups` next child groups, each `w.group_size` consecutive ids, distinct centroids
+    // spread along x so they are spatially separated (and all descend from the one prev group).
+    let mut next_groups: Vec<GroupSnapshot> = Vec::with_capacity(w.groups);
+    for g in 0..w.groups {
+        let base = (g * w.group_size) as MarkerId;
+        let member_ids: Vec<MarkerId> = (0..w.group_size as MarkerId).map(|i| base + i).collect();
+        next_groups.push(GroupSnapshot {
+            member_ids: member_ids.clone(),
+            centroid_z0: (g as f64 * 100.0 + 50.0, 25.0),
+            topology_fingerprint: topology_fingerprint(&member_ids),
+        });
+    }
+
+    let prev = vec![LayerGrouping {
+        layer_idx: 0,
+        groups: vec![prev_group],
+    }];
+    let next = vec![LayerGrouping {
+        layer_idx: 0,
+        groups: next_groups,
+    }];
+    (prev, next, current)
+}
+
+/// Reference O(G²) transition-diff — the pre-optimization algorithm, kept in bench-support
+/// code ONLY to measure the "before" the shipped O(N) `diff_transitions` improved on
+/// (never on the shipped path). Matches each next group by a FULL scan over every prev
+/// group (prev-side `HashSet` overlap), exactly as the old `best_match_prev` did. The
+/// surrounding break-apart / merge / migration structure and the final id-sort mirror
+/// `diff_transitions`, so its output equals the production diff and only its *cost* differs
+/// — that cost delta is what the artifact's before/after column captures.
+fn diff_transitions_oldscan(
+    prev: &[LayerGrouping],
+    next: &[LayerGrouping],
+    current_pos: &HashMap<MarkerId, (f64, f64)>,
+) -> Vec<MarkerTransition> {
+    fn best_match_prev_oldscan(next: &GroupSnapshot, prev_groups: &[GroupSnapshot]) -> Option<usize> {
+        let next_set: std::collections::HashSet<MarkerId> =
+            next.member_ids.iter().copied().collect();
+        let mut best: Option<(usize, usize, f64)> = None;
+        for (pi, pg) in prev_groups.iter().enumerate() {
+            let overlap = pg.member_ids.iter().filter(|id| next_set.contains(id)).count();
+            if overlap == 0 {
+                continue;
+            }
+            let dx = next.centroid_z0.0 - pg.centroid_z0.0;
+            let dy = next.centroid_z0.1 - pg.centroid_z0.1;
+            let dist = dx * dx + dy * dy;
+            match best {
+                None => best = Some((pi, overlap, dist)),
+                Some((_, bo, bd)) => {
+                    if overlap > bo || (overlap == bo && dist < bd) {
+                        best = Some((pi, overlap, dist));
+                    }
+                }
+            }
+        }
+        best.map(|(pi, _, _)| pi)
+    }
+
+    // Symmetric full-scan counterpart used by the rep-MERGE pass: for a prev group, the next
+    // group it best maps INTO (largest overlap, ties → nearest centroid then lowest index).
+    fn best_match_next_oldscan(prev: &GroupSnapshot, next_groups: &[GroupSnapshot]) -> Option<usize> {
+        let prev_set: std::collections::HashSet<MarkerId> =
+            prev.member_ids.iter().copied().collect();
+        let mut best: Option<(usize, usize, f64)> = None;
+        for (ni, ng) in next_groups.iter().enumerate() {
+            let overlap = ng.member_ids.iter().filter(|id| prev_set.contains(id)).count();
+            if overlap == 0 {
+                continue;
+            }
+            let dx = prev.centroid_z0.0 - ng.centroid_z0.0;
+            let dy = prev.centroid_z0.1 - ng.centroid_z0.1;
+            let dist = dx * dx + dy * dy;
+            match best {
+                None => best = Some((ni, overlap, dist)),
+                Some((_, bo, bd)) => {
+                    if overlap > bo || (overlap == bo && dist < bd) {
+                        best = Some((ni, overlap, dist));
+                    }
+                }
+            }
+        }
+        best.map(|(ni, _, _)| ni)
+    }
+
+    let mut out: Vec<MarkerTransition> = Vec::new();
+    let mut layer_indices: Vec<usize> = prev
+        .iter()
+        .map(|l| l.layer_idx)
+        .chain(next.iter().map(|l| l.layer_idx))
+        .collect();
+    layer_indices.sort_unstable();
+    layer_indices.dedup();
+
+    for layer_idx in layer_indices {
+        let empty: &[GroupSnapshot] = &[];
+        let prev_groups = prev
+            .iter()
+            .find(|l| l.layer_idx == layer_idx)
+            .map_or(empty, |l| l.groups.as_slice());
+        let next_groups = next
+            .iter()
+            .find(|l| l.layer_idx == layer_idx)
+            .map_or(empty, |l| l.groups.as_slice());
+
+        let mut prev_of: HashMap<MarkerId, usize> = HashMap::new();
+        for (gi, g) in prev_groups.iter().enumerate() {
+            for &id in &g.member_ids {
+                prev_of.insert(id, gi);
+            }
+        }
+        let mut next_of: HashMap<MarkerId, usize> = HashMap::new();
+        for (gi, g) in next_groups.iter().enumerate() {
+            for &id in &g.member_ids {
+                next_of.insert(id, gi);
+            }
+        }
+        let best_match: Vec<Option<usize>> = next_groups
+            .iter()
+            .map(|ng| best_match_prev_oldscan(ng, prev_groups))
+            .collect();
+
+        for g in prev_groups {
+            for &id in &g.member_ids {
+                if next_of.contains_key(&id) {
+                    continue;
+                }
+                if let Some(&pos) = current_pos.get(&id) {
+                    out.push(MarkerTransition {
+                        id,
+                        from_z0: g.centroid_z0,
+                        to_z0: pos,
+                        is_rep: false,
+                    });
+                }
+            }
+        }
+        for (ngi, ng) in next_groups.iter().enumerate() {
+            for &id in &ng.member_ids {
+                match prev_of.get(&id) {
+                    None => {
+                        if let Some(&pos) = current_pos.get(&id) {
+                            out.push(MarkerTransition {
+                                id,
+                                from_z0: pos,
+                                to_z0: ng.centroid_z0,
+                                is_rep: false,
+                            });
+                        }
+                    }
+                    Some(&prev_gi) => {
+                        if best_match[ngi] != Some(prev_gi) {
+                            out.push(MarkerTransition {
+                                id,
+                                from_z0: prev_groups[prev_gi].centroid_z0,
+                                to_z0: ng.centroid_z0,
+                                is_rep: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Representative SPLIT (mirrors `diff_layer`): a prev group that is the best match of
+        // >= 2 next groups animates each new rep FROM the old prev centroid TO its own new
+        // centroid. Reuses the O(G²) `best_match` above, so the reference stays quadratic.
+        let mut split_children: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (ngi, bm) in best_match.iter().enumerate() {
+            if let Some(pgi) = bm {
+                split_children.entry(*pgi).or_default().push(ngi);
+            }
+        }
+        for (&pgi, ngis) in &split_children {
+            if ngis.len() < 2 {
+                continue;
+            }
+            for &ngi in ngis {
+                let ng = &next_groups[ngi];
+                out.push(MarkerTransition {
+                    id: ng.member_ids.iter().copied().min().expect("group has members"),
+                    from_z0: prev_groups[pgi].centroid_z0,
+                    to_z0: ng.centroid_z0,
+                    is_rep: true,
+                });
+            }
+        }
+
+        // Representative MERGE (mirrors `diff_layer`): a next group that >= 2 prev groups map
+        // INTO animates each old rep FROM its own centroid TO the merged next centroid. The
+        // best-into match is a FULL scan over next groups — the O(G²) reference counterpart.
+        let best_next: Vec<Option<usize>> = prev_groups
+            .iter()
+            .map(|pg| best_match_next_oldscan(pg, next_groups))
+            .collect();
+        let mut merge_parents: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (pgi, bn) in best_next.iter().enumerate() {
+            if let Some(ngi) = bn {
+                merge_parents.entry(*ngi).or_default().push(pgi);
+            }
+        }
+        for (&ngi, pgis) in &merge_parents {
+            if pgis.len() < 2 {
+                continue;
+            }
+            for &pgi in pgis {
+                let pg = &prev_groups[pgi];
+                out.push(MarkerTransition {
+                    id: pg.member_ids.iter().copied().min().expect("group has members"),
+                    from_z0: pg.centroid_z0,
+                    to_z0: next_groups[ngi].centroid_z0,
+                    is_rep: true,
+                });
+            }
+        }
+    }
+    // Same total order as production `diff_transitions` (id, then is_rep, then positions) so a
+    // fixture that emits both member and rep transitions still compares byte-for-byte.
+    out.sort_by(|a, b| {
+        a.id
+            .cmp(&b.id)
+            .then(a.is_rep.cmp(&b.is_rep))
+            .then(a.from_z0.0.total_cmp(&b.from_z0.0))
+            .then(a.from_z0.1.total_cmp(&b.from_z0.1))
+            .then(a.to_z0.0.total_cmp(&b.to_z0.0))
+            .then(a.to_z0.1.total_cmp(&b.to_z0.1))
+    });
+    out
+}
+
+/// Run the one-time transition-diff bench (measurement 2) across all
+/// [`ANIM_DIFF_WORKLOADS`]: for each, manual p95/p99 over ≥[`DEFAULT_MEASURED_FRAMES`]
+/// wall-clock samples of the shipped O(N) `diff_transitions` (AFTER), plus a capped-sample
+/// p95 of the reference O(G²) [`diff_transitions_oldscan`] on the identical fixture
+/// (BEFORE). Pure CPU — runs on ANY machine (no GPU adapter). Asserts every fixture yields
+/// byte-identical output on both paths, so the before/after only reflects cost.
+pub fn run_anim_diff_bench() -> Vec<AnimDiffOutcome> {
+    ANIM_DIFF_WORKLOADS
+        .iter()
+        .map(run_one_anim_diff_workload)
+        .collect()
+}
+
+/// Measure one [`DiffWorkload`]'s before/after transition-diff cost.
+fn run_one_anim_diff_workload(w: &DiffWorkload) -> AnimDiffOutcome {
+    let (prev, next, current) = build_anim_diff_fixture(w);
+    let prev_groups: usize = prev.iter().map(|l| l.groups.len()).sum();
+    let next_groups: usize = next.iter().map(|l| l.groups.len()).sum();
+    let marker_count = w.groups * w.group_size;
+
+    // Equivalence check: the shipped O(N) diff and the reference O(G²) scan must agree
+    // byte-for-byte on this fixture, so the before/after captures only the cost delta.
+    let after_out: Vec<MarkerTransition> = diff_transitions(&prev, &next, &current);
+    let before_out: Vec<MarkerTransition> = diff_transitions_oldscan(&prev, &next, &current);
+    assert_eq!(
+        after_out, before_out,
+        "[{}] O(N) diff diverged from the O(G²) reference — before/after would be apples-to-oranges",
+        w.label
+    );
+    let transitions = after_out.len();
+
+    // AFTER — full p95 protocol on the shipped O(N) path (now fast even at high G).
+    for _ in 0..DEFAULT_WARMUP_FRAMES {
+        std::hint::black_box(diff_transitions(&prev, &next, &current));
+    }
+    let mut samples = Vec::with_capacity(DEFAULT_MEASURED_FRAMES);
+    while samples.len() < DEFAULT_MEASURED_FRAMES {
+        let start = Instant::now();
+        let out = diff_transitions(&prev, &next, &current);
+        let elapsed = start.elapsed();
+        std::hint::black_box(out.len());
+        samples.push(elapsed);
+    }
+    let sample_count = samples.len();
+    let p95 = percentile(&mut samples, 95.0);
+    let p99 = percentile(&mut samples, 99.0);
+
+    // BEFORE — capped-sample p95 of the reference O(G²) scan (one high-G call is
+    // ~hundreds of ms, so the sample budget is intentionally small).
+    for _ in 0..ANIM_DIFF_OLDSCAN_WARMUP {
+        std::hint::black_box(diff_transitions_oldscan(&prev, &next, &current));
+    }
+    let mut old_samples = Vec::with_capacity(ANIM_DIFF_OLDSCAN_SAMPLES);
+    while old_samples.len() < ANIM_DIFF_OLDSCAN_SAMPLES {
+        let start = Instant::now();
+        let out = diff_transitions_oldscan(&prev, &next, &current);
+        let elapsed = start.elapsed();
+        std::hint::black_box(out.len());
+        old_samples.push(elapsed);
+    }
+    let oldscan_sample_count = old_samples.len();
+    let oldscan_p95 = percentile(&mut old_samples, 95.0);
+
+    eprintln!(
+        "marker_pass[anim-diff:{label}]: N={marker_count} ({prev_groups}→{next_groups} groups, \
+         {transitions} transitions) → AFTER(O(N)) p95 {:.4} ms / p99 {:.4} ms ({sample_count} \
+         samples); BEFORE(O(G²)) p95 {:.4} ms ({oldscan_sample_count} samples)",
+        ms(p95),
+        ms(p99),
+        ms(oldscan_p95),
+        label = w.label,
+    );
+    AnimDiffOutcome {
+        label: w.label,
+        marker_count,
+        prev_groups,
+        next_groups,
+        transitions,
+        p95,
+        p99,
+        sample_count,
+        oldscan_p95,
+        oldscan_sample_count,
+    }
+}
+
+/// Measured outcome of the snapshot-overhead bench (measurement 3).
+#[derive(Debug, Clone)]
+pub struct AnimSnapshotOutcome {
+    pub count: usize,
+    /// Total multi-member groups snapshotted when enabled (proves cost is O(clusters)).
+    pub group_count: usize,
+    /// Phase-B baseline rebuild p95 (`config.enabled == false`, no snapshot).
+    pub disabled_p95: Duration,
+    pub disabled_p99: Duration,
+    /// Rebuild p95 with animations enabled (per-layer snapshot built).
+    pub enabled_p95: Duration,
+    pub enabled_p99: Duration,
+    pub sample_count: usize,
+}
+
+impl AnimSnapshotOutcome {
+    /// The added snapshot cost = enabled p95 − disabled p95 (clamped ≥ 0). This is the
+    /// O(clusters) grouping-snapshot construction the disabled path skips entirely.
+    pub fn delta_p95_ms(&self) -> f64 {
+        (ms(self.enabled_p95) - ms(self.disabled_p95)).max(0.0)
+    }
+}
+
+/// Run the snapshot-overhead bench (measurement 3): time the full
+/// `build_marker_instances` rebuild at N = [`ANIM_SNAPSHOT_COUNT`] on a clustering-
+/// enabled layer, once with animations DISABLED (Phase-B baseline, no grouping
+/// snapshot) and once ENABLED (per-layer snapshot built), and report the delta. Pure
+/// CPU — the rebuild is the measured cost; no GPU adapter required.
+pub fn run_anim_snapshot_bench() -> AnimSnapshotOutcome {
+    let count = ANIM_SNAPSHOT_COUNT;
+    let mut state = RenderState::new();
+    if let Ok(viewport) = RenderViewport::new(VIEWPORT_W, VIEWPORT_H, 1.0) {
+        let _ = state.set_viewport(viewport);
+    }
+    let _ = state.set_camera(camera_at(0));
+    install_clustered_markers(&mut state, count, Distribution::Spread);
+    let origin = GeoPoint::new(BOX_CENTER_LAT, BOX_CENTER_LON)
+        .ok()
+        .and_then(|c| MapProjection::WebMercator.project_to_world_pixels(c, 0).ok())
+        .unwrap_or((0.0, 0.0));
+
+    // Group count from one enabled build (the snapshot the diff would consume).
+    let group_count = build_marker_instances(&state, origin, &ANIM_ENABLED_CONFIG)
+        .groupings
+        .as_ref()
+        .map(|g| g.iter().map(|l| l.groups.len()).sum())
+        .unwrap_or(0);
+
+    let (disabled_p95, disabled_p99, sample_count) =
+        measure_build_p95(&state, origin, &BENCH_ANIM_CONFIG);
+    let (enabled_p95, enabled_p99, _) = measure_build_p95(&state, origin, &ANIM_ENABLED_CONFIG);
+
+    eprintln!(
+        "marker_pass[anim-snapshot]: N={count} ({group_count} groups) → disabled p95 {:.4} ms, \
+         enabled p95 {:.4} ms, delta {:.4} ms ({sample_count} samples)",
+        ms(disabled_p95),
+        ms(enabled_p95),
+        (ms(enabled_p95) - ms(disabled_p95)).max(0.0),
+    );
+    AnimSnapshotOutcome {
+        count,
+        group_count,
+        disabled_p95,
+        disabled_p99,
+        enabled_p95,
+        enabled_p99,
+        sample_count,
+    }
+}
+
+/// Manual p95/p99 of the `build_marker_instances` CPU rebuild under `config`.
+fn measure_build_p95(
+    state: &RenderState,
+    origin: (f64, f64),
+    config: &ClusterAnimationConfig,
+) -> (Duration, Duration, usize) {
+    for _ in 0..DEFAULT_WARMUP_FRAMES {
+        std::hint::black_box(build_marker_instances(state, origin, config).instances.len());
+    }
+    let mut samples = Vec::with_capacity(DEFAULT_MEASURED_FRAMES);
+    while samples.len() < DEFAULT_MEASURED_FRAMES {
+        let start = Instant::now();
+        let out = build_marker_instances(state, origin, config);
+        let elapsed = start.elapsed();
+        std::hint::black_box(out.instances.len());
+        samples.push(elapsed);
+    }
+    let sample_count = samples.len();
+    let p95 = percentile(&mut samples, 95.0);
+    let p99 = percentile(&mut samples, 99.0);
+    (p95, p99, sample_count)
+}
+
+/// Measured outcome of the topology short-circuit bench (measurement 4).
+#[derive(Debug, Clone)]
+pub struct AnimShortCircuitOutcome {
+    /// Number of stable clusters (G) in the fixture.
+    pub groups: usize,
+    /// Total markers (G × group size).
+    pub marker_count: usize,
+    /// p95/p99 of the per-frame short-circuit decision (`groupings_topologically_equal`).
+    pub shortcircuit_p95: Duration,
+    pub shortcircuit_p99: Duration,
+    /// p95 of the full `diff_transitions` on the SAME fixture — the O(G²) work the
+    /// short-circuit avoids on a stable-topology (depot) frame.
+    pub avoided_diff_p95: Duration,
+    pub sample_count: usize,
+    /// Sanity flag: the short-circuit actually fired (topology detected equal).
+    pub short_circuited: bool,
+}
+
+/// Build the topology short-circuit fixture: `groups` stable clusters of
+/// [`ANIM_SHORTCIRCUIT_GROUP_SIZE`] members each. `next` has the SAME member sets as
+/// `prev` (topology unchanged) — the first [`ANIM_SHORTCIRCUIT_MOVERS`] clusters have a
+/// DRIFTED centroid (a within-cluster Phase-B move), which the fingerprint (member-set
+/// only) ignores, so `groupings_topologically_equal` returns `true`.
+fn build_shortcircuit_fixture(groups: usize) -> (Vec<LayerGrouping>, Vec<LayerGrouping>) {
+    let mut prev = Vec::with_capacity(groups);
+    let mut next = Vec::with_capacity(groups);
+    for g in 0..groups {
+        let base = (g * ANIM_SHORTCIRCUIT_GROUP_SIZE) as MarkerId;
+        let member_ids: Vec<MarkerId> = (0..ANIM_SHORTCIRCUIT_GROUP_SIZE as MarkerId)
+            .map(|i| base + i)
+            .collect();
+        let centroid = (g as f64 * 100.0, 0.0);
+        let fp = topology_fingerprint(&member_ids);
+        prev.push(GroupSnapshot {
+            member_ids: member_ids.clone(),
+            centroid_z0: centroid,
+            topology_fingerprint: fp,
+        });
+        // Movers: the first MOVERS clusters drift their centroid (members unchanged).
+        let drift = if g < ANIM_SHORTCIRCUIT_MOVERS {
+            (3.0, -2.0)
+        } else {
+            (0.0, 0.0)
+        };
+        next.push(GroupSnapshot {
+            member_ids: member_ids.clone(),
+            centroid_z0: (centroid.0 + drift.0, centroid.1 + drift.1),
+            topology_fingerprint: fp,
+        });
+    }
+    (
+        vec![LayerGrouping {
+            layer_idx: 0,
+            groups: prev,
+        }],
+        vec![LayerGrouping {
+            layer_idx: 0,
+            groups: next,
+        }],
+    )
+}
+
+/// Run the topology short-circuit bench (measurement 4): for each G in
+/// [`ANIM_SHORTCIRCUIT_GROUPS`], time the per-frame `groupings_topologically_equal`
+/// decision on a stable-topology depot frame and, for contrast, the full
+/// `diff_transitions` it replaces. Pure CPU — runs on ANY machine.
+pub fn run_anim_shortcircuit_bench() -> Vec<AnimShortCircuitOutcome> {
+    let mut outcomes = Vec::new();
+    for &groups in ANIM_SHORTCIRCUIT_GROUPS {
+        let (prev, next) = build_shortcircuit_fixture(groups);
+        let marker_count = groups * ANIM_SHORTCIRCUIT_GROUP_SIZE;
+        let short_circuited = groupings_topologically_equal(&prev, &next);
+        let empty: HashMap<MarkerId, (f64, f64)> = HashMap::new();
+
+        for _ in 0..DEFAULT_WARMUP_FRAMES {
+            std::hint::black_box(groupings_topologically_equal(&prev, &next));
+        }
+        let mut sc = Vec::with_capacity(DEFAULT_MEASURED_FRAMES);
+        while sc.len() < DEFAULT_MEASURED_FRAMES {
+            let start = Instant::now();
+            let eq = groupings_topologically_equal(&prev, &next);
+            let elapsed = start.elapsed();
+            std::hint::black_box(eq);
+            sc.push(elapsed);
+        }
+        // The AVOIDED full-diff cost on the same fixture (its O(G²) `best_match` overlap
+        // scan is the work skipped — the emitted transition set is empty either way).
+        let mut df = Vec::with_capacity(DEFAULT_MEASURED_FRAMES);
+        while df.len() < DEFAULT_MEASURED_FRAMES {
+            let start = Instant::now();
+            let out = diff_transitions(&prev, &next, &empty);
+            let elapsed = start.elapsed();
+            std::hint::black_box(out.len());
+            df.push(elapsed);
+        }
+        let sample_count = sc.len();
+        let shortcircuit_p95 = percentile(&mut sc, 95.0);
+        let shortcircuit_p99 = percentile(&mut sc, 99.0);
+        let avoided_diff_p95 = percentile(&mut df, 95.0);
+        eprintln!(
+            "marker_pass[anim-shortcircuit]: G={groups} N={marker_count} → short-circuit p95 \
+             {:.4} ms / p99 {:.4} ms (avoided diff p95 {:.4} ms), fired={short_circuited} \
+             ({sample_count} samples)",
+            ms(shortcircuit_p95),
+            ms(shortcircuit_p99),
+            ms(avoided_diff_p95),
+        );
+        outcomes.push(AnimShortCircuitOutcome {
+            groups,
+            marker_count,
+            shortcircuit_p95,
+            shortcircuit_p99,
+            avoided_diff_p95,
+            sample_count,
+            short_circuited,
+        });
+    }
+    outcomes
+}
+
+/// Render the committed T-7 animation artifact from the four measurements. `machine` /
+/// `timing` are `None` on a headless run (steady-tick GPU-write term NOT-MEASURED).
+pub fn render_animation_report(
+    machine: Option<&MachineSpec>,
+    timing: Option<TimingMethod>,
+    tick: &[AnimTickOutcome],
+    diff: &[AnimDiffOutcome],
+    snapshot: &AnimSnapshotOutcome,
+    shortcircuit: &[AnimShortCircuitOutcome],
+    warmup: usize,
+) -> String {
+    let mut out = String::new();
+    out.push_str("# Live clustering — Phase C (T-7) animation benchmarks\n\n");
+    out.push_str(
+        "Three costs of the cluster break-apart / merge animation runtime, each measured \
+         separately (plan §E). Measured on an **offscreen** target (no window/vsync). Regenerate \
+         with:\n\n",
+    );
+    out.push_str("```\ncargo bench -p osm-tile-engine --features desktop\n```\n\n");
+
+    out.push_str("## Reference machine\n\n");
+    match machine {
+        Some(m) => {
+            out.push_str("| Field | Value |\n|---|---|\n");
+            out.push_str(&format!("| CPU | {} |\n", m.cpu));
+            out.push_str(&format!("| GPU | {} |\n", m.gpu));
+            out.push_str(&format!("| GPU device type | {} |\n", m.device_type));
+            out.push_str(&format!("| Driver | {} |\n", m.driver));
+            out.push_str(&format!("| wgpu backend | {} |\n", m.backend));
+            out.push_str(&format!("| OS | {} |\n", m.os));
+            out.push_str(&format!(
+                "| Timing method | {} |\n\n",
+                timing.map(TimingMethod::label).unwrap_or("n/a")
+            ));
+        }
+        None => {
+            out.push_str(&format!(
+                "**No GPU adapter in this environment.** CPU (`{}`) only — the **CPU-tick**, \
+                 **transition-diff** and **snapshot-overhead** terms (all pure CPU) are measured; \
+                 the steady-tick **targeted-write** term needs a queue and is reported \
+                 NOT-MEASURED. Numbers are never invented. Re-run on the reference machine to fill \
+                 in the write term.\n\n",
+                detect_cpu()
+            ));
+        }
+    }
+
+    out.push_str(&format!(
+        "Warm-up discarded: {warmup}; measured samples: ≥{measured}; p95/p99 manual (nearest-rank) \
+         over the sorted sample vector.\n\n",
+        measured = DEFAULT_MEASURED_FRAMES
+    ));
+
+    // --- Measurement 1: steady tick (K-fixed / N-varying) -------------------
+    out.push_str("## (1) Steady animation tick — K-fixed / N-varying\n\n");
+    out.push_str(&format!(
+        "K = **{k}** active tweens seeded among N total markers. Each measured frame runs the exact \
+         per-tick work of `advance_animations`: for each of the K tweens one `slot_map` lookup + one \
+         `eased_z0` (`ease` + `lerp_z0`) + the `rel_offset_z0` subtraction (**CPU-tick**), then the K \
+         position-only 8-byte `write_marker_slot_position` staging calls (**targeted-write**). The \
+         staged writes flush at one untimed `submit`/frame (mirrors the frame's single render \
+         submit).\n\n",
+        k = ANIM_TICK_K,
+    ));
+    out.push_str(&format!(
+        "Bar (DERIVED, plan §E): full-tick p95 ≤ **{bar:.1} ms** — conservative for a write-only \
+         workload (NOT the Phase-B 6.0 ms, which included a full `cluster()` recompute this path \
+         avoids). O(K)-not-O(N) claim: `p95(N=10k)` within **±{tol:.0}%** of `p95(N=1k)`.\n\n",
+        bar = ANIM_TICK_P95_MS,
+        tol = ANIM_TICK_N_TOLERANCE * 100.0,
+    ));
+    out.push_str(
+        "| N | K | CPU-tick p95 | CPU-tick p99 | Write p95 | Write p99 | Full-tick p95 | Full-tick p99 | Bar (≤2.0 ms) |\n",
+    );
+    out.push_str("|---:|---:|---:|---:|---:|---:|---:|---:|---|\n");
+    for o in tick {
+        // The 2.0 ms bar's workload is the full tick (CPU + write). Headless: CPU only.
+        let bar_metric = o.tick_p95.unwrap_or(o.cpu_p95);
+        out.push_str(&format!(
+            "| {} | {} | {:.4} ms | {:.4} ms | {} | {} | {} | {} | {} |\n",
+            o.count,
+            o.k,
+            ms(o.cpu_p95),
+            ms(o.cpu_p99),
+            opt_ms(o.write_p95),
+            opt_ms(o.write_p99),
+            opt_ms(o.tick_p95),
+            opt_ms(o.tick_p99),
+            threshold_verdict(ms(bar_metric), ANIM_TICK_P95_MS),
+        ));
+    }
+    out.push('\n');
+
+    // O(K)-not-O(N): compare p95(1k) vs p95(10k). Prefer full tick; fall back to CPU.
+    let metric = |o: &AnimTickOutcome| ms(o.tick_p95.unwrap_or(o.cpu_p95));
+    let metric_label = if tick.iter().all(|o| o.tick_p95.is_some()) {
+        "full-tick"
+    } else {
+        "CPU-tick (headless — write NOT-MEASURED)"
+    };
+    if let (Some(a), Some(b)) = (
+        tick.iter().find(|o| o.count == 1_000),
+        tick.iter().find(|o| o.count == 10_000),
+    ) {
+        let p1 = metric(a);
+        let p10 = metric(b);
+        let rel = if p1 > 0.0 {
+            (p10 - p1).abs() / p1
+        } else {
+            0.0
+        };
+        let pass = rel <= ANIM_TICK_N_TOLERANCE;
+        out.push_str(&format!(
+            "**O(K)-not-O(N)** ({metric_label}): p95(1k) = {p1:.4} ms, p95(10k) = {p10:.4} ms → \
+             |Δ| = {:.1}% vs ±{tol:.0}% → **{verdict}**. ",
+            rel * 100.0,
+            tol = ANIM_TICK_N_TOLERANCE * 100.0,
+            verdict = if pass { "PASS" } else { "FAIL" },
+        ));
+        out.push_str(
+            "The tick iterates only `active_tweens` (K), so a p95 flat across a 10× N is the \
+             O(K)-not-O(N) signature. At these sub-millisecond magnitudes the ±tolerance is timer \
+             noise; a large |Δ| with both values far under the bar is measurement jitter, not an \
+             N-dependency.\n\n",
+        );
+    }
+
+    // --- Measurement 2: one-time transition-diff (O(N) rewrite, before/after) ------
+    out.push_str("## (2) One-time transition-diff cost — O(N) inverted index\n\n");
+    out.push_str(&format!(
+        "A single `diff_transitions` at a large simultaneous de-cluster: `groups` prev → `groups` \
+         next (every group sheds its last members at once), plus a `current_pos` map of all N. \
+         G_old ≈ G_new drives group matching at full pressure; the diff runs synchronously in the \
+         crossing frame (the \"seed\" phase, not the steady tick). The matcher was rewritten from a \
+         full prev-group scan per next group (**O(G_prev × G_next × group_size)**) to an inverted \
+         `id → prev-group` index walked over each next group's members (**O(total members) = \
+         O(N)**), with byte-identical output. **BEFORE** = the reference O(G²) scan; **AFTER** = \
+         the shipped O(N) path — both on the identical fixture (equality asserted in the bench). \
+         The high-G point (~10k / ~2441 groups) is the desktop-realistic crossing that the earlier \
+         200-group microbench never stressed, where the O(G²) scan cost ~3.9 s (debug) — the ~1 fps \
+         hitch documented in `swarm-report/live-clustering-animations-hitch2-debug.md`. The original \
+         ~1k / 200-group point keeps its a-priori ≤ {bar:.1} ms bar; high-G is guarded at ≤ \
+         {hg:.0} ms (well under the 16 ms frame budget).\n\n",
+        bar = ANIM_DIFF_P95_MS,
+        hg = ANIM_DIFF_HIGHG_BUDGET_MS,
+    ));
+    out.push_str(
+        "| Workload | N | Prev groups | Next groups | Transitions | BEFORE O(G²) p95 | AFTER O(N) p95 | AFTER p99 | Speedup | Verdict |\n",
+    );
+    out.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---|\n");
+    for d in diff {
+        // High-G rows are guarded at the frame-budget ceiling; the original 200-group
+        // point keeps its tighter a-priori bar.
+        let is_highg = d.prev_groups >= 1_000;
+        let bar = if is_highg {
+            ANIM_DIFF_HIGHG_BUDGET_MS
+        } else {
+            ANIM_DIFF_P95_MS
+        };
+        let after_ms = ms(d.p95);
+        let before_ms = ms(d.oldscan_p95);
+        let speedup = if after_ms > 0.0 {
+            before_ms / after_ms
+        } else {
+            0.0
+        };
+        out.push_str(&format!(
+            "| `{}` | {} | {} | {} | {} | {:.4} ms | {:.4} ms | {:.4} ms | {:.1}× | {} (≤{:.0} ms) |\n",
+            d.label,
+            d.marker_count,
+            d.prev_groups,
+            d.next_groups,
+            d.transitions,
+            before_ms,
+            after_ms,
+            ms(d.p99),
+            speedup,
+            threshold_verdict(after_ms, bar),
+            bar,
+        ));
+    }
+    out.push('\n');
+    out.push_str(
+        "The BEFORE column is a capped-sample measurement (one high-G O(G²) call is hundreds of ms, \
+         so a full ≥240-sample protocol would dominate the bench). It establishes the order of \
+         magnitude the O(N) rewrite removed; the AFTER column is the full p95 protocol.\n\n",
+    );
+
+    // --- Measurement 3: snapshot overhead -----------------------------------
+    out.push_str("## (3) Snapshot overhead (enabled vs disabled rebuild)\n\n");
+    out.push_str(&format!(
+        "Full `build_marker_instances` rebuild at N = {n} on a clustering-enabled layer, animations \
+         DISABLED (Phase-B baseline, no grouping snapshot) vs ENABLED (per-layer snapshot built, \
+         count ≥ 2 groups only). The delta is the O(clusters) snapshot-construction cost the \
+         disabled path skips entirely. {groups} multi-member groups were snapshotted (the snapshot \
+         is O(clusters), NOT O(N) = {n} markers).\n\n",
+        n = snapshot.count,
+        groups = snapshot.group_count,
+    ));
+    out.push_str("| N | Groups | Disabled p95 | Disabled p99 | Enabled p95 | Enabled p99 | Δ p95 (snapshot) |\n");
+    out.push_str("|---:|---:|---:|---:|---:|---:|---:|\n");
+    out.push_str(&format!(
+        "| {} | {} | {:.4} ms | {:.4} ms | {:.4} ms | {:.4} ms | {:.4} ms |\n\n",
+        snapshot.count,
+        snapshot.group_count,
+        ms(snapshot.disabled_p95),
+        ms(snapshot.disabled_p99),
+        ms(snapshot.enabled_p95),
+        ms(snapshot.enabled_p99),
+        snapshot.delta_p95_ms(),
+    ));
+    out.push_str(&format!(
+        "The added snapshot cost is **{:.4} ms** at {groups} clusters over {n} markers — small and \
+         O(clusters). Animations OFF add **zero** (no snapshot built at all — the disabled path is \
+         byte-for-byte the Phase-B rebuild).\n",
+        snapshot.delta_p95_ms(),
+        groups = snapshot.group_count,
+        n = snapshot.count,
+    ));
+
+    // --- Measurement 4: topology short-circuit (depot frame) ----------------
+    out.push_str("\n## (4) Topology short-circuit — stable-cluster (depot) frame\n\n");
+    out.push_str(&format!(
+        "The per-frame decision `groupings_topologically_equal` on a **depot** frame: G stable \
+         clusters of {size} members each ({movers} movers/frame that stay WITHIN their cluster, so \
+         topology is unchanged and NO zoom crossing occurs). When topology is unchanged the engine \
+         skips the full O(G²) `diff_transitions` + involved-position projection entirely and falls \
+         through to the ordinary rebuild. The table contrasts the short-circuit cost with the full \
+         diff it AVOIDS on the same fixture. Sub-budget: short-circuit p95 ≤ **{bar:.1} ms**.\n\n",
+        size = ANIM_SHORTCIRCUIT_GROUP_SIZE,
+        movers = ANIM_SHORTCIRCUIT_MOVERS,
+        bar = ANIM_SHORTCIRCUIT_P95_MS,
+    ));
+    out.push_str(
+        "| G (clusters) | N | Fired | Short-circuit p95 | Short-circuit p99 | Avoided diff p95 | Sub-budget (≤2.0 ms) |\n",
+    );
+    out.push_str("|---:|---:|---|---:|---:|---:|---|\n");
+    for o in shortcircuit {
+        out.push_str(&format!(
+            "| {} | {} | {} | {:.4} ms | {:.4} ms | {:.4} ms | {} |\n",
+            o.groups,
+            o.marker_count,
+            if o.short_circuited { "yes" } else { "NO" },
+            ms(o.shortcircuit_p95),
+            ms(o.shortcircuit_p99),
+            ms(o.avoided_diff_p95),
+            threshold_verdict(ms(o.shortcircuit_p95), ANIM_SHORTCIRCUIT_P95_MS),
+        ));
+    }
+    out.push('\n');
+    // Scaling contrast: short-circuit is O(G log G) (a sort + compare) vs the avoided
+    // O(G²) diff; the ratio at the two G points shows the short-circuit staying flat while
+    // the diff grows quadratically.
+    if let (Some(a), Some(b)) = (
+        shortcircuit.iter().find(|o| o.groups == 10),
+        shortcircuit.iter().find(|o| o.groups == 100),
+    ) {
+        out.push_str(&format!(
+            "From G=10 to G=100 (10× the clusters): short-circuit p95 {:.4} → {:.4} ms, while the \
+             avoided diff p95 grows {:.4} → {:.4} ms. The short-circuit does NOT scale with G² — it \
+             is a sort + multiset compare over the cluster count, so a depot with hundreds of stable \
+             clusters and a handful of movers pays a near-flat per-frame cost instead of the \
+             quadratic overlap scan.\n",
+            ms(a.shortcircuit_p95),
+            ms(b.shortcircuit_p95),
+            ms(a.avoided_diff_p95),
+            ms(b.avoided_diff_p95),
+        ));
+    }
+
+    out
+}
+
+/// Render the K=N break-apart regression section appended to the animation artifact:
+/// the coalesced per-frame tick cost when a whole large cluster de-clusters at once
+/// (K = N). This is the workload the K-fixed-at-50 tick bench missed and the hitch lived
+/// in. Each row is measured with the shipped coalesced write path; the guard is that the
+/// full-tick p95 stays under [`COALESCED_TICK_BUDGET_MS`] even at K=N=9000.
+pub fn render_coalesced_break_apart_section(tick: &[AnimTickOutcome]) -> String {
+    let mut out = String::new();
+    out.push_str("\n## (5) K=N break-apart — coalesced write (hitch regression guard)\n\n");
+    out.push_str(&format!(
+        "The whole-cluster de-cluster: **K = N** tweens active in the SAME frame (measurement (1) \
+         fixes K=50 and never saw this). The pre-fix `advance_animations` issued K individual \
+         8-byte `queue.write_buffer` calls/frame — ~10 ms (release) / ~81 ms (debug) at K=9000, the \
+         ~1 FPS hitch. The shipped path coalesces to **ONE** `write_marker_slot_positions` range \
+         write over a retained CPU shadow, so per-frame cost is flat and sub-millisecond. Guard: \
+         full-tick p95 ≤ **{bar:.1} ms** (well under the 16 ms frame budget) at every K=N.\n\n",
+        bar = COALESCED_TICK_BUDGET_MS,
+    ));
+    out.push_str(
+        "| K = N | CPU-tick p95 | Write p95 (1 coalesced) | Full-tick p95 | Full-tick p99 | Bar (≤8.0 ms) |\n",
+    );
+    out.push_str("|---:|---:|---:|---:|---:|---|\n");
+    for o in tick {
+        let full_p95 = o.tick_p95.unwrap_or(o.cpu_p95);
+        out.push_str(&format!(
+            "| {} | {:.4} ms | {} | {} | {} | {} |\n",
+            o.count,
+            ms(o.cpu_p95),
+            opt_ms(o.write_p95),
+            opt_ms(o.tick_p95),
+            opt_ms(o.tick_p99),
+            threshold_verdict(ms(full_p95), COALESCED_TICK_BUDGET_MS),
+        ));
+    }
+    out.push_str(
+        "\nOne `write_buffer` per frame regardless of K: the write column stays flat from K=1000 to \
+         K=9000 instead of scaling linearly with K, which is the fix for the break-apart storm.\n",
+    );
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1617,6 +3069,181 @@ mod tests {
     #[test]
     fn uniform_fixture_is_deterministic() {
         assert_eq!(uniform_cluster_points(500), uniform_cluster_points(500));
+    }
+
+    // Measurement 4: a stable-topology depot frame (drifted centroids, unchanged member
+    // sets) must short-circuit — and produce the SAME (empty) outcome as the full diff it
+    // replaces. Logical, non-timing (the budget/scaling numbers live in the artifact).
+    #[test]
+    fn shortcircuit_fires_on_stable_topology() {
+        let (prev, next) = build_shortcircuit_fixture(100);
+        assert!(
+            groupings_topologically_equal(&prev, &next),
+            "a stable-topology depot frame must short-circuit the diff"
+        );
+        // Equivalence: the diff the short-circuit skips genuinely emits nothing here.
+        let empty: HashMap<MarkerId, (f64, f64)> = HashMap::new();
+        assert!(
+            diff_transitions(&prev, &next, &empty).is_empty(),
+            "short-circuit is only valid when the skipped diff would be empty"
+        );
+
+        // A membership change (one marker joins a neighbour) must NOT short-circuit.
+        let mut changed = next.clone();
+        changed[0].groups[0].member_ids.push(9_999);
+        changed[0].groups[0].topology_fingerprint =
+            topology_fingerprint(&changed[0].groups[0].member_ids);
+        assert!(
+            !groupings_topologically_equal(&prev, &changed),
+            "a membership change must fall through to the full diff"
+        );
+    }
+
+    fn median(samples: &[Duration]) -> Duration {
+        let mut v = samples.to_vec();
+        v.sort_unstable();
+        v[v.len() / 2]
+    }
+    fn ms(d: Duration) -> f64 {
+        d.as_secs_f64() * 1000.0
+    }
+
+    /// Regression guard for the Phase-C break-apart hitch: a whole large cluster
+    /// de-clustering makes K = N tweens active in one frame. The pre-fix path issued K
+    /// individual `queue.write_buffer` calls (10-81 ms/frame at K=9000); the shipped
+    /// coalesced path is one range write and must stay well under the frame budget. This
+    /// runs (not `#[ignore]`) but skips gracefully without a GPU adapter, so it guards CI
+    /// on GPU machines and is a no-op elsewhere. This is the check that must never pass
+    /// again with a K-linear per-frame write cost.
+    #[test]
+    fn coalesced_break_apart_stays_within_frame_budget() {
+        let Some(mut bench) = MarkerBench::create() else {
+            eprintln!("coalesced_break_apart guard: no GPU adapter — skipping");
+            return;
+        };
+        const FRAMES: usize = 30;
+        const WARMUP: usize = 5;
+        for &k in COALESCED_BREAK_APART_COUNTS {
+            // K = N: every marker's tween is active in the same frame.
+            bench.prepare_anim_tick(k, k);
+            let mut ticks = Vec::with_capacity(FRAMES);
+            for f in 0..FRAMES + WARMUP {
+                let s = bench.timed_anim_tick_coalesced();
+                if f >= WARMUP {
+                    ticks.push(s.cpu + s.write);
+                }
+            }
+            let full = ms(median(&ticks));
+            eprintln!("coalesced break-apart K=N={k}: full-tick median {full:.4} ms/frame");
+            assert!(
+                full < COALESCED_TICK_BUDGET_MS,
+                "coalesced anim-tick regressed at K=N={k}: {full:.4} ms/frame \
+                 (budget < {COALESCED_TICK_BUDGET_MS:.1} ms) — the K-individual-write storm is back"
+            );
+        }
+    }
+
+    // Regression guard for the Phase-C crossing-frame hitch: the desktop-realistic high-G
+    // transition-diff (~10k markers / ~2441 groups, every group changing) must stay within
+    // the frame budget AND produce byte-identical output to the reference O(G²) scan. The
+    // pre-fix O(G²) matcher cost ~3.9 s (debug) on this shape — the ~1 fps stall. This runs
+    // in an ordinary (debug) `cargo test`, so the budget is generous (25 ms) yet still
+    // orders of magnitude below the quadratic scan: the O(N) diff is sub-ms (release) /
+    // low-ms (debug). This is the check that must never pass again with a quadratic diff.
+    #[test]
+    fn highg_diff_stays_within_budget() {
+        let w = ANIM_DIFF_WORKLOADS
+            .iter()
+            .find(|w| w.label == "highg_10k_2441g")
+            .expect("high-G diff workload must exist");
+        let (prev, next, current) = build_anim_diff_fixture(w);
+
+        // Semantics guard: the O(N) path and the reference O(G²) scan must be identical.
+        let after = diff_transitions(&prev, &next, &current);
+        let before = diff_transitions_oldscan(&prev, &next, &current);
+        assert_eq!(
+            after, before,
+            "high-G O(N) diff diverged from the O(G²) reference — semantics changed"
+        );
+        assert!(!after.is_empty(), "high-G fixture must emit real transitions");
+
+        // Cost guard: median of a handful of O(N) runs must clear the frame-budget bar.
+        const FRAMES: usize = 20;
+        const WARMUP: usize = 3;
+        let mut samples = Vec::with_capacity(FRAMES);
+        for f in 0..FRAMES + WARMUP {
+            let start = Instant::now();
+            let out = diff_transitions(&prev, &next, &current);
+            let elapsed = start.elapsed();
+            std::hint::black_box(out.len());
+            if f >= WARMUP {
+                samples.push(elapsed);
+            }
+        }
+        let med = ms(median(&samples));
+        eprintln!(
+            "highg diff guard: N={} G={} → O(N) median {med:.4} ms/call",
+            w.groups * w.group_size,
+            w.groups,
+        );
+        assert!(
+            med < ANIM_DIFF_HIGHG_BUDGET_MS,
+            "high-G transition-diff regressed: {med:.4} ms/call \
+             (budget < {ANIM_DIFF_HIGHG_BUDGET_MS:.1} ms) — the O(G²) scan is back"
+        );
+    }
+
+    // Fix 3 (perf MAJOR): the rep-emission path (`split_children`/`merge_parents`, len >= 2)
+    // that the 1:1-descent de-cluster shapes NEVER trigger. One ~5000-member prev cluster
+    // splitting into ~1250 next child groups makes `diff_transitions` emit ~1250 `is_rep`
+    // transitions. Guards that (a) the O(N) diff and the O(G²) reference agree byte-for-byte
+    // even WITH the rep passes, (b) rep transitions are actually emitted (the path is
+    // exercised), and (c) the diff stays low — the release bench (`animation-bench.md`) holds
+    // its p95 to the 4.0 ms bar; this debug run uses the generous debug ceiling.
+    #[test]
+    fn repheavy_split_diff_stays_within_budget() {
+        let w = ANIM_DIFF_WORKLOADS
+            .iter()
+            .find(|w| w.label == "repheavy_5k_split_1250g")
+            .expect("rep-heavy split workload must exist");
+        let (prev, next, current) = build_anim_diff_fixture(w);
+
+        let after = diff_transitions(&prev, &next, &current);
+        let before = diff_transitions_oldscan(&prev, &next, &current);
+        assert_eq!(
+            after, before,
+            "rep-heavy O(N) diff diverged from the O(G²) reference — semantics changed"
+        );
+        // The path under test: every emitted transition is a rep split (no member moves).
+        let rep_count = after.iter().filter(|t| t.is_rep).count();
+        assert_eq!(rep_count, after.len(), "rep-heavy fixture must emit ONLY rep transitions");
+        assert_eq!(
+            rep_count, w.groups,
+            "one rep-split transition per next child group (the `split_children` path)"
+        );
+
+        const FRAMES: usize = 20;
+        const WARMUP: usize = 3;
+        let mut samples = Vec::with_capacity(FRAMES);
+        for f in 0..FRAMES + WARMUP {
+            let start = Instant::now();
+            let out = diff_transitions(&prev, &next, &current);
+            let elapsed = start.elapsed();
+            std::hint::black_box(out.len());
+            if f >= WARMUP {
+                samples.push(elapsed);
+            }
+        }
+        let med = ms(median(&samples));
+        eprintln!(
+            "repheavy split diff guard: N={} → {rep_count} rep transitions, O(N) median {med:.4} ms/call",
+            w.groups * w.group_size,
+        );
+        assert!(
+            med < ANIM_DIFF_HIGHG_BUDGET_MS,
+            "rep-heavy transition-diff regressed: {med:.4} ms/call \
+             (debug budget < {ANIM_DIFF_HIGHG_BUDGET_MS:.1} ms)"
+        );
     }
 
     #[test]

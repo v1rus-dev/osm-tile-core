@@ -16,9 +16,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use osm_core::meters_per_pixel;
 use osm_renderer::{
-    ClusterOptions, ClusterParams, ClusterPoint, ClusterRadius, ClusterStyle, DefaultPointStyle,
-    MapLayer, MapProjection, Marker, MarkerIcon, MarkerId, MarkerLayer, MarkerShape, MarkerStore,
-    RenderState, RgbaColor, StackingEntry, TileId, cluster, stacking_cmp,
+    ClusterAnimationConfig, ClusterOptions, ClusterParams, ClusterPoint, ClusterRadius,
+    ClusterStyle, DefaultPointStyle, GroupSnapshot, LayerGrouping, MapLayer, MapProjection, Marker,
+    MarkerIcon, MarkerId, MarkerLayer, MarkerShape, MarkerStore, RenderState, RgbaColor,
+    StackingEntry, TileId, cluster, cluster_centroid, stacking_cmp, topology_fingerprint,
 };
 
 /// Reinterpret a slice of plain `Copy`, `#[repr(C)]` data as raw bytes for
@@ -123,6 +124,35 @@ pub(crate) struct MarkerInstance {
 /// Byte size of one [`MarkerInstance`] — the instance-buffer stride.
 pub(crate) const MARKER_INSTANCE_SIZE: usize = 96;
 const _: () = assert!(std::mem::size_of::<MarkerInstance>() == MARKER_INSTANCE_SIZE);
+
+/// Identity that owns one final buffer slot (a post-AC-29-sort instance index).
+///
+/// The engine builds its tweenable `HashMap<MarkerId, u32>` slot map from
+/// [`SlotOwner::Marker`] entries only, so synthetic cluster representatives are
+/// excluded **by construction** (arch n-1): a member's real id never resolves to a
+/// rep's slot, and a rep's slot is never a per-frame tween target while the group is
+/// collapsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotOwner {
+    /// A real store marker (a singleton or non-clustered marker), keyed by its id.
+    Marker(MarkerId),
+    /// A synthetic cluster representative, keyed by its members' `min` id.
+    Rep(MarkerId),
+}
+
+/// Return value of [`build_marker_instances`]: the AC-29-ordered instance buffer, the
+/// per-slot owner tags (SAME order, index-aligned with `instances`), and — only when
+/// cluster animations are enabled — the per-layer multi-member grouping snapshot the
+/// transition-diff consumes.
+///
+/// `groupings` is `Some(..)` iff the passed [`ClusterAnimationConfig::enabled`] is
+/// `true`; on the disabled (common) path it is `None` and no snapshot is built, so
+/// the rebuild stays exactly its pre-Phase-C cost.
+pub(crate) struct MarkerBuildOutput {
+    pub instances: Vec<MarkerInstance>,
+    pub slots: Vec<SlotOwner>,
+    pub groupings: Option<Vec<LayerGrouping>>,
+}
 
 /// Per-instance vertex attributes (`step_mode Instance`), locations `1..=12`
 /// (location `0` is the unit-quad corner). Tightly-packed offsets match the
@@ -331,7 +361,8 @@ fn instance_from_z0(
 pub(crate) fn build_marker_instances(
     state: &RenderState,
     origin_z0: (f64, f64),
-) -> Vec<MarkerInstance> {
+    anim_config: &ClusterAnimationConfig,
+) -> MarkerBuildOutput {
     const DEFAULT_LAYER_Z: i32 = 0;
     const DEFAULT_LAYER_OPACITY: f32 = 1.0;
 
@@ -355,10 +386,18 @@ pub(crate) fn build_marker_instances(
         .collect();
 
     // Each renderable — a real marker OR a cluster representative — is carried as a
-    // `(StackingEntry, MarkerInstance)` pair so the AC-29 sort can reorder by the
-    // stacking key WITHOUT a post-sort `store.get(id)`: a cluster rep is not a store
-    // `Marker`, so a store-keyed re-lookup would silently drop it.
-    let mut pairs: Vec<(StackingEntry, MarkerInstance)> = Vec::with_capacity(state.markers().len());
+    // `(StackingEntry, MarkerInstance, SlotOwner)` triple so the AC-29 sort can
+    // reorder by the stacking key WITHOUT a post-sort `store.get(id)` (a cluster rep
+    // is not a store `Marker`, so a store-keyed re-lookup would silently drop it),
+    // and so the final buffer index → owner mapping survives the sort.
+    let mut pairs: Vec<(StackingEntry, MarkerInstance, SlotOwner)> =
+        Vec::with_capacity(state.markers().len());
+
+    // Per-layer multi-member grouping snapshot, built ONLY when cluster animations
+    // are enabled (arch n-2 / perf MAJOR): on the disabled path this stays `None` and
+    // no snapshot work happens, so the rebuild keeps its pre-Phase-C cost.
+    let mut groupings: Option<Vec<LayerGrouping>> =
+        if anim_config.enabled { Some(Vec::new()) } else { None };
 
     if marker_layers.is_empty() {
         // No marker layers ⇒ implicit default layer (never clusters — no config).
@@ -370,7 +409,7 @@ pub(crate) fn build_marker_instances(
                     DEFAULT_LAYER_OPACITY,
                     store.is_selected(marker.id),
                 );
-                pairs.push((entry, instance));
+                pairs.push((entry, instance, SlotOwner::Marker(marker.id)));
             }
         }
     } else {
@@ -390,7 +429,7 @@ pub(crate) fn build_marker_instances(
             }
         }
 
-        for (layer, markers) in marker_layers.iter().zip(claimed) {
+        for (layer_idx, (layer, markers)) in marker_layers.iter().zip(claimed).enumerate() {
             if markers.is_empty() {
                 continue;
             }
@@ -404,6 +443,9 @@ pub(crate) fn build_marker_instances(
                 let opts = layer
                     .cluster
                     .expect("clusters_at true implies cluster.is_some()");
+                // Collect this layer's `count >= 2` snapshots only when animations are
+                // enabled; the empty `Vec` never allocates until pushed into.
+                let mut layer_groups: Vec<GroupSnapshot> = Vec::new();
                 push_clustered_layer(
                     &markers,
                     &layer.cluster_style,
@@ -415,7 +457,17 @@ pub(crate) fn build_marker_instances(
                     origin_z0,
                     store,
                     &mut pairs,
+                    groupings.is_some(),
+                    &mut layer_groups,
                 );
+                if let Some(groupings) = groupings.as_mut()
+                    && !layer_groups.is_empty()
+                {
+                    groupings.push(LayerGrouping {
+                        layer_idx,
+                        groups: layer_groups,
+                    });
+                }
             } else {
                 // `cluster: None`, or snapped zoom past `max_zoom`: every marker
                 // renders individually (the unchanged per-marker path).
@@ -427,7 +479,7 @@ pub(crate) fn build_marker_instances(
                             opacity,
                             store.is_selected(marker.id),
                         );
-                        pairs.push((entry, instance));
+                        pairs.push((entry, instance, SlotOwner::Marker(marker.id)));
                     }
                 }
             }
@@ -439,7 +491,17 @@ pub(crate) fn build_marker_instances(
     // The stacking key's final tiebreak is a unique marker/stacking id, so a stable
     // sort adds nothing over an unstable one.
     pairs.sort_unstable_by(|a, b| stacking_cmp(&a.0, &b.0));
-    pairs.into_iter().map(|(_, instance)| instance).collect()
+    let mut instances = Vec::with_capacity(pairs.len());
+    let mut slots = Vec::with_capacity(pairs.len());
+    for (_, instance, owner) in pairs {
+        instances.push(instance);
+        slots.push(owner);
+    }
+    MarkerBuildOutput {
+        instances,
+        slots,
+        groupings,
+    }
 }
 
 /// Resolve a [`ClusterRadius`] to a world-pixel radius at the snapped zoom for the
@@ -500,7 +562,11 @@ fn push_clustered_layer(
     focal_lat: f64,
     origin_z0: (f64, f64),
     store: &MarkerStore,
-    pairs: &mut Vec<(StackingEntry, MarkerInstance)>,
+    pairs: &mut Vec<(StackingEntry, MarkerInstance, SlotOwner)>,
+    // When `true`, push a `GroupSnapshot` per `count >= 2` group into `snapshots`
+    // (cluster-animation path). When `false`, `snapshots` is left untouched.
+    capture_snapshot: bool,
+    snapshots: &mut Vec<GroupSnapshot>,
 ) {
     // world(p, z) = world(p, 0) · 2^z, so scale the z0 projection by the integer
     // factor (snapped_zoom ≤ MAX_ZOOM = 30 ⇒ fits an f64 exactly).
@@ -549,31 +615,43 @@ fn push_clustered_layer(
             let (z0_x, z0_y, marker) = by_id[&group.member_ids[0]];
             let instance = instance_from_z0(marker, (z0_x, z0_y), opacity, origin_z0);
             let entry = StackingEntry::new(marker, z_index, opacity, store.is_selected(marker.id));
-            pairs.push((entry, instance));
+            pairs.push((entry, instance, SlotOwner::Marker(marker.id)));
             continue;
         }
 
         // Cluster representative (≥ 2 members). Centroid = mean of member z0 world
         // positions; stacking `lat` = mean of member `Marker.lat` computed
         // INDEPENDENTLY — reusing the world-Y mean would invert north/south in
-        // `stacking_cmp` (higher lat → smaller screen-Y). Plan §3.
+        // `stacking_cmp` (higher lat → smaller screen-Y). Both come from the SHARED
+        // `cluster_centroid` helper so the settle-rep and the animation's
+        // `to`-centroid can never diverge (arch M-3). Plan §3.
         let count = group.member_ids.len();
-        let n = count as f64;
-        let (mut sum_x, mut sum_y, mut sum_lat) = (0.0_f64, 0.0_f64, 0.0_f64);
-        for &id in &group.member_ids {
+        // Stream `(world_z0, lat)` straight from `by_id` into the shared centroid helper
+        // — no intermediate `Vec<(MarkerId, ..)>` collected per rep per rebuild (the
+        // helper takes an `IntoIterator`). The two-pass-safe mean is unchanged.
+        let (centroid_z0, lat) = cluster_centroid(group.member_ids.iter().map(|&id| {
             let (z0_x, z0_y, marker) = by_id[&id];
-            sum_x += z0_x;
-            sum_y += z0_y;
-            sum_lat += marker.lat;
-        }
-        let centroid_z0 = (sum_x / n, sum_y / n);
-        let lat = sum_lat / n;
+            ((z0_x, z0_y), marker.lat)
+        }));
         let min_id = group
             .member_ids
             .iter()
             .copied()
             .min()
             .expect("group has ≥ 2 members");
+
+        // Capture the grouping snapshot for the transition-diff — only multi-member
+        // groups, and only when animations are enabled (gated by the caller).
+        if capture_snapshot {
+            snapshots.push(GroupSnapshot {
+                member_ids: group.member_ids.clone(),
+                centroid_z0,
+                // Order-independent topology hash — cheap (a per-id integer mix over the
+                // members we already have), lets the engine short-circuit the diff when a
+                // cluster's membership is unchanged frame-to-frame.
+                topology_fingerprint: topology_fingerprint(&group.member_ids),
+            });
+        }
 
         // Appearance from `cluster_style.point` — the same DefaultPointStyle→instance
         // field mapping `marker_to_instance` uses for a Default-point marker — but
@@ -608,7 +686,7 @@ fn push_clustered_layer(
             lat,
             id: min_id,
         };
-        pairs.push((entry, instance));
+        pairs.push((entry, instance, SlotOwner::Rep(min_id)));
     }
 }
 
@@ -661,6 +739,12 @@ pub(crate) struct MarkerPipeline {
     instance_buffer: wgpu::Buffer,
     instance_capacity_bytes: u64,
     instance_count: u32,
+    // CPU-side mirror of the exact instance bytes last uploaded to `instance_buffer`,
+    // index-aligned with the GPU buffer and the worker's slot map. Retained so per-tick
+    // cluster-animation position writes can be coalesced into ONE `queue.write_buffer`
+    // (see `write_marker_slot_positions`) instead of one call per tween. Refreshed on
+    // every `upload_instances`, so a rebuild/settle re-syncs it. Memory ≈ N × 96 B.
+    instance_shadow: Vec<MarkerInstance>,
 }
 
 impl MarkerPipeline {
@@ -774,6 +858,7 @@ impl MarkerPipeline {
             instance_buffer,
             instance_capacity_bytes,
             instance_count: 0,
+            instance_shadow: Vec::new(),
         }
     }
 
@@ -794,6 +879,11 @@ impl MarkerPipeline {
         instances: &[MarkerInstance],
     ) {
         self.instance_count = instances.len() as u32;
+        // Refresh the CPU shadow with the exact bytes being uploaded (clear+extend reuses
+        // the allocation across rebuilds). Kept index-aligned with the GPU buffer so a
+        // later coalesced tween write patches the right slots over correct base bytes.
+        self.instance_shadow.clear();
+        self.instance_shadow.extend_from_slice(instances);
         if instances.is_empty() {
             return;
         }
@@ -810,6 +900,81 @@ impl MarkerPipeline {
             self.instance_capacity_bytes = capacity;
         }
         queue.write_buffer(&self.instance_buffer, 0, bytes);
+    }
+
+    /// Targeted **8-byte, position-only** write to one instance slot: overwrite just
+    /// the `rel_offset_z0` field (offset 0 of the 96-byte record) at buffer index
+    /// `slot`, leaving the rest of the instance (size / color / stroke / alpha /
+    /// style) exactly as the seed rebuild established it.
+    ///
+    /// The runtime tween loop now coalesces its per-tick writes via
+    /// [`write_marker_slot_positions`](Self::write_marker_slot_positions); this
+    /// single-slot form is retained only as the bench's "individual write" baseline for
+    /// the before/after hitch evidence, hence the `desktop` gate (where the bench lives).
+    ///
+    /// The caller guarantees `slot < instance_count` and that the buffer layout and the
+    /// floating origin `R` are unchanged since the seed rebuild (a rebase / rebuild
+    /// re-derives the slot map first).
+    #[cfg(feature = "desktop")]
+    pub(crate) fn write_marker_slot_position(
+        &self,
+        queue: &wgpu::Queue,
+        slot: u32,
+        rel_offset_z0: [f32; 2],
+    ) {
+        queue.write_buffer(
+            &self.instance_buffer,
+            slot as u64 * MARKER_INSTANCE_SIZE as u64,
+            as_bytes(&rel_offset_z0[..]),
+        );
+    }
+
+    /// Coalesced position-only write for a **batch** of tween slots: patch each
+    /// `(slot, rel_offset_z0)` into the retained CPU shadow, then issue **ONE**
+    /// `queue.write_buffer` covering the contiguous `min..=max` touched-slot range —
+    /// regardless of how many slots (K) are updated, even when they are scattered.
+    ///
+    /// This replaces the per-slot [`write_marker_slot_position`] storm in the cluster
+    /// break-apart / merge tween loop: a K≈N de-cluster went from K individual 8-byte
+    /// `write_buffer` calls per frame (linear per-call staging-belt overhead, ~81 ms at
+    /// K=9000 debug) down to a single range write (~1 ms). Only the `rel_offset_z0`
+    /// column of each patched slot changes; every other field stays exactly as the seed
+    /// rebuild left it, because the shadow holds the full last-uploaded instance bytes.
+    ///
+    /// The caller guarantees each `slot < instance_count` (they come from the current
+    /// rebuild's slot map) and that the buffer layout + floating origin `R` are unchanged
+    /// since the seed rebuild.
+    pub(crate) fn write_marker_slot_positions(
+        &mut self,
+        queue: &wgpu::Queue,
+        updates: &[(u32, [f32; 2])],
+    ) {
+        if updates.is_empty() {
+            return;
+        }
+        let mut min = u32::MAX;
+        let mut max = 0u32;
+        for &(slot, rel_offset_z0) in updates {
+            // Pins the "slot valid while the buffer is stable" contract the doc above
+            // states: a resolved slot must index inside the last-uploaded shadow. Zero
+            // cost in release; catches a stale/out-of-range slot in debug before it
+            // silently writes past the shadow.
+            debug_assert!(
+                (slot as usize) < self.instance_shadow.len(),
+                "marker slot {slot} out of shadow bounds (len {})",
+                self.instance_shadow.len()
+            );
+            self.instance_shadow[slot as usize].rel_offset_z0 = rel_offset_z0;
+            min = min.min(slot);
+            max = max.max(slot);
+        }
+        let min = min as usize;
+        let max = max as usize;
+        queue.write_buffer(
+            &self.instance_buffer,
+            (min * MARKER_INSTANCE_SIZE) as u64,
+            as_bytes(&self.instance_shadow[min..=max]),
+        );
     }
 
     /// Write the per-frame camera uniform (called every frame; no rebuild).
@@ -1076,6 +1241,14 @@ mod tests {
         ClusterSizeBucket, IconId, LayerId, MapCamera, MarkerFilter, MarkerIcon, MarkerOptions,
     };
 
+    /// Test shim: run the full rebuild and take just the ordered instance list, so
+    /// the existing instance-focused assertions stay unchanged after
+    /// `build_marker_instances` grew a `MarkerBuildOutput` return. Uses the default
+    /// (animations-enabled) config; the instance/order output is identical either way.
+    fn build_instances_for_test(state: &RenderState, origin: (f64, f64)) -> Vec<MarkerInstance> {
+        build_marker_instances(state, origin, &ClusterAnimationConfig::default()).instances
+    }
+
     fn marker_with(id: u64, icon: MarkerIcon) -> Marker {
         Marker::new(
             id,
@@ -1114,7 +1287,7 @@ mod tests {
                 .upsert(marker_with(id, MarkerIcon::default()));
         }
         // Origin (0,0) → `rel_offset_z0` equals the absolute z0 world position.
-        let instances = build_marker_instances(&state, (0.0, 0.0));
+        let instances = build_instances_for_test(&state, (0.0, 0.0));
 
         // M markers -> M instances.
         assert_eq!(instances.len(), 5);
@@ -1133,7 +1306,7 @@ mod tests {
         state
             .markers_mut()
             .upsert(marker_with(1, MarkerIcon::Icon(IconId(42))));
-        let instances = build_marker_instances(&state, (0.0, 0.0));
+        let instances = build_instances_for_test(&state, (0.0, 0.0));
 
         assert_eq!(instances.len(), 1);
         let default = DefaultPointStyle::default();
@@ -1146,7 +1319,7 @@ mod tests {
     #[test]
     fn empty_store_builds_no_instances() {
         let state = RenderState::new();
-        assert!(build_marker_instances(&state, (0.0, 0.0)).is_empty());
+        assert!(build_instances_for_test(&state, (0.0, 0.0)).is_empty());
     }
 
     // --- T-10: markers × layers resolution (first-match-wins, AC-5/27) -------
@@ -1193,7 +1366,7 @@ mod tests {
         add_marker_layer(&mut state, "high", 10, 0.75, MarkerFilter::All);
         state.markers_mut().upsert(styled_marker(1, "cafe", 16.0));
 
-        let instances = build_marker_instances(&state, (0.0, 0.0));
+        let instances = build_instances_for_test(&state, (0.0, 0.0));
         // First-match-wins: exactly one instance (AC-2 single draw), under "low".
         assert_eq!(instances.len(), 1);
         assert_eq!(
@@ -1223,7 +1396,7 @@ mod tests {
         state.markers_mut().upsert(styled_marker(1, "hotel", 16.0));
 
         assert!(
-            build_marker_instances(&state, (0.0, 0.0)).is_empty(),
+            build_instances_for_test(&state, (0.0, 0.0)).is_empty(),
             "a marker accepted by no visible/matching layer is not drawn"
         );
     }
@@ -1249,7 +1422,7 @@ mod tests {
         state.markers_mut().upsert(styled_marker(1, "high", 20.0));
         state.markers_mut().upsert(styled_marker(2, "low", 10.0));
 
-        let instances = build_marker_instances(&state, (0.0, 0.0));
+        let instances = build_instances_for_test(&state, (0.0, 0.0));
         assert_eq!(instances.len(), 2);
         // Draw order = ascending layer z_index: bottom (z 0) first, top (z 10) last
         // so the higher-z layer paints on top (AC-27).
@@ -1263,7 +1436,7 @@ mod tests {
         add_marker_layer(&mut state, "pins", 0, 0.4, MarkerFilter::All);
         state.markers_mut().upsert(styled_marker(1, "cafe", 16.0));
 
-        let instances = build_marker_instances(&state, (0.0, 0.0));
+        let instances = build_instances_for_test(&state, (0.0, 0.0));
         assert_eq!(instances.len(), 1);
         assert_eq!(instances[0].alpha, 0.4);
     }
@@ -1274,7 +1447,7 @@ mod tests {
         state.markers_mut().upsert(styled_marker(1, "cafe", 16.0));
         state.markers_mut().upsert(styled_marker(2, "hotel", 16.0));
 
-        let instances = build_marker_instances(&state, (0.0, 0.0));
+        let instances = build_instances_for_test(&state, (0.0, 0.0));
         // Every marker drawn under the implicit default layer, fully opaque.
         assert_eq!(instances.len(), 2);
         assert!(instances.iter().all(|instance| instance.alpha == 1.0));
@@ -1298,7 +1471,7 @@ mod tests {
             .set_camera(MapCamera::new(0.0, 0.0, 5.0).unwrap())
             .unwrap();
         assert!(
-            build_marker_instances(&state, (0.0, 0.0)).is_empty(),
+            build_instances_for_test(&state, (0.0, 0.0)).is_empty(),
             "a layer out of its zoom range contributes nothing"
         );
 
@@ -1306,7 +1479,7 @@ mod tests {
         state
             .set_camera(MapCamera::new(0.0, 0.0, 15.0).unwrap())
             .unwrap();
-        assert_eq!(build_marker_instances(&state, (0.0, 0.0)).len(), 1);
+        assert_eq!(build_instances_for_test(&state, (0.0, 0.0)).len(), 1);
     }
 
     // --- T-6: GPU cluster collapse (pure builder, no GPU adapter needed) ------
@@ -1447,7 +1620,7 @@ mod tests {
                 .markers_mut()
                 .upsert(marker_at(id, 10.0, 20.0 + (id as f64) * 0.0001));
         }
-        let three = build_marker_instances(&state, (0.0, 0.0));
+        let three = build_instances_for_test(&state, (0.0, 0.0));
         assert_eq!(three.len(), 1);
         assert_eq!(three[0].size_px, 30.0, "count 3 → min_count=2 tier");
 
@@ -1457,13 +1630,13 @@ mod tests {
                 .markers_mut()
                 .upsert(marker_at(id, 10.0, 20.0 + (id as f64) * 0.0001));
         }
-        let five = build_marker_instances(&state, (0.0, 0.0));
+        let five = build_instances_for_test(&state, (0.0, 0.0));
         assert_eq!(five.len(), 1);
         assert_eq!(five[0].size_px, 60.0, "count 5 crosses into the min_count=5 tier");
 
         // Remove one (count 4) → back below the threshold → smaller tier again.
         state.markers_mut().remove(5);
-        let four = build_marker_instances(&state, (0.0, 0.0));
+        let four = build_instances_for_test(&state, (0.0, 0.0));
         assert_eq!(four.len(), 1);
         assert_eq!(
             four[0].size_px, 30.0,
@@ -1497,7 +1670,7 @@ mod tests {
             state.markers_mut().upsert(marker_at(3, 10.0, 21.0));
             state.markers_mut().upsert(marker_at(4, 10.0, 21.0005));
             state.markers_mut().upsert(marker_at(5, 10.0, 25.0));
-            build_marker_instances(&state, (0.0, 0.0))
+            build_instances_for_test(&state, (0.0, 0.0))
         };
 
         let at_z = build_at(6.0);
@@ -1529,7 +1702,7 @@ mod tests {
         }
         state.markers_mut().upsert(marker_at(6, 10.0, 150.0));
 
-        let instances = build_marker_instances(&state, (0.0, 0.0));
+        let instances = build_instances_for_test(&state, (0.0, 0.0));
         // One cluster rep + one leftover individual — the cluster is NOT dropped.
         assert_eq!(instances.len(), 2);
         assert_eq!(
@@ -1554,7 +1727,7 @@ mod tests {
                 .upsert(marker_at(id, 10.0, 20.0 + (id as f64) * 0.0001));
         }
 
-        let instances = build_marker_instances(&state, (0.0, 0.0));
+        let instances = build_instances_for_test(&state, (0.0, 0.0));
         // No clustering → N instances, none using the cluster style size.
         assert_eq!(instances.len(), 5);
         assert!(instances.iter().all(|i| i.size_px == 16.0));
@@ -1577,7 +1750,7 @@ mod tests {
         state
             .set_camera(MapCamera::new(0.0, 0.0, 10.0).unwrap())
             .unwrap();
-        let above = build_marker_instances(&state, (0.0, 0.0));
+        let above = build_instances_for_test(&state, (0.0, 0.0));
         assert_eq!(above.len(), 2, "no clustering past opts.max_zoom");
         assert!(above.iter().all(|i| i.size_px == 16.0));
 
@@ -1587,7 +1760,7 @@ mod tests {
             ..ClusterOptions::default()
         };
         add_cluster_layer(&mut state, "c", Some(opts_hi), cluster_style_sized(40.0));
-        let within = build_marker_instances(&state, (0.0, 0.0));
+        let within = build_instances_for_test(&state, (0.0, 0.0));
         assert_eq!(within.len(), 1, "clustering active at/below max_zoom");
         assert_eq!(within[0].size_px, 40.0);
     }
@@ -1616,7 +1789,7 @@ mod tests {
             .upsert(cluster_marker(5, 10.0, 20.0, false, false)); // !clusterable
         state.markers_mut().select(4);
 
-        let instances = build_marker_instances(&state, (0.0, 0.0));
+        let instances = build_instances_for_test(&state, (0.0, 0.0));
         // 1 cluster (ids 1,2) + 3 excluded individuals = 4 instances.
         assert_eq!(instances.len(), 4);
         assert_eq!(
@@ -1661,7 +1834,7 @@ mod tests {
                 .upsert(marker_at(id, 10.0, 100.0 + (id as f64) * 0.0001));
         }
 
-        let instances = build_marker_instances(&state, (0.0, 0.0));
+        let instances = build_instances_for_test(&state, (0.0, 0.0));
         assert_eq!(instances.len(), 2, "two separate clusters");
         assert!(
             instances.iter().any(|i| i.size_px == 30.0),
@@ -1698,7 +1871,7 @@ mod tests {
             state.markers_mut().upsert(marker);
         }
 
-        let instances = build_marker_instances(&state, (0.0, 0.0));
+        let instances = build_instances_for_test(&state, (0.0, 0.0));
         assert_eq!(instances.len(), 1);
         assert_eq!(instances[0].min_zoom, 0.0);
         assert_eq!(instances[0].max_zoom, TileId::MAX_ZOOM as f32);
@@ -1722,7 +1895,7 @@ mod tests {
         state.markers_mut().upsert(marker_at(2, 20.0, 150.0));
         state.markers_mut().upsert(marker_at(3, 20.0, 150.0001));
 
-        let instances = build_marker_instances(&state, (0.0, 0.0));
+        let instances = build_instances_for_test(&state, (0.0, 0.0));
         assert_eq!(instances.len(), 2);
         assert_eq!(
             instances[0].size_px, 16.0,
@@ -1825,5 +1998,131 @@ mod tests {
             queue.submit(Some(encoder.finish()));
             let _ = device.poll(wgpu::PollType::wait_indefinitely());
         }
+    }
+
+    // --- Phase C foundation: slot-map + grouping snapshot (T-1 / T-2) -------
+
+    // PC-4: the tween's targeted 8-byte position write stores `world_z0 - R` as
+    // f32 — byte-identical to what a full rebuild's `instance_from_z0` puts in the
+    // position field. CPU-level, no GPU readback.
+    #[test]
+    fn targeted_slot_write_is_byte_identical_to_full_rebuild() {
+        let origin = (5.0, 3.0);
+        let mut state = RenderState::new();
+        state
+            .set_camera(MapCamera::new(40.0, 10.0, 4.0).unwrap())
+            .unwrap();
+        // Same marker built twice: one goes into the store, one is kept for the
+        // independent projection (Marker need not be Clone).
+        let probe = marker_at(1, 41.0, 11.0);
+        state.markers_mut().upsert(marker_at(1, 41.0, 11.0));
+
+        let full = build_instances_for_test(&state, origin);
+        assert_eq!(full.len(), 1);
+
+        // The bytes a targeted position write would emit == the seed instance's
+        // position field (`instance_from_z0` is what both the rebuild and the tween
+        // seed go through).
+        let world_z0 = MapProjection::WebMercator
+            .project_to_world_pixels(probe.point(), 0)
+            .unwrap();
+        let seeded = instance_from_z0(&probe, world_z0, 1.0, origin);
+        assert_eq!(
+            seeded.rel_offset_z0, full[0].rel_offset_z0,
+            "targeted position write must be byte-identical to the full rebuild"
+        );
+    }
+
+    // PC-3 foundation: the grouping snapshot is built ONLY when animations are
+    // enabled, and captures ONLY multi-member (`count >= 2`) groups — the far
+    // singleton is never snapshotted.
+    #[test]
+    fn grouping_snapshot_only_when_enabled_and_multimember() {
+        let mut state = RenderState::new();
+        add_cluster_layer(
+            &mut state,
+            "c",
+            Some(ClusterOptions::default()),
+            cluster_style_sized(40.0),
+        );
+        state
+            .set_camera(MapCamera::new(10.0, 20.0, 4.0).unwrap())
+            .unwrap();
+        // 3 tight markers → one cluster rep; 1 far marker → an un-snapshotted singleton.
+        for id in 1..=3u64 {
+            state
+                .markers_mut()
+                .upsert(marker_at(id, 10.0, 20.0 + id as f64 * 0.0001));
+        }
+        state.markers_mut().upsert(marker_at(9, 10.0, 40.0));
+
+        // Disabled → no snapshot at all (zero added allocation).
+        let disabled = ClusterAnimationConfig {
+            enabled: false,
+            ..ClusterAnimationConfig::default()
+        };
+        let out_off = build_marker_instances(&state, (0.0, 0.0), &disabled);
+        assert!(
+            out_off.groupings.is_none(),
+            "disabled config must build no grouping snapshot"
+        );
+
+        // Enabled → snapshot captures only the multi-member group.
+        let out_on = build_marker_instances(&state, (0.0, 0.0), &ClusterAnimationConfig::default());
+        let groupings = out_on
+            .groupings
+            .expect("enabled config must build a grouping snapshot");
+        assert_eq!(groupings.len(), 1, "one clustered layer with a multi-member group");
+        assert_eq!(
+            groupings[0].groups.len(),
+            1,
+            "only the 3-member cluster is snapshotted; the far singleton is not"
+        );
+        let g = &groupings[0].groups[0];
+        assert_eq!(g.member_ids.len(), 3);
+        let mut ids = g.member_ids.clone();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2, 3]);
+    }
+
+    // PC-3 (arch M-3): the rep's position comes from the SHARED `cluster_centroid`
+    // helper, so `push_clustered_layer` and the (future) diff can never diverge.
+    #[test]
+    fn push_clustered_layer_uses_shared_centroid() {
+        let origin = (0.0, 0.0);
+        let mut state = RenderState::new();
+        add_cluster_layer(
+            &mut state,
+            "c",
+            Some(ClusterOptions::default()),
+            cluster_style_sized(40.0),
+        );
+        state
+            .set_camera(MapCamera::new(10.0, 20.0, 4.0).unwrap())
+            .unwrap();
+        let m1 = marker_at(1, 10.0, 20.0);
+        let m2 = marker_at(2, 10.0, 20.0005);
+        state.markers_mut().upsert(marker_at(1, 10.0, 20.0));
+        state.markers_mut().upsert(marker_at(2, 10.0, 20.0005));
+
+        let out = build_marker_instances(&state, origin, &ClusterAnimationConfig::default());
+        assert_eq!(out.instances.len(), 1, "two tight markers form one rep");
+        let rep_off = out.instances[0].rel_offset_z0;
+
+        let w1 = MapProjection::WebMercator
+            .project_to_world_pixels(m1.point(), 0)
+            .unwrap();
+        let w2 = MapProjection::WebMercator
+            .project_to_world_pixels(m2.point(), 0)
+            .unwrap();
+        let (centroid, _lat) = cluster_centroid([(w1, 10.0), (w2, 10.0)]);
+        let expected = [
+            (centroid.0 - origin.0) as f32,
+            (centroid.1 - origin.1) as f32,
+        ];
+        assert_eq!(
+            rep_off, expected,
+            "rep centroid must come from the shared cluster_centroid helper"
+        );
     }
 }

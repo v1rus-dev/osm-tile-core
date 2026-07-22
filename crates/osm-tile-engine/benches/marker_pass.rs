@@ -22,7 +22,8 @@ use std::time::{Duration, Instant};
 use criterion::Criterion;
 use osm_renderer::{ClusterAlgorithm, ClusterParams, cluster};
 use osm_tile_engine::marker_bench::{
-    self, CLUSTER_RADIUS_PX, ClusterCpuOutcome, ClusterFixture, CpuPositionBench,
+    self, ANIM_TICK_COUNTS, ANIM_TICK_K, AnimTickOutcome, COALESCED_BREAK_APART_COUNTS,
+    CLUSTER_RADIUS_PX, ClusterCpuOutcome, ClusterFixture, CpuAnimTickBench, CpuPositionBench,
     DEFAULT_MEASURED_FRAMES, DEFAULT_WARMUP_FRAMES, Distribution, InFrameOutcome, MarkerBench,
     POSITION_WORKLOADS, PositionOutcome, PositionWorkload, SCENARIOS, ScenarioOutcome,
 };
@@ -46,6 +47,93 @@ fn write_artifact(contents: &str) {
 
 fn write_position_artifact(contents: &str) {
     write_to(marker_bench::position_artifact_path(), contents);
+}
+
+fn write_animation_artifact(contents: &str) {
+    write_to(marker_bench::animation_artifact_path(), contents);
+}
+
+/// T-7 measurement 1 (GPU present): the steady animation tick over K fixed tweens at
+/// each N in `ANIM_TICK_COUNTS`, full CPU-tick + targeted-write split.
+fn run_anim_tick_gpu(bench: &mut MarkerBench) -> Vec<AnimTickOutcome> {
+    let mut outcomes = Vec::new();
+    for &count in ANIM_TICK_COUNTS {
+        bench.prepare_anim_tick(count, ANIM_TICK_K);
+        for _ in 0..DEFAULT_WARMUP_FRAMES {
+            bench.timed_anim_tick();
+        }
+        let (mut cpu, mut write) = (
+            Vec::with_capacity(DEFAULT_MEASURED_FRAMES),
+            Vec::with_capacity(DEFAULT_MEASURED_FRAMES),
+        );
+        while cpu.len() < DEFAULT_MEASURED_FRAMES {
+            let s = bench.timed_anim_tick();
+            cpu.push(s.cpu);
+            write.push(s.write);
+        }
+        let o = marker_bench::anim_tick_outcome(count, ANIM_TICK_K, cpu, Some(write));
+        eprintln!(
+            "marker_pass[anim-tick]: N={count} K={ANIM_TICK_K} → cpu p95 {:.4} ms / write p95 {} / \
+             full-tick p95 {}",
+            o.cpu_p95.as_secs_f64() * 1000.0,
+            o.write_p95.map_or("n/a".into(), |d| format!("{:.4} ms", d.as_secs_f64() * 1000.0)),
+            o.tick_p95.map_or("n/a".into(), |d| format!("{:.4} ms", d.as_secs_f64() * 1000.0)),
+        );
+        outcomes.push(o);
+    }
+    outcomes
+}
+
+/// Hitch regression guard (GPU present): the K=N break-apart — a whole large cluster
+/// de-clustering with EVERY tween active in one frame — measured with the shipped
+/// coalesced write path (`timed_anim_tick_coalesced`, one `write_buffer`/frame). Unlike
+/// [`run_anim_tick_gpu`] (K fixed at 50) this scales K to N, the workload the original
+/// bench missed and the ~1 FPS hitch lived in.
+fn run_coalesced_break_apart_gpu(bench: &mut MarkerBench) -> Vec<AnimTickOutcome> {
+    let mut outcomes = Vec::new();
+    for &count in COALESCED_BREAK_APART_COUNTS {
+        bench.prepare_anim_tick(count, count);
+        for _ in 0..DEFAULT_WARMUP_FRAMES {
+            bench.timed_anim_tick_coalesced();
+        }
+        let (mut cpu, mut write) = (
+            Vec::with_capacity(DEFAULT_MEASURED_FRAMES),
+            Vec::with_capacity(DEFAULT_MEASURED_FRAMES),
+        );
+        while cpu.len() < DEFAULT_MEASURED_FRAMES {
+            let s = bench.timed_anim_tick_coalesced();
+            cpu.push(s.cpu);
+            write.push(s.write);
+        }
+        let o = marker_bench::anim_tick_outcome(count, count, cpu, Some(write));
+        eprintln!(
+            "marker_pass[break-apart]: K=N={count} → cpu p95 {:.4} ms / write p95 {} / \
+             full-tick p95 {} (coalesced, 1 write/frame)",
+            o.cpu_p95.as_secs_f64() * 1000.0,
+            o.write_p95.map_or("n/a".into(), |d| format!("{:.4} ms", d.as_secs_f64() * 1000.0)),
+            o.tick_p95.map_or("n/a".into(), |d| format!("{:.4} ms", d.as_secs_f64() * 1000.0)),
+        );
+        outcomes.push(o);
+    }
+    outcomes
+}
+
+/// T-7 measurement 1 (headless): the CPU-tick term only (targeted-write NOT-MEASURED
+/// without a GPU queue) at each N.
+fn run_anim_tick_cpu() -> Vec<AnimTickOutcome> {
+    let mut outcomes = Vec::new();
+    for &count in ANIM_TICK_COUNTS {
+        let mut b = CpuAnimTickBench::new(count, ANIM_TICK_K);
+        for _ in 0..DEFAULT_WARMUP_FRAMES {
+            b.timed_cpu_tick();
+        }
+        let mut cpu = Vec::with_capacity(DEFAULT_MEASURED_FRAMES);
+        while cpu.len() < DEFAULT_MEASURED_FRAMES {
+            cpu.push(b.timed_cpu_tick());
+        }
+        outcomes.push(marker_bench::anim_tick_outcome(count, ANIM_TICK_K, cpu, None));
+    }
+    outcomes
 }
 
 /// AC-18 part (1): the CPU-only `clustering::cluster` recompute bench. Runs on ANY
@@ -236,9 +324,26 @@ fn main() {
             &position,
             DEFAULT_WARMUP_FRAMES,
         ));
+
+        // T-7 (headless): CPU-tick + transition-diff + snapshot-overhead all run without
+        // a GPU; only the steady-tick targeted-write term is NOT-MEASURED.
+        let anim_tick = run_anim_tick_cpu();
+        let anim_diff = marker_bench::run_anim_diff_bench();
+        let anim_snapshot = marker_bench::run_anim_snapshot_bench();
+        let anim_shortcircuit = marker_bench::run_anim_shortcircuit_bench();
+        write_animation_artifact(&marker_bench::render_animation_report(
+            None,
+            None,
+            &anim_tick,
+            &anim_diff,
+            &anim_snapshot,
+            &anim_shortcircuit,
+            DEFAULT_WARMUP_FRAMES,
+        ));
+
         eprintln!(
             "marker_pass: no GPU adapter — wrote NOT-MEASURED AC-6 artifact + CPU clustering + \
-             AC-13 CPU-build numbers"
+             AC-13 CPU-build + T-7 CPU-tick/diff/snapshot/short-circuit numbers"
         );
         return;
     };
@@ -333,4 +438,24 @@ fn main() {
         &position,
         DEFAULT_WARMUP_FRAMES,
     ));
+
+    // T-7 — Phase C animation benches: steady tick (K-fixed / N-varying) +
+    // one-time transition-diff + snapshot-overhead.
+    let anim_tick = run_anim_tick_gpu(&mut bench);
+    let anim_diff = marker_bench::run_anim_diff_bench();
+    let anim_snapshot = marker_bench::run_anim_snapshot_bench();
+    let anim_shortcircuit = marker_bench::run_anim_shortcircuit_bench();
+    // Hitch regression guard: the K=N coalesced break-apart, appended as section (5).
+    let break_apart = run_coalesced_break_apart_gpu(&mut bench);
+    let mut animation = marker_bench::render_animation_report(
+        Some(&machine),
+        Some(timing),
+        &anim_tick,
+        &anim_diff,
+        &anim_snapshot,
+        &anim_shortcircuit,
+        DEFAULT_WARMUP_FRAMES,
+    );
+    animation.push_str(&marker_bench::render_coalesced_break_apart_section(&break_apart));
+    write_animation_artifact(&animation);
 }
