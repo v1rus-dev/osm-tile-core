@@ -105,6 +105,24 @@ pub fn cluster(points: &[ClusterPoint], params: &ClusterParams) -> Vec<ClusterGr
         .collect()
 }
 
+/// Whether the `tapped` marker ids are NO LONGER all in a single [`ClusterGroup`] —
+/// i.e. the originally-tapped cluster has broken apart.
+///
+/// Returns `false` only when some single group contains EVERY tapped id (still one
+/// cluster); `true` when they span more than one group or any became a singleton.
+/// An empty `tapped`, or ids absent from every group, reports `true` (trivially not
+/// all-in-one). Used by the dissolve-zoom scan to find the zoom at which a tapped
+/// cluster splits when the whole layer is re-clustered.
+pub fn members_separated(groups: &[ClusterGroup], tapped: &[MarkerId]) -> bool {
+    if tapped.is_empty() {
+        return true;
+    }
+    let all_in_one_group = groups
+        .iter()
+        .any(|group| tapped.iter().all(|id| group.member_ids.contains(id)));
+    !all_in_one_group
+}
+
 /// Returns the `(cell_x, cell_y)` a point falls in for the given radius.
 fn cell_of(point: &ClusterPoint, radius_px: f64) -> (i64, i64) {
     (
@@ -383,5 +401,39 @@ mod tests {
     fn empty_input_yields_no_groups() {
         let groups = cluster(&[], &radial(100.0, 2));
         assert!(groups.is_empty());
+    }
+
+    #[test]
+    fn members_separated_detects_break_apart() {
+        // All tapped ids in ONE group → not separated.
+        let one = [ClusterGroup {
+            member_ids: vec![1, 2, 3],
+        }];
+        assert!(!members_separated(&one, &[1, 2, 3]));
+
+        // Tapped ids split across two groups → separated.
+        let two = [
+            ClusterGroup {
+                member_ids: vec![1, 2],
+            },
+            ClusterGroup {
+                member_ids: vec![3],
+            },
+        ];
+        assert!(members_separated(&two, &[1, 2, 3]));
+
+        // Some became singletons → separated.
+        let singletons = [
+            ClusterGroup {
+                member_ids: vec![1],
+            },
+            ClusterGroup {
+                member_ids: vec![2],
+            },
+            ClusterGroup {
+                member_ids: vec![3],
+            },
+        ];
+        assert!(members_separated(&singletons, &[1, 2, 3]));
     }
 }

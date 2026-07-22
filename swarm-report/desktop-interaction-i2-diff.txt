@@ -1,0 +1,989 @@
+diff --git a/crates/osm-tile-engine/examples/desktop.rs b/crates/osm-tile-engine/examples/desktop.rs
+index cb47f93..33f01b6 100644
+--- a/crates/osm-tile-engine/examples/desktop.rs
++++ b/crates/osm-tile-engine/examples/desktop.rs
+@@ -34,6 +34,7 @@ use osm_renderer::{
+     MarkerIcon, MarkerLayer, MarkerOptions, MarkerShape, RgbaColor,
+ };
+ use osm_renderer::RenderViewport;
++use osm_tile_engine::HitTarget;
+ use osm_tile_engine::MapCamera;
+ use osm_tile_engine::android_renderer::{
+     AndroidMapRenderer, FrameOverlay, TelemetrySnapshot, TileEvent, TileFormat, TilePipelineStage,
+@@ -68,6 +69,12 @@ const AUTO_PAN_STEP_DEG: f64 = 0.15;
+ const DEFAULT_ZOOM: f64 = 2.0;
+ // Degrees of bearing per pixel of horizontal drag when rotating (Shift/Ctrl + drag).
+ const ROTATE_SENSITIVITY_DEG: f64 = 0.3;
++// A left press+release that never moved more than this many physical px is a tap
++// (hit-test), not a drag (pan). Above it, the gesture is a pan and taps are ignored.
++const TAP_MAX_MOVE_PX: f64 = 6.0;
++// Zoom levels a cluster tap adds in one step toward the tapped point. I4 will replace
++// this single step with a smooth "zoom until the cluster splits" animation.
++const CLUSTER_TAP_ZOOM_STEP: f64 = 1.0;
+ // Bearing step (degrees) for the HUD rotate-left / rotate-right buttons.
+ const ROTATE_BUTTON_STEP_DEG: f64 = 15.0;
+ // HUD right-panel width in logical points (egui works in points). The physical
+@@ -1006,6 +1013,13 @@ struct DesktopMap {
+     // Pointer state for drag-to-pan (physical pixels).
+     cursor: PhysicalPosition<f64>,
+     dragging: bool,
++    // Tap-vs-drag detection: where the current left press started (None when no press
++    // is active or egui took it), and whether the pointer has since moved past
++    // `TAP_MAX_MOVE_PX`. A press+release with no move past the threshold is a tap.
++    press_origin: Option<PhysicalPosition<f64>>,
++    moved_since_press: bool,
++    // Last tap hit-test outcome, shown in the HUD ("marker <id>" / "cluster (<n>)").
++    last_hit: Option<String>,
+     // Latest keyboard modifier state; Shift/Ctrl + drag rotates instead of pans.
+     modifiers: ModifiersState,
+     // Tile source format, shown in the HUD.
+@@ -1043,6 +1057,9 @@ impl DesktopMap {
+             bearing: 0.0,
+             cursor: PhysicalPosition::new(0.0, 0.0),
+             dragging: false,
++            press_origin: None,
++            moved_since_press: false,
++            last_hit: None,
+             modifiers: ModifiersState::empty(),
+             format: TileFormat::Raster,
+             egui_ctx: None,
+@@ -1127,6 +1144,42 @@ impl DesktopMap {
+         }
+     }
+ 
++    // Resolve a tap at the current cursor against the rendered markers/clusters:
++    // a marker toggles its selection; a cluster zooms one step toward the tapped
++    // point; empty space clears the HUD readout. Called only for a genuine tap
++    // (see the MouseInput handler's tap-vs-drag gate).
++    fn handle_tap(&mut self) {
++        let hit = self
++            .renderer
++            .as_ref()
++            .and_then(|renderer| renderer.hit_test_at((self.cursor.x, self.cursor.y)));
++        match hit {
++            Some(HitTarget::Marker(id)) => {
++                if let Some(renderer) = self.renderer.as_ref() {
++                    renderer.toggle_marker_selection(id);
++                }
++                self.last_hit = Some(format!("marker {id}"));
++            }
++            Some(HitTarget::Cluster { members }) => {
++                let count = members.len();
++                // One immediate cursor-anchored zoom step toward the cluster. The
++                // smooth "zoom until it splits" animation is deferred to I4.
++                let new_zoom = (self.zoom + CLUSTER_TAP_ZOOM_STEP).clamp(MIN_ZOOM, MAX_ZOOM);
++                match self.zoomed_camera_about_cursor(new_zoom) {
++                    Some(camera) => {
++                        self.center_lat = camera.center_lat;
++                        self.center_lon = camera.center_lon;
++                        self.zoom = camera.zoom;
++                    }
++                    None => self.zoom = new_zoom,
++                }
++                self.send_camera();
++                self.last_hit = Some(format!("cluster ({count})"));
++            }
++            None => self.last_hit = None,
++        }
++    }
++
+     // Run one egui frame on the main thread: collect input, build the UI (which
+     // calls the facade directly for control actions), tessellate, and ship the
+     // paint to the overlay. Then nudge the worker to render (it only renders on
+@@ -1696,6 +1749,10 @@ impl DesktopMap {
+                     self.center_lat, self.center_lon
+                 ));
+                 ui.label(format!("Bearing: {:.0}°", self.bearing));
++                ui.label(format!(
++                    "last tap: {}",
++                    self.last_hit.as_deref().unwrap_or("—")
++                ));
+ 
+                 ui.label("Rotation");
+                 ui.horizontal_wrapped(|ui| {
+@@ -2132,6 +2189,15 @@ impl ApplicationHandler for DesktopMap {
+                         self.send_camera();
+                     }
+                 }
++                // Tap-vs-drag: once the pointer leaves the press point by more than the
++                // threshold, the gesture is a drag and a release will not tap.
++                if let Some(origin) = self.press_origin {
++                    let dx = position.x - origin.x;
++                    let dy = position.y - origin.y;
++                    if dx * dx + dy * dy > TAP_MAX_MOVE_PX * TAP_MAX_MOVE_PX {
++                        self.moved_since_press = true;
++                    }
++                }
+                 self.cursor = position;
+             }
+             WindowEvent::ModifiersChanged(modifiers) => {
+@@ -2152,9 +2218,25 @@ impl ApplicationHandler for DesktopMap {
+             }
+             WindowEvent::MouseInput { state, button, .. } => {
+                 if button == MouseButton::Left {
+-                    // Only start a drag when egui didn't take the press (else a
+-                    // click on the HUD would also grab the map).
+-                    self.dragging = state == ElementState::Pressed && !consumed;
++                    match state {
++                        ElementState::Pressed => {
++                            // Only start a drag / tap when egui didn't take the press
++                            // (else a click on the HUD would also grab the map).
++                            self.dragging = !consumed;
++                            self.press_origin = (!consumed).then_some(self.cursor);
++                            self.moved_since_press = false;
++                        }
++                        ElementState::Released => {
++                            // A press that started on the map and never moved past the
++                            // threshold is a tap → hit-test. A drag (moved) or a press
++                            // that egui took (press_origin is None) is not.
++                            if self.press_origin.is_some() && !self.moved_since_press {
++                                self.handle_tap();
++                            }
++                            self.press_origin = None;
++                            self.dragging = false;
++                        }
++                    }
+                 }
+             }
+             // Gated on `!consumed` so scrolling over the HUD doesn't also zoom.
+diff --git a/crates/osm-tile-engine/src/android_renderer.rs b/crates/osm-tile-engine/src/android_renderer.rs
+index 5ae490e..1666b18 100644
+--- a/crates/osm-tile-engine/src/android_renderer.rs
++++ b/crates/osm-tile-engine/src/android_renderer.rs
+@@ -44,6 +44,12 @@ use osm_renderer::{
+ };
+ // Marker command payloads — only reachable behind the GPU marker pass, so gated
+ // with the `marker-render` feature (never in a `mobile`-only graph).
++// Hit-test plumbing types. `android_renderer` only ever compiles with `marker-render`
++// on (both `desktop` and `android-renderer` enable it), so these resolve; they are
++// left ungated so the ungated tile tests that construct a `RendererWorker` can pass a
++// `PublishedHitState` seed.
++use crate::marker_render::HitModelSnapshot;
++use osm_renderer::HitTarget;
+ #[cfg(feature = "marker-render")]
+ use osm_renderer::{
+     ClusterAnimationConfig, Easing, LayerGrouping, Marker, MarkerId, MarkerLayer, MarkerStore,
+@@ -641,6 +647,21 @@ impl std::fmt::Debug for SurfaceSource {
+     }
+ }
+ 
++/// Cross-thread hit-test inputs published by the worker on every committed rebuild
++/// and camera/viewport change, read on the caller thread by [`AndroidMapRenderer::hit_test_at`].
++///
++/// The worker owns the authoritative [`MarkerStore`]; the caller thread cannot reach
++/// it, so the worker publishes an owned [`HitModelSnapshot`] (behind an `Arc` so the
++/// query clones only a refcount, not the model) plus the camera and viewport that
++/// were current when it was committed. `viewport` is `None` until the first
++/// `Resize` — the query returns no hit before a surface size is known. Mirrors the
++/// `stats: Arc<Mutex<..>>` publication pattern.
++struct PublishedHitState {
++    model: Arc<HitModelSnapshot>,
++    camera: MapCamera,
++    viewport: Option<RenderViewport>,
++}
++
+ pub struct AndroidMapRenderer {
+     commands: Sender<RenderCommand>,
+     tile_requests: Sender<TileLoaderRequest>,
+@@ -650,6 +671,10 @@ pub struct AndroidMapRenderer {
+     // that reads/writes them is desktop-only), so left unconditional.
+     stats: Arc<Mutex<TelemetrySnapshot>>,
+     latency_ms: Arc<AtomicU64>,
++    // Cross-thread hit-test inputs (marker model + camera/viewport) published by the
++    // worker; read by `hit_test_at` on the caller thread. Same Arc-sharing model as
++    // `stats`.
++    hit_state: Arc<Mutex<PublishedHitState>>,
+ }
+ 
+ impl AndroidMapRenderer {
+@@ -693,6 +718,13 @@ impl AndroidMapRenderer {
+         let (tile_requests, tile_request_receiver) = mpsc::channel();
+         let stats = Arc::new(Mutex::new(TelemetrySnapshot::default()));
+         let latency_ms = Arc::new(AtomicU64::new(0));
++        // Seed the published hit state with the initial camera (no viewport / empty
++        // model yet — both land on the first Resize + rebuild).
++        let hit_state = Arc::new(Mutex::new(PublishedHitState {
++            model: Arc::new(HitModelSnapshot::new()),
++            camera: state.camera(),
++            viewport: None,
++        }));
+         // Shared pipeline telemetry: loader writes stage counts + events, worker
+         // samples them into each snapshot (same Arc-sharing model as latency_ms).
+         let pipeline_telemetry = PipelineTelemetry::new();
+@@ -721,6 +753,7 @@ impl AndroidMapRenderer {
+         let worker_tile_requests = tile_requests.clone();
+         let worker_stats = stats.clone();
+         let worker_pipeline = pipeline_telemetry.clone();
++        let worker_hit_state = hit_state.clone();
+         let worker = thread::Builder::new()
+             .name("osm-map-renderer".to_owned())
+             .spawn(move || {
+@@ -731,6 +764,7 @@ impl AndroidMapRenderer {
+                     format,
+                     worker_stats,
+                     worker_pipeline,
++                    Some(worker_hit_state),
+                 )
+                 .run(receiver)
+             })
+@@ -747,6 +781,7 @@ impl AndroidMapRenderer {
+             tile_loader: Some(tile_loader),
+             stats,
+             latency_ms,
++            hit_state,
+         })
+     }
+ 
+@@ -860,6 +895,36 @@ impl AndroidMapRenderer {
+         self.send(RenderCommand::Select { id, selected });
+     }
+ 
++    /// Toggle a marker's selection (marker-tap). Enqueues a command the worker applies
++    /// against the authoritative store, so the caller needn't know the current state.
++    /// Fire-and-forget over the same channel as `set_marker_selected`.
++    pub fn toggle_marker_selection(&self, id: MarkerId) {
++        self.send(RenderCommand::ToggleMarkerSelection(id));
++    }
++
++    /// Hit-test a screen point (physical px, `x` right / `y` down) against the markers
++    /// and cluster representatives of the last committed rebuild, returning the
++    /// top-most [`HitTarget`] under the point or `None` (empty space / no surface yet).
++    ///
++    /// Runs on the CALLER thread off a cross-thread snapshot: it locks `hit_state` only
++    /// long enough to clone the model `Arc` and copy the camera/viewport, releases the
++    /// lock, then runs the pure `osm_renderer::hit_test`. Returns `None` before the
++    /// first `Resize` (no viewport) or if the transform rejects the inputs.
++    pub fn hit_test_at(&self, screen_point: (f64, f64)) -> Option<HitTarget> {
++        let (model, camera, viewport) = {
++            let published = self.hit_state.lock().ok()?;
++            (
++                published.model.clone(),
++                published.camera,
++                published.viewport?,
++            )
++        };
++        let candidates = model.candidates();
++        osm_renderer::hit_test(&candidates, camera, viewport, screen_point)
++            .ok()
++            .flatten()
++    }
++
+     /// Update a marker's authoritative stored position (AC-8). Flows through the
+     /// same `RenderCommand` channel as the other marker mutators; the worker
+     /// bumps the store generation so the AC-25 dirty gate rebuilds once next
+@@ -1012,6 +1077,11 @@ enum RenderCommand {
+         id: MarkerId,
+         selected: bool,
+     },
++    // Toggle a marker's selection (marker-tap): the worker reads the authoritative
++    // store state and flips it, so the caller needn't track selection. Distinct from
++    // `Select`, which sets an explicit target state.
++    #[cfg(feature = "marker-render")]
++    ToggleMarkerSelection(MarkerId),
+     // Dynamic marker position updates (Phase B, Conservative). Single + batch;
+     // the batch is one send per frame so N moves coalesce to one rebuild.
+     #[cfg(feature = "marker-render")]
+@@ -1137,6 +1207,10 @@ impl std::fmt::Debug for RenderCommand {
+                 .field("selected", selected)
+                 .finish(),
+             #[cfg(feature = "marker-render")]
++            RenderCommand::ToggleMarkerSelection(id) => {
++                f.debug_tuple("ToggleMarkerSelection").field(id).finish()
++            }
++            #[cfg(feature = "marker-render")]
+             RenderCommand::SetMarkerPosition { id, lat, lon } => f
+                 .debug_struct("SetMarkerPosition")
+                 .field("id", id)
+@@ -1500,6 +1574,15 @@ struct RendererWorker {
+     // of `prepare_marker_instances_at` and populated only when the trace is enabled.
+     #[cfg(feature = "marker-render")]
+     marker_trace: MarkerFrameTrace,
++    // Latest committed hit-test model (individual markers + cluster reps), retained
++    // so `publish_hit_state` can republish it alongside a fresh camera/viewport on a
++    // camera-only move (which performs no rebuild — AC-25). Replaced on every
++    // `commit_full_rebuild`; empty until the first rebuild.
++    #[cfg(feature = "marker-render")]
++    hit_model: Arc<HitModelSnapshot>,
++    // Cross-thread publication target for `hit_model` + the current camera/viewport,
++    // read by `AndroidMapRenderer::hit_test_at`. Same Arc-sharing model as `stats`.
++    hit_state: Arc<Mutex<PublishedHitState>>,
+     // Shared, last-writer-wins telemetry snapshot published once per frame.
+     stats: Arc<Mutex<TelemetrySnapshot>>,
+     // Cross-thread pipeline telemetry written by the tile-loader thread; sampled
+@@ -1777,7 +1860,17 @@ impl RendererWorker {
+         format: TileFormat,
+         stats: Arc<Mutex<TelemetrySnapshot>>,
+         pipeline: PipelineTelemetry,
++        // The shared publication target, or `None` to create a private one (tests that
++        // never query hit state). Seeded with the state's current camera.
++        hit_state: Option<Arc<Mutex<PublishedHitState>>>,
+     ) -> Self {
++        let hit_state = hit_state.unwrap_or_else(|| {
++            Arc::new(Mutex::new(PublishedHitState {
++                model: Arc::new(HitModelSnapshot::new()),
++                camera: state.camera(),
++                viewport: None,
++            }))
++        });
+         Self {
+             state,
+             surface_width_px: 0,
+@@ -1845,6 +1938,9 @@ impl RendererWorker {
+                 .unwrap_or(false),
+             #[cfg(feature = "marker-render")]
+             marker_trace: MarkerFrameTrace::default(),
++            #[cfg(feature = "marker-render")]
++            hit_model: Arc::new(HitModelSnapshot::new()),
++            hit_state,
+             stats,
+             pipeline,
+             prefetch_enabled: true,
+@@ -2058,6 +2154,10 @@ impl RendererWorker {
+                         self.apply_select(id, selected);
+                     }
+                     #[cfg(feature = "marker-render")]
++                    RenderCommand::ToggleMarkerSelection(id) => {
++                        self.apply_toggle_marker_selection(id);
++                    }
++                    #[cfg(feature = "marker-render")]
+                     RenderCommand::SetMarkerPosition { id, lat, lon } => {
+                         self.apply_set_marker_position(id, lat, lon);
+                     }
+@@ -2149,6 +2249,16 @@ impl RendererWorker {
+         self.mark_needs_render();
+     }
+ 
++    /// Toggle a marker's selection against the authoritative store state (marker-tap).
++    /// Reads `is_selected` on the worker so the caller (which cannot see the store)
++    /// needn't track it. The store's generation bump on a real change arms the rebuild
++    /// so the AC-29 stacking key (selected → on top) refreshes next frame.
++    #[cfg(feature = "marker-render")]
++    fn apply_toggle_marker_selection(&mut self, id: MarkerId) {
++        let selected = self.state.markers().is_selected(id);
++        self.apply_select(id, !selected);
++    }
++
+     /// Remove all markers from the store, arming a rebuild so the emptied set is
+     /// re-uploaded. `MarkerStore::clear` bumps the generation only when the store
+     /// was non-empty, so the direct `mark_markers_dirty` here also covers a
+@@ -2495,6 +2605,7 @@ impl RendererWorker {
+             &output.instances,
+             &output.slots,
+             output.groupings,
++            output.hit_model,
+             new_origin,
+             snapped,
+             new_clustered,
+@@ -2530,11 +2641,13 @@ impl RendererWorker {
+     /// taken by value so the instant path can MOVE `output.groupings` (no clone) while the
+     /// break-apart path passes an owned clone (it still needs `output` afterwards).
+     #[cfg(feature = "marker-render")]
++    #[allow(clippy::too_many_arguments)]
+     fn commit_full_rebuild(
+         &mut self,
+         instances: &[crate::marker_render::MarkerInstance],
+         slots: &[crate::marker_render::SlotOwner],
+         groupings: Option<Vec<LayerGrouping>>,
++        hit_model: HitModelSnapshot,
+         new_origin: (f64, f64),
+         snapped: u32,
+         new_clustered: bool,
+@@ -2549,11 +2662,32 @@ impl RendererWorker {
+             self.marker_trace.slotmap_ms += dur_ms(t.elapsed());
+         }
+         self.prev_grouping = groupings;
++        // Adopt the freshly built hit model as the live one and publish it (with the
++        // current camera/viewport) for `hit_test_at`. Bound to the commit point so hit
++        // timing tracks the on-screen buffer: a break-apart commits now, a merge defers
++        // its commit to settle — both keep the published model in sync automatically.
++        self.hit_model = Arc::new(hit_model);
++        self.publish_hit_state();
+         if let Some(gpu) = self.gpu.as_mut() {
+             gpu.upload_marker_instances(instances, new_origin);
+         }
+     }
+ 
++    /// Publish the current hit-test inputs (latest committed model + the live
++    /// camera/viewport) into the shared `hit_state` for the caller thread's
++    /// `hit_test_at`. Called on every committed rebuild AND on every camera/viewport
++    /// change (so a camera-only move — which performs no rebuild, AC-25 — still
++    /// refreshes the transform the query uses). Locks only briefly to write three
++    /// small values; a poisoned lock is ignored (best-effort, like `latest_stats`).
++    #[cfg(feature = "marker-render")]
++    fn publish_hit_state(&self) {
++        if let Ok(mut published) = self.hit_state.lock() {
++            published.model = self.hit_model.clone();
++            published.camera = self.state.camera();
++            published.viewport = self.state.viewport();
++        }
++    }
++
+     /// Try to intercept a pending full rebuild as an animated cluster break-apart /
+     /// merge (Phase C, T-6). `output` is this frame's freshly built buffer (origin
+     /// `new_origin`, snapped zoom `new_snapped`, `new_clustered` = whether it clusters).
+@@ -2746,6 +2880,7 @@ impl RendererWorker {
+                 &output.instances,
+                 &output.slots,
+                 output.groupings.clone(),
++                output.hit_model.clone(),
+                 new_origin,
+                 new_snapped,
+                 new_clustered,
+@@ -2926,6 +3061,11 @@ impl RendererWorker {
+                 self.request_generation = self.request_generation.saturating_add(1);
+                 self.update_camera_motion(camera);
+                 self.telemetry.camera_updates_applied += 1;
++                // Refresh the published hit transform: a camera-only move performs no
++                // rebuild (AC-25), so without this a tap after a pan/zoom would resolve
++                // against the stale pre-move camera.
++                #[cfg(feature = "marker-render")]
++                self.publish_hit_state();
+             }
+             Err(error) => log_warn(format!("failed to set camera: {error}")),
+         }
+@@ -3003,7 +3143,13 @@ impl RendererWorker {
+                 base
+             });
+         match self.state.set_viewport(viewport) {
+-            Ok(()) => self.mark_needs_render(),
++            Ok(()) => {
++                self.mark_needs_render();
++                // Republish so `hit_test_at` maps taps through the current viewport
++                // (size + content insets), which the screen-space footprints depend on.
++                #[cfg(feature = "marker-render")]
++                self.publish_hit_state();
++            }
+             Err(error) => log_warn(format!("failed to set render viewport: {error}")),
+         }
+     }
+@@ -5726,6 +5872,7 @@ mod tests {
+             TileFormat::Raster,
+             Arc::new(Mutex::new(TelemetrySnapshot::default())),
+             PipelineTelemetry::new(),
++            None,
+         );
+         worker.last_stable_tile_ids = vec![tile(4, 9, 8), tile(4, 10, 8)];
+ 
+@@ -5746,6 +5893,7 @@ mod tests {
+             TileFormat::Raster,
+             Arc::new(Mutex::new(TelemetrySnapshot::default())),
+             PipelineTelemetry::new(),
++            None,
+         );
+         let ids = (0..64).map(|x| tile(6, x, 20)).collect::<Vec<_>>();
+ 
+@@ -5764,6 +5912,7 @@ mod tests {
+             TileFormat::Raster,
+             Arc::new(Mutex::new(TelemetrySnapshot::default())),
+             PipelineTelemetry::new(),
++            None,
+         );
+         worker.last_visible_zoom = Some(4);
+         worker.last_stable_tile_ids = vec![tile(4, 8, 8)];
+@@ -5795,6 +5944,7 @@ mod tests {
+             TileFormat::Raster,
+             Arc::new(Mutex::new(TelemetrySnapshot::default())),
+             PipelineTelemetry::new(),
++            None,
+         );
+         let visible = tile(4, 8, 8);
+         worker.last_stable_tile_ids = vec![visible];
+@@ -5848,6 +5998,7 @@ mod tests {
+             TileFormat::Raster,
+             Arc::new(Mutex::new(TelemetrySnapshot::default())),
+             PipelineTelemetry::new(),
++            None,
+         );
+ 
+         assert!(worker.should_keep_late_tile(tile(3, 4, 4)));
+@@ -5869,6 +6020,7 @@ mod tests {
+             TileFormat::Raster,
+             Arc::new(Mutex::new(TelemetrySnapshot::default())),
+             PipelineTelemetry::new(),
++            None,
+         )
+     }
+ 
+@@ -5949,6 +6101,31 @@ mod tests {
+         assert!(worker.state.markers().is_selected(1));
+     }
+ 
++    #[cfg(feature = "marker-render")]
++    #[test]
++    fn toggle_marker_selection_flips_store_state_and_arms_dirty() {
++        // The command reads the authoritative store and flips it, so a first tap
++        // selects and a second deselects; each real change arms the rebuild gate.
++        // (The full command→worker channel is exercised manually in the desktop
++        // example; this drives the worker's apply method directly.)
++        let mut worker = marker_worker();
++        worker.apply_upsert_markers(vec![test_marker(1)]);
++        assert!(worker.take_markers_dirty());
++        assert!(!worker.state.markers().is_selected(1));
++
++        worker.apply_toggle_marker_selection(1);
++        assert!(worker.state.markers().is_selected(1), "first toggle selects");
++        assert!(worker.markers_dirty);
++        assert!(worker.take_markers_dirty());
++
++        worker.apply_toggle_marker_selection(1);
++        assert!(
++            !worker.state.markers().is_selected(1),
++            "second toggle deselects"
++        );
++        assert!(worker.markers_dirty);
++    }
++
+     #[cfg(feature = "marker-render")]
+     #[test]
+     fn unrelated_camera_change_leaves_markers_clean() {
+diff --git a/crates/osm-tile-engine/src/lib.rs b/crates/osm-tile-engine/src/lib.rs
+index e6b48f3..336a6c4 100644
+--- a/crates/osm-tile-engine/src/lib.rs
++++ b/crates/osm-tile-engine/src/lib.rs
+@@ -20,6 +20,11 @@ pub mod android_renderer;
+ #[cfg(any(feature = "desktop", feature = "android-renderer"))]
+ pub use osm_renderer::MapCamera;
+ 
++// Re-exported so a harness can match on `AndroidMapRenderer::hit_test_at`'s result
++// without depending on `osm-renderer` directly (like `MapCamera`).
++#[cfg(any(feature = "desktop", feature = "android-renderer"))]
++pub use osm_renderer::HitTarget;
++
+ // CPU-side vector tile tessellation (plain mesh types always compile; the lyon
+ // path is behind `vector`). Used by the shared GPU core's vector render path.
+ #[cfg(any(feature = "desktop", feature = "android-renderer"))]
+diff --git a/crates/osm-tile-engine/src/marker_render/hit_model.rs b/crates/osm-tile-engine/src/marker_render/hit_model.rs
+new file mode 100644
+index 0000000..1376cc7
+--- /dev/null
++++ b/crates/osm-tile-engine/src/marker_render/hit_model.rs
+@@ -0,0 +1,141 @@
++//! Owned, GPU-free snapshot of the markers/clusters a rebuild placed, captured so
++//! screen-space hit-testing can run off the render thread.
++//!
++//! The pure [`osm_renderer::hit_test`] borrows a slice of [`HitCandidate`]s tied to
++//! live [`Marker`]s. Those markers live in the worker's [`MarkerStore`], which the
++//! caller thread cannot touch. This snapshot owns everything hit-testing needs — a
++//! cloned [`Marker`] per individual (it carries all footprint inputs:
++//! point/anchor/icon/size) and the resolved geo centroid + on-screen size + members
++//! per cluster — so it can be published cross-thread behind an `Arc` and queried
++//! (through [`Self::candidates`]) on the caller thread with no store access.
++//!
++//! It is built by [`build_marker_instances`] at the SAME emission points as the GPU
++//! instances (no second clustering pass), so it reproduces the exact render grouping:
++//! same first-match-wins claiming, same singleton/rep split, same centroid/size/z.
++//!
++//! [`build_marker_instances`]: super::pipeline::build_marker_instances
++//! [`MarkerStore`]: osm_renderer::MarkerStore
++
++use osm_renderer::{GeoPoint, HitCandidate, MapProjection, Marker, MarkerId};
++
++/// One individual (non-clustered) marker as it was emitted, owning a clone of the
++/// backing [`Marker`] so the footprint (point/anchor/icon/size) can be resolved
++/// without the store.
++#[derive(Debug, Clone)]
++struct HitMarker {
++    marker: Marker,
++    z_index: i32,
++    is_selected: bool,
++}
++
++/// One cluster representative as it was emitted: its geo centroid (unprojected from
++/// the z0 world-pixel centroid the GPU rep uses), on-screen size, and the members it
++/// stands for. `on_top` mirrors the GPU pipeline's synthetic stacking key — a cluster
++/// only ever absorbs non-pinned / non-selected markers, so it is always `false`.
++#[derive(Debug, Clone)]
++pub(crate) struct HitCluster {
++    centroid: GeoPoint,
++    size_px: f64,
++    member_ids: Vec<MarkerId>,
++    z_index: i32,
++    on_top: bool,
++}
++
++/// An owned snapshot of one rebuild's individual markers + cluster representatives,
++/// publishable cross-thread and convertible to borrowed [`HitCandidate`]s for the
++/// pure [`osm_renderer::hit_test`].
++#[derive(Debug, Clone, Default)]
++pub(crate) struct HitModelSnapshot {
++    markers: Vec<HitMarker>,
++    clusters: Vec<HitCluster>,
++}
++
++impl HitModelSnapshot {
++    pub(crate) fn new() -> Self {
++        Self::default()
++    }
++
++    /// Record an individual marker exactly as emitted (a clone of the store marker
++    /// plus its resolved layer `z_index` and selection state).
++    pub(crate) fn push_marker(&mut self, marker: &Marker, z_index: i32, is_selected: bool) {
++        self.markers.push(HitMarker {
++            marker: marker.clone(),
++            z_index,
++            is_selected,
++        });
++    }
++
++    /// Record a cluster representative. `centroid_z0` is the rep's centroid in
++    /// **zoom-0 world pixels** (the exact value the GPU rep stores), so it is
++    /// unprojected back to a [`GeoPoint`] at zoom 0. A projection failure (not
++    /// reachable for finite z0 inputs at zoom 0) drops the cluster defensively,
++    /// mirroring the pipeline's "drop a marker that fails to project" policy.
++    /// `on_top` is fixed `false`: clusters never absorb selected/pinned markers.
++    pub(crate) fn push_cluster(
++        &mut self,
++        centroid_z0: (f64, f64),
++        size_px: f64,
++        member_ids: Vec<MarkerId>,
++        z_index: i32,
++    ) {
++        let Ok(centroid) =
++            MapProjection::WebMercator.unproject_from_world_pixels(centroid_z0.0, centroid_z0.1, 0)
++        else {
++            return;
++        };
++        self.clusters.push(HitCluster {
++            centroid,
++            size_px,
++            member_ids,
++            z_index,
++            on_top: false,
++        });
++    }
++
++    /// Borrow the snapshot as [`HitCandidate`]s for the pure [`osm_renderer::hit_test`].
++    /// Marker candidates borrow the owned [`Marker`] (tied to `&self`); cluster
++    /// candidates clone their `member_ids` (the pure fn takes them by value).
++    pub(crate) fn candidates(&self) -> Vec<HitCandidate<'_>> {
++        let mut candidates = Vec::with_capacity(self.markers.len() + self.clusters.len());
++        for hit_marker in &self.markers {
++            candidates.push(HitCandidate::marker(
++                &hit_marker.marker,
++                hit_marker.z_index,
++                hit_marker.is_selected,
++            ));
++        }
++        for cluster in &self.clusters {
++            candidates.push(HitCandidate::cluster(
++                cluster.centroid,
++                cluster.size_px,
++                cluster.member_ids.clone(),
++                cluster.z_index,
++                cluster.on_top,
++            ));
++        }
++        candidates
++    }
++
++    /// Number of individual markers captured (test/instrumentation).
++    #[cfg(test)]
++    pub(crate) fn marker_count(&self) -> usize {
++        self.markers.len()
++    }
++
++    /// The captured clusters (test/instrumentation).
++    #[cfg(test)]
++    pub(crate) fn clusters(&self) -> &[HitCluster] {
++        &self.clusters
++    }
++}
++
++#[cfg(test)]
++impl HitCluster {
++    pub(crate) fn member_ids(&self) -> &[MarkerId] {
++        &self.member_ids
++    }
++
++    pub(crate) fn size_px(&self) -> f64 {
++        self.size_px
++    }
++}
+diff --git a/crates/osm-tile-engine/src/marker_render/mod.rs b/crates/osm-tile-engine/src/marker_render/mod.rs
+index 5744d19..cda4b12 100644
+--- a/crates/osm-tile-engine/src/marker_render/mod.rs
++++ b/crates/osm-tile-engine/src/marker_render/mod.rs
+@@ -13,6 +13,7 @@
+ //! the module scaffold. T-9 adds the instanced pipeline, WGSL and SDF fragment
+ //! shader in the sibling `pipeline` module.
+ 
++mod hit_model;
+ mod pipeline;
+ 
+ // The bench module reads `/proc/cpuinfo` and stands up a headless GPU device; it
+@@ -22,6 +23,7 @@ mod pipeline;
+ #[cfg(feature = "desktop")]
+ pub mod bench;
+ 
++pub(crate) use hit_model::HitModelSnapshot;
+ #[cfg(test)]
+ pub(crate) use pipeline::project_marker_anchor_px;
+ pub(crate) use pipeline::{
+diff --git a/crates/osm-tile-engine/src/marker_render/pipeline.rs b/crates/osm-tile-engine/src/marker_render/pipeline.rs
+index c01c0c3..ab06678 100644
+--- a/crates/osm-tile-engine/src/marker_render/pipeline.rs
++++ b/crates/osm-tile-engine/src/marker_render/pipeline.rs
+@@ -14,6 +14,7 @@
+ use std::collections::HashMap;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
++use super::HitModelSnapshot;
+ use osm_core::meters_per_pixel;
+ use osm_renderer::{
+     ClusterAnimationConfig, ClusterOptions, ClusterParams, ClusterPoint, ClusterRadius,
+@@ -152,6 +153,12 @@ pub(crate) struct MarkerBuildOutput {
+     pub instances: Vec<MarkerInstance>,
+     pub slots: Vec<SlotOwner>,
+     pub groupings: Option<Vec<LayerGrouping>>,
++    /// Owned, GPU-free snapshot of the individual markers + cluster representatives
++    /// this rebuild placed — captured at the SAME emission points as `instances`, so
++    /// it mirrors the exact render grouping. Published cross-thread and fed to the
++    /// pure `osm_renderer::hit_test` (see [`HitModelSnapshot`]). Unconditional (unlike
++    /// `groupings`): hit-testing does not depend on the animation config.
++    pub hit_model: HitModelSnapshot,
+ }
+ 
+ /// Per-instance vertex attributes (`step_mode Instance`), locations `1..=12`
+@@ -393,6 +400,11 @@ pub(crate) fn build_marker_instances(
+     let mut pairs: Vec<(StackingEntry, MarkerInstance, SlotOwner)> =
+         Vec::with_capacity(state.markers().len());
+ 
++    // Owned hit-test snapshot, filled at the SAME emission points as `pairs` so it
++    // reproduces the render grouping 1:1 (no second clustering pass). Returned in
++    // `MarkerBuildOutput` and published cross-thread for `hit_test_at`.
++    let mut hit_model = HitModelSnapshot::new();
++
+     // Per-layer multi-member grouping snapshot, built ONLY when cluster animations
+     // are enabled (arch n-2 / perf MAJOR): on the disabled path this stays `None` and
+     // no snapshot work happens, so the rebuild keeps its pre-Phase-C cost.
+@@ -403,13 +415,12 @@ pub(crate) fn build_marker_instances(
+         // No marker layers ⇒ implicit default layer (never clusters — no config).
+         for marker in store.iter() {
+             if let Some(instance) = marker_to_instance(marker, DEFAULT_LAYER_OPACITY, origin_z0) {
+-                let entry = StackingEntry::new(
+-                    marker,
+-                    DEFAULT_LAYER_Z,
+-                    DEFAULT_LAYER_OPACITY,
+-                    store.is_selected(marker.id),
+-                );
++                let is_selected = store.is_selected(marker.id);
++                let entry =
++                    StackingEntry::new(marker, DEFAULT_LAYER_Z, DEFAULT_LAYER_OPACITY, is_selected);
+                 pairs.push((entry, instance, SlotOwner::Marker(marker.id)));
++                // (a) implicit-default-layer emission: one individual per marker.
++                hit_model.push_marker(marker, DEFAULT_LAYER_Z, is_selected);
+             }
+         }
+     } else {
+@@ -457,6 +468,7 @@ pub(crate) fn build_marker_instances(
+                     origin_z0,
+                     store,
+                     &mut pairs,
++                    &mut hit_model,
+                     groupings.is_some(),
+                     &mut layer_groups,
+                 );
+@@ -473,13 +485,11 @@ pub(crate) fn build_marker_instances(
+                 // renders individually (the unchanged per-marker path).
+                 for marker in markers {
+                     if let Some(instance) = marker_to_instance(marker, opacity, origin_z0) {
+-                        let entry = StackingEntry::new(
+-                            marker,
+-                            z_index,
+-                            opacity,
+-                            store.is_selected(marker.id),
+-                        );
++                        let is_selected = store.is_selected(marker.id);
++                        let entry = StackingEntry::new(marker, z_index, opacity, is_selected);
+                         pairs.push((entry, instance, SlotOwner::Marker(marker.id)));
++                        // (b) non-clustered layer emission: one individual per marker.
++                        hit_model.push_marker(marker, z_index, is_selected);
+                     }
+                 }
+             }
+@@ -501,6 +511,7 @@ pub(crate) fn build_marker_instances(
+         instances,
+         slots,
+         groupings,
++        hit_model,
+     }
+ }
+ 
+@@ -563,6 +574,10 @@ fn push_clustered_layer(
+     origin_z0: (f64, f64),
+     store: &MarkerStore,
+     pairs: &mut Vec<(StackingEntry, MarkerInstance, SlotOwner)>,
++    // Hit-test snapshot, filled in lockstep with `pairs`: a singleton pushes an
++    // individual marker, a `count >= 2` group pushes a cluster candidate carrying the
++    // SAME centroid/size/members/z the rep instance uses.
++    hit_model: &mut HitModelSnapshot,
+     // When `true`, push a `GroupSnapshot` per `count >= 2` group into `snapshots`
+     // (cluster-animation path). When `false`, `snapshots` is left untouched.
+     capture_snapshot: bool,
+@@ -613,9 +628,12 @@ fn push_clustered_layer(
+             // projected above — the marker is already in `by_id` (projection
+             // succeeded), so no re-projection (FIX 2).
+             let (z0_x, z0_y, marker) = by_id[&group.member_ids[0]];
++            let is_selected = store.is_selected(marker.id);
+             let instance = instance_from_z0(marker, (z0_x, z0_y), opacity, origin_z0);
+-            let entry = StackingEntry::new(marker, z_index, opacity, store.is_selected(marker.id));
++            let entry = StackingEntry::new(marker, z_index, opacity, is_selected);
+             pairs.push((entry, instance, SlotOwner::Marker(marker.id)));
++            // (c-singleton) a `len == 1` group emits its member individually.
++            hit_model.push_marker(marker, z_index, is_selected);
+             continue;
+         }
+ 
+@@ -659,12 +677,13 @@ fn push_clustered_layer(
+         // UNCONDITIONALLY shader-visible (`[0, MAX_ZOOM]`): the CPU already gated
+         // whether this cluster exists at this zoom.
+         let point = &cluster_style.point;
++        let size_px = cluster_size_px(cluster_style, count);
+         let instance = MarkerInstance {
+             rel_offset_z0: [
+                 (centroid_z0.0 - origin_z0.0) as f32,
+                 (centroid_z0.1 - origin_z0.1) as f32,
+             ],
+-            size_px: cluster_size_px(cluster_style, count),
++            size_px,
+             screen_rotation: 0.0,
+             color: rgba_to_f32(point.color),
+             stroke_color: rgba_to_f32(point.stroke_color),
+@@ -687,6 +706,10 @@ fn push_clustered_layer(
+             id: min_id,
+         };
+         pairs.push((entry, instance, SlotOwner::Rep(min_id)));
++        // (c-cluster) a `count >= 2` group emits ONE cluster candidate carrying the
++        // rep's z0 centroid, count-driven size, and members — matched to the rep
++        // instance above so a tap resolves to the same footprint that is drawn.
++        hit_model.push_cluster(centroid_z0, size_px as f64, group.member_ids, z_index);
+     }
+ }
+ 
+@@ -1238,7 +1261,8 @@ mod tests {
+     use super::*;
+     use osm_core::GeoPoint;
+     use osm_renderer::{
+-        ClusterSizeBucket, IconId, LayerId, MapCamera, MarkerFilter, MarkerIcon, MarkerOptions,
++        ClusterSizeBucket, HitCandidate, HitTarget, IconId, LayerId, MapCamera, MarkerFilter,
++        MarkerIcon, MarkerOptions, RenderViewport, hit_test, project_geo_to_screen,
+     };
+ 
+     /// Test shim: run the full rebuild and take just the ordered instance list, so
+@@ -2125,4 +2149,116 @@ mod tests {
+             "rep centroid must come from the shared cluster_centroid helper"
+         );
+     }
++
++    // --- I2: hit-test model snapshot capture ---------------------------------
++
++    #[test]
++    fn hit_model_individual_markers_match_emitted_instances() {
++        // No clustering layer → the implicit default layer emits every marker
++        // individually; the hit model must hold exactly those markers, no clusters,
++        // with ids matching the emitted instances' slot owners.
++        let mut state = RenderState::new();
++        for id in 1..=4u64 {
++            state.markers_mut().upsert(marker_at(id, 10.0, 20.0 + id as f64));
++        }
++        let out = build_marker_instances(&state, (0.0, 0.0), &ClusterAnimationConfig::default());
++
++        assert_eq!(out.hit_model.marker_count(), out.instances.len());
++        assert!(out.hit_model.clusters().is_empty());
++
++        let cands = out.hit_model.candidates();
++        let mut hit_ids: Vec<MarkerId> = cands
++            .iter()
++            .filter_map(|c| match c {
++                HitCandidate::Marker { marker, .. } => Some(marker.id),
++                HitCandidate::Cluster { .. } => None,
++            })
++            .collect();
++        hit_ids.sort_unstable();
++        let mut slot_ids: Vec<MarkerId> = out
++            .slots
++            .iter()
++            .map(|s| match s {
++                SlotOwner::Marker(id) | SlotOwner::Rep(id) => *id,
++            })
++            .collect();
++        slot_ids.sort_unstable();
++        assert_eq!(hit_ids, slot_ids, "hit-model marker ids == emitted instances");
++    }
++
++    #[test]
++    fn hit_model_cluster_matches_group_members_and_size() {
++        // Two tight markers → one cluster; a far marker stays individual. The cluster
++        // candidate must carry that group's members and the count-driven size.
++        let mut state = RenderState::new();
++        add_cluster_layer(
++            &mut state,
++            "c",
++            Some(ClusterOptions::default()),
++            cluster_style_sized(40.0),
++        );
++        state
++            .set_camera(MapCamera::new(10.0, 25.0, 4.0).unwrap())
++            .unwrap();
++        state.markers_mut().upsert(marker_at(1, 10.0, 20.0));
++        state.markers_mut().upsert(marker_at(2, 10.0, 20.0002));
++        state.markers_mut().upsert(marker_at(3, 10.0, 30.0));
++
++        let out = build_marker_instances(&state, (0.0, 0.0), &ClusterAnimationConfig::default());
++        let clusters = out.hit_model.clusters();
++        assert_eq!(clusters.len(), 1, "one count>=2 group");
++        let mut members = clusters[0].member_ids().to_vec();
++        members.sort_unstable();
++        assert_eq!(members, vec![1, 2]);
++        assert_eq!(
++            clusters[0].size_px(),
++            cluster_size_px(&cluster_style_sized(40.0), 2) as f64,
++            "cluster size matches cluster_size_px"
++        );
++        assert_eq!(out.hit_model.marker_count(), 1, "the far marker is individual");
++    }
++
++    #[test]
++    fn hit_model_candidates_resolve_marker_and_cluster_hits() {
++        // Feed the captured candidates into the pure hit_test at real projected screen
++        // points: the individual marker's own point resolves to it, and the cluster
++        // centroid (mean of member screen points — world->screen is affine) resolves
++        // to the cluster with its members.
++        let camera = MapCamera::new(10.0, 25.0, 4.0).unwrap();
++        let viewport = RenderViewport::new(600, 400, 1.0).unwrap();
++        let mut state = RenderState::new();
++        state.set_camera(camera).unwrap();
++        add_cluster_layer(
++            &mut state,
++            "c",
++            Some(ClusterOptions::default()),
++            cluster_style_sized(40.0),
++        );
++        state.markers_mut().upsert(marker_at(1, 10.0, 20.0));
++        state.markers_mut().upsert(marker_at(2, 10.0, 20.0002));
++        state.markers_mut().upsert(marker_at(3, 10.0, 30.0));
++
++        let out = build_marker_instances(&state, (0.0, 0.0), &ClusterAnimationConfig::default());
++        let cands = out.hit_model.candidates();
++
++        // Individual marker 3 at its own projected point.
++        let m3 = project_geo_to_screen(camera, viewport, GeoPoint::new(10.0, 30.0).unwrap()).unwrap();
++        assert_eq!(
++            hit_test(&cands, camera, viewport, m3).unwrap(),
++            Some(HitTarget::Marker(3))
++        );
++
++        // Cluster centroid = mean of the two members' screen points.
++        let s1 = project_geo_to_screen(camera, viewport, GeoPoint::new(10.0, 20.0).unwrap()).unwrap();
++        let s2 =
++            project_geo_to_screen(camera, viewport, GeoPoint::new(10.0, 20.0002).unwrap()).unwrap();
++        let centroid = ((s1.0 + s2.0) / 2.0, (s1.1 + s2.1) / 2.0);
++        match hit_test(&cands, camera, viewport, centroid).unwrap() {
++            Some(HitTarget::Cluster { mut members }) => {
++                members.sort_unstable();
++                assert_eq!(members, vec![1, 2]);
++            }
++            other => panic!("expected a cluster hit, got {other:?}"),
++        }
++    }
+ }

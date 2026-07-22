@@ -1,0 +1,914 @@
+diff --git a/crates/osm-renderer/src/camera.rs b/crates/osm-renderer/src/camera.rs
+index 35cd1fb..28619a3 100644
+--- a/crates/osm-renderer/src/camera.rs
++++ b/crates/osm-renderer/src/camera.rs
+@@ -127,6 +127,78 @@ impl MapCamera {
+         }
+         .validate()
+     }
++
++    /// Interpolate between two cameras at progress `t` (clamped to `[0, 1]`), for a
++    /// fly-to tween. `center_lat`, `center_lon`, `zoom`, and `pitch` are lerped
++    /// linearly; `bearing` follows the SHORTEST angular path — the delta is
++    /// normalized into `[-180, 180]` before lerping, then re-wrapped with
++    /// `rem_euclid(360)` — so e.g. 350°→10° sweeps forward through 0°, not backward
++    /// through 180°. The result is validated.
++    ///
++    /// The center is lerped in **lat/lon space** (not along a great circle). That is
++    /// deliberate: for a short fly-to it is visually fine and keeps the primitive pure
++    /// and cheap. Endpoints of two valid cameras always yield a valid interpolant, so
++    /// the fallback to `to` on a validation failure is only a defensive guard.
++    pub fn lerp(from: MapCamera, to: MapCamera, t: f64) -> MapCamera {
++        let t = t.clamp(0.0, 1.0);
++        let lin = |a: f64, b: f64| a + (b - a) * t;
++        // Shortest-path bearing: normalize the delta to (-180, 180] before lerping.
++        let mut delta = (to.bearing - from.bearing).rem_euclid(360.0);
++        if delta > 180.0 {
++            delta -= 360.0;
++        }
++        let bearing = (from.bearing + delta * t).rem_euclid(360.0);
++        MapCamera {
++            center_lat: lin(from.center_lat, to.center_lat),
++            center_lon: lin(from.center_lon, to.center_lon),
++            zoom: lin(from.zoom, to.zoom),
++            bearing,
++            pitch: lin(from.pitch, to.pitch),
++        }
++        .validate()
++        .unwrap_or(to)
++    }
++}
++
++/// A time-parameterised camera motion, sampled by an external driver at already-eased
++/// progress `t ∈ [0, 1]`. Pure: holds only endpoints/anchor, no clock — the driver
++/// owns timing and easing.
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub enum CameraAnimation {
++    /// Linear fly between two cameras (see [`MapCamera::lerp`]).
++    FlyTo { from: MapCamera, to: MapCamera },
++    /// Cursor-anchored zoom: keep the geo point under `anchor_px` pinned while the
++    /// zoom sweeps `from.zoom → to_zoom`. Sampled ALWAYS from the fixed `from` camera
++    /// with the interpolated zoom (never a lerped center), so the pin holds at every
++    /// `t` via [`MapCamera::zoomed_about`].
++    ZoomAbout {
++        from: MapCamera,
++        anchor_px: (f64, f64),
++        to_zoom: f64,
++    },
++}
++
++impl CameraAnimation {
++    /// Sample the camera at already-eased progress `t` (clamped to `[0, 1]`).
++    /// `viewport` is needed only by [`CameraAnimation::ZoomAbout`] (the pin math);
++    /// [`CameraAnimation::FlyTo`] ignores it.
++    pub fn sample(&self, viewport: RenderViewport, t: f64) -> Result<MapCamera, RenderError> {
++        let t = t.clamp(0.0, 1.0);
++        match *self {
++            CameraAnimation::FlyTo { from, to } => Ok(MapCamera::lerp(from, to, t)),
++            CameraAnimation::ZoomAbout {
++                from,
++                anchor_px,
++                to_zoom,
++            } => {
++                // CRITICAL: sample from the FIXED `from` camera with the interpolated
++                // zoom — `zoomed_about` re-solves the center so `anchor_px` stays
++                // pinned. Lerping the center independently would drift the pin.
++                let zoom = from.zoom + (to_zoom - from.zoom) * t;
++                from.zoomed_about(viewport, anchor_px, zoom)
++            }
++        }
++    }
+ }
+ 
+ impl Default for MapCamera {
+@@ -986,6 +1058,103 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn lerp_endpoints_and_midpoint_zoom() {
++        let from = MapCamera::new(10.0, 20.0, 4.0).unwrap();
++        let to = MapCamera {
++            bearing: 90.0,
++            ..MapCamera::new(30.0, 60.0, 8.0).unwrap()
++        };
++        let at0 = MapCamera::lerp(from, to, 0.0);
++        let at1 = MapCamera::lerp(from, to, 1.0);
++        assert!((at0.center_lat - from.center_lat).abs() < 1e-9);
++        assert!((at0.center_lon - from.center_lon).abs() < 1e-9);
++        assert!((at0.zoom - from.zoom).abs() < 1e-9);
++        assert!((at1.center_lat - to.center_lat).abs() < 1e-9);
++        assert!((at1.center_lon - to.center_lon).abs() < 1e-9);
++        assert!((at1.zoom - to.zoom).abs() < 1e-9);
++        assert!((at1.bearing - to.bearing).abs() < 1e-9);
++        // Midpoint zoom is the mean.
++        let mid = MapCamera::lerp(from, to, 0.5);
++        assert!((mid.zoom - 6.0).abs() < 1e-9, "mid zoom {}", mid.zoom);
++    }
++
++    #[test]
++    fn lerp_bearing_takes_short_way_forward_through_zero() {
++        // 350° → 10° must sweep forward through 0° (short, +20°), not backward
++        // through 180°. At t=0.5 that is 0° (≡ 360°), NOT 180°.
++        let from = MapCamera {
++            bearing: 350.0,
++            ..MapCamera::new(0.0, 0.0, 3.0).unwrap()
++        };
++        let to = MapCamera {
++            bearing: 10.0,
++            ..MapCamera::new(0.0, 0.0, 3.0).unwrap()
++        };
++        let mid = MapCamera::lerp(from, to, 0.5);
++        // 0° or 360° both acceptable representations of the midpoint.
++        let d0 = mid.bearing;
++        let d360 = (mid.bearing - 360.0).abs();
++        assert!(
++            d0.min(d360) < 1e-9,
++            "bearing midpoint {} should be ~0/360 (short way), not 180",
++            mid.bearing
++        );
++    }
++
++    #[test]
++    fn camera_animation_flyto_samples_endpoints() {
++        let viewport = RenderViewport::new(400, 300, 1.0).unwrap();
++        let from = MapCamera::new(10.0, 20.0, 4.0).unwrap();
++        let to = MapCamera::new(30.0, 60.0, 8.0).unwrap();
++        let anim = CameraAnimation::FlyTo { from, to };
++        let s0 = anim.sample(viewport, 0.0).unwrap();
++        let s1 = anim.sample(viewport, 1.0).unwrap();
++        assert!((s0.center_lat - from.center_lat).abs() < 1e-9 && (s0.zoom - from.zoom).abs() < 1e-9);
++        assert!((s1.center_lat - to.center_lat).abs() < 1e-9 && (s1.zoom - to.zoom).abs() < 1e-9);
++    }
++
++    #[test]
++    fn camera_animation_zoomabout_pins_anchor_at_every_t() {
++        // The geo point under the anchor before the animation must keep projecting to
++        // the anchor pixel at every sampled t (drift-free pin), and t=1 reaches to_zoom.
++        let viewport = RenderViewport::new(400, 300, 1.0).unwrap();
++        let from = MapCamera {
++            bearing: 30.0,
++            ..MapCamera::new(45.0, 5.0, 4.0).unwrap()
++        };
++        let anchor_px = (280.0, 110.0);
++        let to_zoom = 7.0;
++        let anim = CameraAnimation::ZoomAbout {
++            from,
++            anchor_px,
++            to_zoom,
++        };
++        let pinned = screen_to_geo(from, viewport, anchor_px).unwrap();
++
++        for &t in &[0.0, 0.25, 0.5, 0.75, 1.0] {
++            let cam = anim.sample(viewport, t).unwrap();
++            let back = project_geo_to_screen(cam, viewport, pinned).unwrap();
++            assert!(
++                (back.0 - anchor_px.0).abs() <= 1e-2 && (back.1 - anchor_px.1).abs() <= 1e-2,
++                "pin drifted at t={t}: ({}, {}) vs ({}, {})",
++                back.0,
++                back.1,
++                anchor_px.0,
++                anchor_px.1
++            );
++        }
++        // t=1 reaches to_zoom; t=0 leaves zoom unchanged (equals `from`).
++        assert!((anim.sample(viewport, 1.0).unwrap().zoom - to_zoom).abs() < 1e-9);
++        let at0 = anim.sample(viewport, 0.0).unwrap();
++        assert!((at0.zoom - from.zoom).abs() < 1e-9);
++        assert!(
++            (at0.center_lat - from.center_lat).abs() < 1e-6
++                && (at0.center_lon - from.center_lon).abs() < 1e-6,
++            "t=0 should equal `from`"
++        );
++    }
++
+     #[test]
+     fn rejects_invalid_viewport_and_camera() {
+         assert!(matches!(
+diff --git a/crates/osm-renderer/src/clustering.rs b/crates/osm-renderer/src/clustering.rs
+index 434f3aa..a4d9597 100644
+--- a/crates/osm-renderer/src/clustering.rs
++++ b/crates/osm-renderer/src/clustering.rs
+@@ -105,6 +105,24 @@ pub fn cluster(points: &[ClusterPoint], params: &ClusterParams) -> Vec<ClusterGr
+         .collect()
+ }
+ 
++/// Whether the `tapped` marker ids are NO LONGER all in a single [`ClusterGroup`] —
++/// i.e. the originally-tapped cluster has broken apart.
++///
++/// Returns `false` only when some single group contains EVERY tapped id (still one
++/// cluster); `true` when they span more than one group or any became a singleton.
++/// An empty `tapped`, or ids absent from every group, reports `true` (trivially not
++/// all-in-one). Used by the dissolve-zoom scan to find the zoom at which a tapped
++/// cluster splits when the whole layer is re-clustered.
++pub fn members_separated(groups: &[ClusterGroup], tapped: &[MarkerId]) -> bool {
++    if tapped.is_empty() {
++        return true;
++    }
++    let all_in_one_group = groups
++        .iter()
++        .any(|group| tapped.iter().all(|id| group.member_ids.contains(id)));
++    !all_in_one_group
++}
++
+ /// Returns the `(cell_x, cell_y)` a point falls in for the given radius.
+ fn cell_of(point: &ClusterPoint, radius_px: f64) -> (i64, i64) {
+     (
+@@ -384,4 +402,38 @@ mod tests {
+         let groups = cluster(&[], &radial(100.0, 2));
+         assert!(groups.is_empty());
+     }
++
++    #[test]
++    fn members_separated_detects_break_apart() {
++        // All tapped ids in ONE group → not separated.
++        let one = [ClusterGroup {
++            member_ids: vec![1, 2, 3],
++        }];
++        assert!(!members_separated(&one, &[1, 2, 3]));
++
++        // Tapped ids split across two groups → separated.
++        let two = [
++            ClusterGroup {
++                member_ids: vec![1, 2],
++            },
++            ClusterGroup {
++                member_ids: vec![3],
++            },
++        ];
++        assert!(members_separated(&two, &[1, 2, 3]));
++
++        // Some became singletons → separated.
++        let singletons = [
++            ClusterGroup {
++                member_ids: vec![1],
++            },
++            ClusterGroup {
++                member_ids: vec![2],
++            },
++            ClusterGroup {
++                member_ids: vec![3],
++            },
++        ];
++        assert!(members_separated(&singletons, &[1, 2, 3]));
++    }
+ }
+diff --git a/crates/osm-renderer/src/lib.rs b/crates/osm-renderer/src/lib.rs
+index 85b17f3..ff8f1cc 100644
+--- a/crates/osm-renderer/src/lib.rs
++++ b/crates/osm-renderer/src/lib.rs
+@@ -14,14 +14,14 @@ pub mod tile_plan;
+ 
+ pub use anim::{ClusterAnimationConfig, ease, lerp_z0};
+ pub use camera::{
+-    MapCamera, RenderViewport, VisibleTile, position_tile, project_geo_to_screen, screen_to_geo,
+-    visible_tiles,
++    CameraAnimation, MapCamera, RenderViewport, VisibleTile, position_tile, project_geo_to_screen,
++    screen_to_geo, visible_tiles,
+ };
+ pub use cluster_transition::{
+     GroupSnapshot, LayerGrouping, MarkerTransition, cluster_centroid, diff_transitions,
+     groupings_topologically_equal, layer_fingerprints, topology_fingerprint,
+ };
+-pub use clustering::{ClusterGroup, ClusterParams, ClusterPoint, cluster};
++pub use clustering::{ClusterGroup, ClusterParams, ClusterPoint, cluster, members_separated};
+ pub use error::RenderError;
+ pub use hit_test::{HitCandidate, HitTarget, MarkerFootprint, hit_test};
+ pub use layer::{LayerCommon, LayerId, LayerStack, MapLayer, MarkerLayer, TileLayer, VectorLayer};
+diff --git a/crates/osm-tile-engine/examples/desktop.rs b/crates/osm-tile-engine/examples/desktop.rs
+index 33f01b6..429aee2 100644
+--- a/crates/osm-tile-engine/examples/desktop.rs
++++ b/crates/osm-tile-engine/examples/desktop.rs
+@@ -33,7 +33,7 @@ use osm_renderer::{
+     ClusterOptions, ClusterRadius, DefaultPointStyle, GeoPoint, LayerId, Marker, MarkerFilter,
+     MarkerIcon, MarkerLayer, MarkerOptions, MarkerShape, RgbaColor,
+ };
+-use osm_renderer::RenderViewport;
++use osm_renderer::{CameraAnimation, RenderViewport};
+ use osm_tile_engine::HitTarget;
+ use osm_tile_engine::MapCamera;
+ use osm_tile_engine::android_renderer::{
+@@ -72,9 +72,20 @@ const ROTATE_SENSITIVITY_DEG: f64 = 0.3;
+ // A left press+release that never moved more than this many physical px is a tap
+ // (hit-test), not a drag (pan). Above it, the gesture is a pan and taps are ignored.
+ const TAP_MAX_MOVE_PX: f64 = 6.0;
+-// Zoom levels a cluster tap adds in one step toward the tapped point. I4 will replace
+-// this single step with a smooth "zoom until the cluster splits" animation.
++// Zoom levels a cluster tap adds in one step toward the tapped point (instant
++// fallback when camera animation is off / mid-animation / no dissolve target).
+ const CLUSTER_TAP_ZOOM_STEP: f64 = 1.0;
++// Duration of the animated cluster dissolve-zoom (cursor-anchored ZoomAbout).
++const CLUSTER_DISSOLVE_MS: u64 = 400;
++// Duration of an animated fly-to (teleport presets / Reset view).
++const CAMERA_FLYTO_MS: u64 = 600;
++
++// Smoothstep easing (ease-in-out) for the camera-animation driver, on already-clamped
++// `t ∈ [0, 1]`. Matches the shape of `Easing::EaseInOut` without importing it.
++fn ease_smoothstep(t: f64) -> f64 {
++    t * t * (3.0 - 2.0 * t)
++}
++
+ // Bearing step (degrees) for the HUD rotate-left / rotate-right buttons.
+ const ROTATE_BUTTON_STEP_DEG: f64 = 15.0;
+ // HUD right-panel width in logical points (egui works in points). The physical
+@@ -1020,6 +1031,12 @@ struct DesktopMap {
+     moved_since_press: bool,
+     // Last tap hit-test outcome, shown in the HUD ("marker <id>" / "cluster (<n>)").
+     last_hit: Option<String>,
++    // Camera-animation driver: when true, cluster taps animate a dissolve-zoom and
++    // teleport/reset presets fly-to instead of jumping instantly.
++    camera_anim_enabled: bool,
++    // Active camera animation: (animation, start instant, duration). Sampled each
++    // frame; cleared at completion or on manual input (drag/rotate/wheel).
++    camera_anim: Option<(CameraAnimation, Instant, Duration)>,
+     // Latest keyboard modifier state; Shift/Ctrl + drag rotates instead of pans.
+     modifiers: ModifiersState,
+     // Tile source format, shown in the HUD.
+@@ -1060,6 +1077,8 @@ impl DesktopMap {
+             press_origin: None,
+             moved_since_press: false,
+             last_hit: None,
++            camera_anim_enabled: true,
++            camera_anim: None,
+             modifiers: ModifiersState::empty(),
+             format: TileFormat::Raster,
+             egui_ctx: None,
+@@ -1089,13 +1108,109 @@ impl DesktopMap {
+         let Some(renderer) = self.renderer.as_ref() else {
+             return;
+         };
+-        renderer.set_camera(MapCamera {
++        renderer.set_camera(self.current_camera());
++    }
++
++    // The camera mirrored by the app's scalar fields (pitch fixed at 0).
++    fn current_camera(&self) -> MapCamera {
++        MapCamera {
+             center_lat: self.center_lat,
+             center_lon: self.center_lon,
+             zoom: self.zoom,
+             bearing: self.bearing,
+             pitch: 0.0,
+-        });
++        }
++    }
++
++    // The render viewport (surface size/density + the HUD content inset) the worker
++    // uses each frame — needed to sample a `ZoomAbout` animation's pin. `None` until a
++    // surface size is known.
++    fn current_viewport(&self) -> Option<RenderViewport> {
++        let window = self.window.as_ref()?;
++        let size = window.inner_size();
++        if size.width == 0 || size.height == 0 {
++            return None;
++        }
++        let density = window.scale_factor();
++        RenderViewport::new(size.width, size.height, density)
++            .and_then(|viewport| {
++                viewport.with_content_insets(0.0, 0.0, HUD_PANEL_WIDTH_LOGICAL * density, 0.0)
++            })
++            .ok()
++    }
++
++    // Start a camera animation now (replaces any active one).
++    fn start_camera_anim(&mut self, anim: CameraAnimation, duration: Duration) {
++        self.camera_anim = Some((anim, Instant::now(), duration));
++    }
++
++    // Advance the active camera animation to `now`, writing the sampled camera into the
++    // app's scalar fields and pushing it. Cleared when progress reaches 1.0. Runs once
++    // per rendered frame (from `run_egui_frame`).
++    fn advance_camera_animation(&mut self) {
++        let Some((anim, start, duration)) = self.camera_anim else {
++            return;
++        };
++        let Some(viewport) = self.current_viewport() else {
++            return;
++        };
++        let secs = duration.as_secs_f64();
++        let t_raw = if secs > 0.0 {
++            (start.elapsed().as_secs_f64() / secs).clamp(0.0, 1.0)
++        } else {
++            1.0
++        };
++        let t = ease_smoothstep(t_raw);
++        match anim.sample(viewport, t) {
++            Ok(cam) => {
++                self.center_lat = cam.center_lat;
++                self.center_lon = cam.center_lon;
++                self.zoom = cam.zoom;
++                self.bearing = cam.bearing;
++                self.send_camera();
++            }
++            Err(error) => {
++                log::warn!("camera animation sample failed: {error}");
++                self.camera_anim = None;
++                return;
++            }
++        }
++        if t_raw >= 1.0 {
++            self.camera_anim = None;
++        }
++    }
++
++    // Fly-to `to` when camera animation is enabled, else jump instantly. Used by the
++    // HUD teleport presets and Reset view (the general fly-to path).
++    fn fly_or_jump_to(&mut self, to: MapCamera) {
++        if self.camera_anim_enabled {
++            let from = self.current_camera();
++            self.start_camera_anim(
++                CameraAnimation::FlyTo { from, to },
++                Duration::from_millis(CAMERA_FLYTO_MS),
++            );
++        } else {
++            self.center_lat = to.center_lat;
++            self.center_lon = to.center_lon;
++            self.zoom = to.zoom;
++            self.bearing = to.bearing;
++            self.send_camera();
++        }
++    }
++
++    // I2 instant cursor-anchored single-step zoom toward the cursor (cluster-tap
++    // fallback when animation is off / mid-animation / no dissolve target).
++    fn cluster_zoom_step_instant(&mut self) {
++        let new_zoom = (self.zoom + CLUSTER_TAP_ZOOM_STEP).clamp(MIN_ZOOM, MAX_ZOOM);
++        match self.zoomed_camera_about_cursor(new_zoom) {
++            Some(camera) => {
++                self.center_lat = camera.center_lat;
++                self.center_lon = camera.center_lon;
++                self.zoom = camera.zoom;
++            }
++            None => self.zoom = new_zoom,
++        }
++        self.send_camera();
+     }
+ 
+     // Compute a cursor-anchored zoom to `new_zoom`, keeping the geo point under
+@@ -1162,18 +1277,32 @@ impl DesktopMap {
+             }
+             Some(HitTarget::Cluster { members }) => {
+                 let count = members.len();
+-                // One immediate cursor-anchored zoom step toward the cluster. The
+-                // smooth "zoom until it splits" animation is deferred to I4.
+-                let new_zoom = (self.zoom + CLUSTER_TAP_ZOOM_STEP).clamp(MIN_ZOOM, MAX_ZOOM);
+-                match self.zoomed_camera_about_cursor(new_zoom) {
+-                    Some(camera) => {
+-                        self.center_lat = camera.center_lat;
+-                        self.center_lon = camera.center_lon;
+-                        self.zoom = camera.zoom;
++                if self.camera_anim.is_some() {
++                    // Mid-animation: ignore cluster taps so a running dissolve/fly-to
++                    // isn't interrupted (the user can still drag to cancel it).
++                } else if self.camera_anim_enabled {
++                    // Animate a cursor-anchored zoom to the dissolve zoom — where the
++                    // whole layer re-clustered no longer keeps these members in one
++                    // group. Fall back to the instant step if no target is resolvable.
++                    match self
++                        .renderer
++                        .as_ref()
++                        .and_then(|renderer| renderer.cluster_dissolve_zoom(&members))
++                    {
++                        Some(target_zoom) => self.start_camera_anim(
++                            CameraAnimation::ZoomAbout {
++                                from: self.current_camera(),
++                                anchor_px: (self.cursor.x, self.cursor.y),
++                                to_zoom: (target_zoom as f64).clamp(MIN_ZOOM, MAX_ZOOM),
++                            },
++                            Duration::from_millis(CLUSTER_DISSOLVE_MS),
++                        ),
++                        None => self.cluster_zoom_step_instant(),
+                     }
+-                    None => self.zoom = new_zoom,
++                } else {
++                    // Animation disabled: keep the I2 instant single-step behavior.
++                    self.cluster_zoom_step_instant();
+                 }
+-                self.send_camera();
+                 self.last_hit = Some(format!("cluster ({count})"));
+             }
+             None => self.last_hit = None,
+@@ -1198,6 +1327,9 @@ impl DesktopMap {
+         let Some(ctx) = self.egui_ctx.clone() else {
+             return;
+         };
++        // Advance any active camera animation before building the UI, so the HUD shows
++        // the tweened camera and the trailing send_camera ships it.
++        self.advance_camera_animation();
+         let raw_input = match self.egui_state.as_mut() {
+             Some(state) => state.take_egui_input(&window),
+             None => return,
+@@ -1753,6 +1885,7 @@ impl DesktopMap {
+                     "last tap: {}",
+                     self.last_hit.as_deref().unwrap_or("—")
+                 ));
++                ui.checkbox(&mut self.camera_anim_enabled, "Animate camera");
+ 
+                 ui.label("Rotation");
+                 ui.horizontal_wrapped(|ui| {
+@@ -1796,18 +1929,27 @@ impl DesktopMap {
+                 ui.horizontal_wrapped(|ui| {
+                     for &(name, lat, lon) in TELEPORTS {
+                         if ui.button(name).clicked() {
+-                            self.center_lat = lat;
+-                            self.center_lon = lon;
++                            // Fly to the preset (center only; keep current zoom/bearing)
++                            // when animation is on, else jump instantly.
++                            let to = MapCamera {
++                                center_lat: lat,
++                                center_lon: lon,
++                                ..self.current_camera()
++                            };
++                            self.fly_or_jump_to(to);
+                         }
+                     }
+                 });
+ 
+                 ui.horizontal_wrapped(|ui| {
+                     if ui.button("Reset view").clicked() {
+-                        self.center_lat = 0.0;
+-                        self.center_lon = 0.0;
+-                        self.zoom = DEFAULT_ZOOM;
+-                        self.send_camera();
++                        let to = MapCamera {
++                            center_lat: 0.0,
++                            center_lon: 0.0,
++                            zoom: DEFAULT_ZOOM,
++                            ..self.current_camera()
++                        };
++                        self.fly_or_jump_to(to);
+                     }
+                 });
+             });
+@@ -2158,6 +2300,9 @@ impl ApplicationHandler for DesktopMap {
+             }
+             WindowEvent::CursorMoved { position, .. } => {
+                 if self.dragging && !consumed {
++                    // Manual drag-pan / shift-rotate cancels any running camera
++                    // animation so the user regains control without fighting the tween.
++                    self.camera_anim = None;
+                     let dx = position.x - self.cursor.x;
+                     let dy = position.y - self.cursor.y;
+                     let rotate = self.modifiers.shift_key() || self.modifiers.control_key();
+@@ -2241,6 +2386,8 @@ impl ApplicationHandler for DesktopMap {
+             }
+             // Gated on `!consumed` so scrolling over the HUD doesn't also zoom.
+             WindowEvent::MouseWheel { delta, .. } if !consumed => {
++                // Manual wheel-zoom cancels any running camera animation.
++                self.camera_anim = None;
+                 // One wheel notch ~= one quarter zoom level; approximate.
+                 let steps = match delta {
+                     MouseScrollDelta::LineDelta(_, y) => f64::from(y),
+diff --git a/crates/osm-tile-engine/src/android_renderer.rs b/crates/osm-tile-engine/src/android_renderer.rs
+index bea8c59..00c83b9 100644
+--- a/crates/osm-tile-engine/src/android_renderer.rs
++++ b/crates/osm-tile-engine/src/android_renderer.rs
+@@ -939,6 +939,21 @@ impl AndroidMapRenderer {
+             .flatten()
+     }
+ 
++    /// The zoom at which the tapped cluster (`members`) breaks apart when its whole
++    /// claiming layer is re-clustered — the target zoom for an animated dissolve-zoom.
++    /// Runs on the CALLER thread off the published snapshot (same lock discipline as
++    /// [`hit_test_at`](Self::hit_test_at)): lock, clone the model `Arc`, release, then
++    /// scan. `None` when no clustering layer owns the members (empty slice, stale ids,
++    /// or the owning layer no longer clusters). Not suppressed during a transition —
++    /// it reads only geo positions + grouping params, not interpolated screen state.
++    pub fn cluster_dissolve_zoom(&self, members: &[MarkerId]) -> Option<u32> {
++        let model = {
++            let published = self.hit_state.lock().ok()?;
++            published.model.clone()
++        };
++        model.dissolve_zoom_for(members)
++    }
++
+     /// Update a marker's authoritative stored position (AC-8). Flows through the
+     /// same `RenderCommand` channel as the other marker mutators; the worker
+     /// bumps the store generation so the AC-25 dirty gate rebuilds once next
+diff --git a/crates/osm-tile-engine/src/marker_render/hit_model.rs b/crates/osm-tile-engine/src/marker_render/hit_model.rs
+index 69dc8bc..2076697 100644
+--- a/crates/osm-tile-engine/src/marker_render/hit_model.rs
++++ b/crates/osm-tile-engine/src/marker_render/hit_model.rs
+@@ -16,7 +16,12 @@
+ //! [`build_marker_instances`]: super::pipeline::build_marker_instances
+ //! [`MarkerStore`]: osm_renderer::MarkerStore
+ 
+-use osm_renderer::{GeoPoint, HitCandidate, MapProjection, Marker, MarkerId};
++use osm_renderer::{
++    ClusterAlgorithm, ClusterParams, ClusterPoint, ClusterRadius, GeoPoint, HitCandidate,
++    MapProjection, Marker, MarkerId, TileId, cluster, members_separated,
++};
++
++use super::pipeline::resolve_cluster_radius_px;
+ 
+ /// One individual (non-clustered) marker as it was emitted, owning a clone of the
+ /// backing [`Marker`] so the footprint (point/anchor/icon/size) can be resolved
+@@ -41,6 +46,104 @@ pub(crate) struct HitCluster {
+     on_top: bool,
+ }
+ 
++/// Per-clustering-layer context captured during a rebuild so the cluster
++/// dissolve-zoom (the zoom at which a tapped cluster breaks apart) can be computed
++/// LAZILY on tap — re-clustering the WHOLE layer at trial zooms — instead of eagerly
++/// per rebuild for every cluster.
++///
++/// `points_z0` holds EVERY claimed marker of the layer (not just one cluster's
++/// members) at its UN-scaled zoom-0 world-pixel position, because a grid re-bucket
++/// re-partitions all of them: the tapped members separate only relative to the rest.
++#[derive(Debug, Clone)]
++pub(crate) struct LayerClusterContext {
++    /// All claimed markers of the layer: `(id, un-scaled z0 world-px, clusterable)`.
++    points_z0: Vec<(MarkerId, (f64, f64), bool)>,
++    radius: ClusterRadius,
++    algorithm: ClusterAlgorithm,
++    min_points: usize,
++    /// `ClusterOptions::max_zoom` — clustering stops above this.
++    cluster_max_zoom: u32,
++    /// `MarkerLayer::max_zoom` — the layer stops contributing above this.
++    layer_max_zoom: u32,
++    /// Reference latitude captured at rebuild, for `Meters`-radius resolution.
++    focal_lat: f64,
++    /// Snapped zoom at capture; the dissolve scan starts at `from_zoom + 1`.
++    from_zoom: u32,
++}
++
++impl LayerClusterContext {
++    #[allow(clippy::too_many_arguments)]
++    pub(crate) fn new(
++        points_z0: Vec<(MarkerId, (f64, f64), bool)>,
++        radius: ClusterRadius,
++        algorithm: ClusterAlgorithm,
++        min_points: usize,
++        cluster_max_zoom: u32,
++        layer_max_zoom: u32,
++        focal_lat: f64,
++        from_zoom: u32,
++    ) -> Self {
++        Self {
++            points_z0,
++            radius,
++            algorithm,
++            min_points,
++            cluster_max_zoom,
++            layer_max_zoom,
++            focal_lat,
++            from_zoom,
++        }
++    }
++
++    fn contains(&self, id: MarkerId) -> bool {
++        self.points_z0.iter().any(|(pid, _, _)| *pid == id)
++    }
++}
++
++/// The zoom at which the `tapped` cluster members are no longer all in ONE group when
++/// the whole layer is re-clustered — a PURE scan, unit-testable without the worker.
++///
++/// Linear scan (NOT binary) `z` in `from_zoom+1 ..= cap`, where `cap = min(cluster/
++/// layer max_zoom) + 1` clamped to [`TileId::MAX_ZOOM`] (both gate `clusters_at`, so
++/// above either ceiling the layer no longer clusters ⇒ dissolved). For each `z`, every
++/// point is projected to `z0 · 2^z` world-px (matching the pipeline's grouping scale),
++/// re-clustered, and tested with [`members_separated`]. Returns the first separating
++/// `z`, else the cap. Binary search would be wrong: a `Meters` radius is
++/// zoom-invariant, so the grouping is flat and only "separates" at the cap.
++pub(crate) fn dissolve_zoom(ctx: &LayerClusterContext, tapped: &[MarkerId]) -> u32 {
++    let ceiling = ctx.cluster_max_zoom.min(ctx.layer_max_zoom);
++    let cap = (ceiling + 1).min(TileId::MAX_ZOOM);
++    let mut z = ctx.from_zoom + 1;
++    while z <= cap {
++        // world(p, z) = world(p, 0) · 2^z — the same scale the pipeline uses for the
++        // grouping distance test (z ≤ MAX_ZOOM = 30, so 1u64<<z fits exactly).
++        let zoom_scale = (1u64 << z) as f64;
++        let points: Vec<ClusterPoint> = ctx
++            .points_z0
++            .iter()
++            .map(|&(id, (x, y), clusterable)| ClusterPoint {
++                id,
++                world_px: (x * zoom_scale, y * zoom_scale),
++                clusterable,
++            })
++            .collect();
++        let radius_px = resolve_cluster_radius_px(ctx.radius, ctx.focal_lat, z);
++        let groups = cluster(
++            &points,
++            &ClusterParams {
++                radius_px,
++                min_points: ctx.min_points,
++                algorithm: ctx.algorithm,
++            },
++        );
++        if members_separated(&groups, tapped) {
++            return z;
++        }
++        z += 1;
++    }
++    cap
++}
++
+ /// An owned snapshot of one rebuild's individual markers + cluster representatives,
+ /// publishable cross-thread and convertible to borrowed [`HitCandidate`]s for the
+ /// pure [`osm_renderer::hit_test`].
+@@ -48,6 +151,8 @@ pub(crate) struct HitCluster {
+ pub(crate) struct HitModelSnapshot {
+     markers: Vec<HitMarker>,
+     clusters: Vec<HitCluster>,
++    /// One entry per clustering layer, for the lazy cluster dissolve-zoom.
++    layer_contexts: Vec<LayerClusterContext>,
+ }
+ 
+ impl HitModelSnapshot {
+@@ -63,9 +168,24 @@ impl HitModelSnapshot {
+         Self {
+             markers: Vec::with_capacity(n),
+             clusters: Vec::new(),
++            layer_contexts: Vec::new(),
+         }
+     }
+ 
++    /// Record one clustering layer's dissolve-zoom context (see [`LayerClusterContext`]).
++    pub(crate) fn push_layer_context(&mut self, ctx: LayerClusterContext) {
++        self.layer_contexts.push(ctx);
++    }
++
++    /// Dissolve zoom for a tapped cluster: find the clustering layer whose captured
++    /// point set contains `members[0]`, then scan for the zoom at which those members
++    /// no longer share one group. `None` when `members` is empty or no layer owns them.
++    pub(crate) fn dissolve_zoom_for(&self, members: &[MarkerId]) -> Option<u32> {
++        let first = members.first().copied()?;
++        let ctx = self.layer_contexts.iter().find(|c| c.contains(first))?;
++        Some(dissolve_zoom(ctx, members))
++    }
++
+     /// Record an individual marker exactly as emitted (a clone of the store marker
+     /// plus its resolved layer `z_index` and selection state).
+     pub(crate) fn push_marker(&mut self, marker: &Marker, z_index: i32, is_selected: bool) {
+@@ -150,3 +270,92 @@ impl HitCluster {
+         self.size_px
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    // Marker z0 world-pixel position for the fixtures.
++    fn z0(lat: f64, lon: f64) -> (f64, f64) {
++        MapProjection::WebMercator
++            .project_to_world_pixels(GeoPoint::new(lat, lon).unwrap(), 0)
++            .unwrap()
++    }
++
++    #[test]
++    fn dissolve_zoom_pixels_radius_returns_separation_zoom() {
++        // Three markers at lon 0.0 / 0.5 / 1.0 (lat 0) captured while clustered at
++        // from_zoom 3 with a Pixels radius. As zoom rises, world-px separation grows
++        // (× 2^z) against the FIXED pixel radius, so the group must split at some
++        // higher zoom; assert `dissolve_zoom` finds it and it is > from_zoom.
++        let ctx = LayerClusterContext::new(
++            vec![
++                (1, z0(0.0, 0.0), true),
++                (2, z0(0.0, 0.5), true),
++                (3, z0(0.0, 1.0), true),
++            ],
++            ClusterRadius::Pixels(60.0),
++            ClusterAlgorithm::Radial,
++            2,
++            20, // cluster_max_zoom
++            20, // layer_max_zoom
++            0.0,
++            3, // from_zoom
++        );
++        let tapped = [1, 2, 3];
++        // Sanity: still one group at from_zoom (they were captured clustered).
++        assert!(!members_separated_at(&ctx, &tapped, ctx.from_zoom));
++        let z = dissolve_zoom(&ctx, &tapped);
++        assert!(z > 3, "must separate above from_zoom, got {z}");
++        assert!(z <= 21, "within the cap");
++        // At the returned zoom the members really are separated, and NOT at z-1.
++        assert!(members_separated_at(&ctx, &tapped, z));
++        assert!(!members_separated_at(&ctx, &tapped, z - 1));
++    }
++
++    #[test]
++    fn dissolve_zoom_meters_radius_returns_cap() {
++        // A Meters radius is zoom-invariant (points and radius both scale by 2^z), so
++        // the grouping never changes with zoom → the scan never separates and returns
++        // the cap = min(cluster_max_zoom, layer_max_zoom) + 1.
++        let ctx = LayerClusterContext::new(
++            vec![
++                (1, z0(10.0, 20.0), true),
++                (2, z0(10.0, 20.0005), true),
++            ],
++            ClusterRadius::Meters(500.0),
++            ClusterAlgorithm::Radial,
++            2,
++            12, // cluster_max_zoom
++            15, // layer_max_zoom
++            10.0,
++            4, // from_zoom
++        );
++        assert_eq!(dissolve_zoom(&ctx, &[1, 2]), 13, "cap = min(12,15)+1");
++    }
++
++    // Test helper mirroring one scan step, so the assertions above can check a
++    // specific zoom without exposing the internals.
++    fn members_separated_at(ctx: &LayerClusterContext, tapped: &[MarkerId], z: u32) -> bool {
++        let zoom_scale = (1u64 << z) as f64;
++        let points: Vec<ClusterPoint> = ctx
++            .points_z0
++            .iter()
++            .map(|&(id, (x, y), clusterable)| ClusterPoint {
++                id,
++                world_px: (x * zoom_scale, y * zoom_scale),
++                clusterable,
++            })
++            .collect();
++        let radius_px = resolve_cluster_radius_px(ctx.radius, ctx.focal_lat, z);
++        let groups = cluster(
++            &points,
++            &ClusterParams {
++                radius_px,
++                min_points: ctx.min_points,
++                algorithm: ctx.algorithm,
++            },
++        );
++        members_separated(&groups, tapped)
++    }
++}
+diff --git a/crates/osm-tile-engine/src/marker_render/pipeline.rs b/crates/osm-tile-engine/src/marker_render/pipeline.rs
+index 7562114..988789b 100644
+--- a/crates/osm-tile-engine/src/marker_render/pipeline.rs
++++ b/crates/osm-tile-engine/src/marker_render/pipeline.rs
+@@ -462,6 +462,7 @@ pub(crate) fn build_marker_instances(
+                     &markers,
+                     &layer.cluster_style,
+                     opts,
++                    layer.max_zoom,
+                     z_index,
+                     opacity,
+                     snapped_zoom,
+@@ -525,7 +526,11 @@ pub(crate) fn build_marker_instances(
+ /// `radius` is already validated finite & strictly positive by
+ /// `ClusterOptions::validate` (AC-6), and `focal_lat`/`snapped_zoom` come from a
+ /// validated camera, so the `meters_per_pixel` inputs are in range.
+-fn resolve_cluster_radius_px(radius: ClusterRadius, focal_lat: f64, snapped_zoom: u32) -> f64 {
++pub(crate) fn resolve_cluster_radius_px(
++    radius: ClusterRadius,
++    focal_lat: f64,
++    snapped_zoom: u32,
++) -> f64 {
+     match radius {
+         ClusterRadius::Pixels(px) => px as f64,
+         ClusterRadius::Meters(m) => {
+@@ -568,6 +573,9 @@ fn push_clustered_layer(
+     markers: &[&Marker],
+     cluster_style: &ClusterStyle,
+     opts: ClusterOptions,
++    // The claiming layer's `max_zoom` — captured into the dissolve-zoom context (with
++    // `opts.max_zoom`, both gate `clusters_at`), NOT used for the emit at `snapped_zoom`.
++    layer_max_zoom: u32,
+     z_index: i32,
+     opacity: f32,
+     snapped_zoom: u32,
+@@ -592,6 +600,9 @@ fn push_clustered_layer(
+     // alloc / one hash per marker) — keyed lookups for centroid/lat averaging and
+     // singleton re-emit.
+     let mut by_id: HashMap<MarkerId, (f64, f64, &Marker)> = HashMap::with_capacity(markers.len());
++    // ALL claimed markers at UN-scaled z0 world-px + clusterable, for the lazy
++    // dissolve-zoom re-clustering (which re-buckets the whole layer at trial zooms).
++    let mut points_z0: Vec<(MarkerId, (f64, f64), bool)> = Vec::with_capacity(markers.len());
+     for &marker in markers {
+         // Defensive: validated markers always project, so a failure just drops it
+         // (same as `marker_to_instance` returning `None`).
+@@ -600,14 +611,30 @@ fn push_clustered_layer(
+         else {
+             continue;
+         };
++        let clusterable = marker.is_clusterable(store.is_selected(marker.id));
+         points.push(ClusterPoint {
+             id: marker.id,
+             world_px: (z0_x * zoom_scale, z0_y * zoom_scale),
+-            clusterable: marker.is_clusterable(store.is_selected(marker.id)),
++            clusterable,
+         });
+         by_id.insert(marker.id, (z0_x, z0_y, marker));
++        points_z0.push((marker.id, (z0_x, z0_y), clusterable));
+     }
+ 
++    // Capture this layer's dissolve-zoom context (all claimed markers, the grouping
++    // params, and both ceilings) so a tap can lazily re-cluster the whole layer to
++    // find where the tapped cluster splits — without re-running this per rebuild.
++    hit_model.push_layer_context(super::hit_model::LayerClusterContext::new(
++        points_z0,
++        opts.radius,
++        opts.algorithm,
++        opts.min_points,
++        opts.max_zoom,
++        layer_max_zoom,
++        focal_lat,
++        snapped_zoom,
++    ));
++
+     // Meters→px conversion lives HERE, at the caller, so `clustering` stays
+     // pixel-only (AC-7). Both the points (world_px) and the radius scale with
+     // `2^snapped_zoom`, so `world_px / radius_px` is constant across zoom and the

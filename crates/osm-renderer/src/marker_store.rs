@@ -58,19 +58,26 @@ impl MarkerStore {
 
     /// Remove a marker by id, returning it if present.
     ///
-    /// Bumps only when a marker was actually removed (bump-on-change).
+    /// Also drops the marker from the selection set so a removed-while-selected id
+    /// cannot linger (a ghost that `is_selected`/`selected_ids` would leak forever).
+    /// Bumps only when a marker was actually removed (bump-on-change); the selection
+    /// cleanup rides along with that bump — it does not add a second bump, and an
+    /// absent id changes nothing and does not bump.
     pub fn remove(&mut self, id: MarkerId) -> Option<Marker> {
         let removed = self.markers.remove(&id);
         if removed.is_some() {
+            self.selected.remove(&id);
             self.generation += 1;
         }
         removed
     }
 
-    /// Remove all markers. Bumps only when the store was non-empty.
+    /// Remove all markers, and with them all selection state (a stale selected id must
+    /// not survive its marker). Bumps only when the store was non-empty.
     pub fn clear(&mut self) {
         if !self.markers.is_empty() {
             self.markers.clear();
+            self.selected.clear();
             self.generation += 1;
         }
     }
@@ -370,6 +377,26 @@ mod tests {
         let mut ids: Vec<MarkerId> = store.selected_ids().collect();
         ids.sort_unstable();
         assert_eq!(ids, vec![1, 2]);
+    }
+
+    #[test]
+    fn remove_and_clear_drop_selection_state() {
+        // Removing (or clearing) a SELECTED marker must not leave a ghost id in the
+        // selection set — `is_selected`/`selected_ids` would otherwise leak it forever.
+        let mut store = MarkerStore::new();
+        store.upsert_many([marker(1, "a"), marker(2, "b")]);
+        store.select(1);
+        store.select(2);
+
+        // remove drops that id's selection.
+        assert!(store.remove(1).is_some());
+        assert!(!store.is_selected(1), "removed marker must not stay selected");
+        assert_eq!(store.selected_ids().collect::<Vec<_>>(), vec![2]);
+
+        // clear empties the whole selection set.
+        store.clear();
+        assert!(!store.is_selected(2));
+        assert_eq!(store.selected_ids().count(), 0);
     }
 
     #[test]

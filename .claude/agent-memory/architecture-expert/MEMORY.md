@@ -6,3 +6,6 @@
 - [Clustering design](project_clustering-design.md) — unify GPU+mobile on one pure grouping module; AC-25-safe snapped-zoom recompute gate.
 - [Marker GPU buffer model](project_marker-gpu-buffer-model.md) — full-rebuild, stacking-ordered, single-R f32 buffer; constraints for Phase-4 dynamic position updates.
 - [Cluster animation runtime](project_cluster-animation-runtime.md) — Phase C: pure diff in renderer, slot-keyed tweens engine-side, two-map member/rep split, direction-gated buffer strategy.
+- [Engine threading model](project_engine-threading-model.md) — AndroidMapRenderer facade + fire-and-forget command channel; worker owns all state; Arc<Mutex> is the only worker→caller publish path.
+- [Hit-test seam](project_hit-test-seam.md) — tap hit-testing: recommend A (owned candidate snapshot captured at rebuild, published Arc<Mutex>, pure fn on caller thread); reject B.
+- [I4 zoom-to-cluster](project_i4-zoom-to-cluster.md) — dissolve-zoom lazy caller-side re-cluster; camera anim = scalar-zoom tween + per-frame zoomed_about (no center lerp); toggle example-local.

@@ -14,13 +14,14 @@ pub mod tile_plan;
 
 pub use anim::{ClusterAnimationConfig, ease, lerp_z0};
 pub use camera::{
-    MapCamera, RenderViewport, VisibleTile, position_tile, project_geo_to_screen, visible_tiles,
+    CameraAnimation, MapCamera, RenderViewport, VisibleTile, position_tile, project_geo_to_screen,
+    screen_to_geo, visible_tiles,
 };
 pub use cluster_transition::{
     GroupSnapshot, LayerGrouping, MarkerTransition, cluster_centroid, diff_transitions,
     groupings_topologically_equal, layer_fingerprints, topology_fingerprint,
 };
-pub use clustering::{ClusterGroup, ClusterParams, ClusterPoint, cluster};
+pub use clustering::{ClusterGroup, ClusterParams, ClusterPoint, cluster, members_separated};
 pub use error::RenderError;
 pub use hit_test::{HitCandidate, HitTarget, MarkerFootprint, hit_test};
 pub use layer::{LayerCommon, LayerId, LayerStack, MapLayer, MarkerLayer, TileLayer, VectorLayer};

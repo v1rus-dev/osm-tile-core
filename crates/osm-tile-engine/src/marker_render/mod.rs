@@ -13,6 +13,7 @@
 //! the module scaffold. T-9 adds the instanced pipeline, WGSL and SDF fragment
 //! shader in the sibling `pipeline` module.
 
+mod hit_model;
 mod pipeline;
 
 // The bench module reads `/proc/cpuinfo` and stands up a headless GPU device; it
@@ -22,6 +23,7 @@ mod pipeline;
 #[cfg(feature = "desktop")]
 pub mod bench;
 
+pub(crate) use hit_model::HitModelSnapshot;
 #[cfg(test)]
 pub(crate) use pipeline::project_marker_anchor_px;
 pub(crate) use pipeline::{

@@ -31,8 +31,10 @@ use std::time::{Duration, Instant};
 
 use osm_renderer::{
     ClusterOptions, ClusterRadius, DefaultPointStyle, GeoPoint, LayerId, Marker, MarkerFilter,
-    MarkerIcon, MarkerLayer, MarkerOptions, MarkerShape, RgbaColor,
+    MarkerIcon, MarkerId, MarkerLayer, MarkerOptions, MarkerShape, RgbaColor,
 };
+use osm_renderer::{CameraAnimation, RenderViewport, screen_to_geo};
+use osm_tile_engine::HitTarget;
 use osm_tile_engine::MapCamera;
 use osm_tile_engine::android_renderer::{
     AndroidMapRenderer, FrameOverlay, TelemetrySnapshot, TileEvent, TileFormat, TilePipelineStage,
@@ -67,6 +69,26 @@ const AUTO_PAN_STEP_DEG: f64 = 0.15;
 const DEFAULT_ZOOM: f64 = 2.0;
 // Degrees of bearing per pixel of horizontal drag when rotating (Shift/Ctrl + drag).
 const ROTATE_SENSITIVITY_DEG: f64 = 0.3;
+// A left press+release that never moved more than this many physical px is a tap
+// (hit-test), not a drag (pan). Above it, the gesture is a pan and taps are ignored.
+const TAP_MAX_MOVE_PX: f64 = 6.0;
+// A left press held (without moving past TAP_MAX_MOVE_PX) at least this long fires a
+// long-press: it hands the client the map coordinate under the cursor + what's on it.
+const LONG_PRESS_MS: u64 = 500;
+// Zoom levels a cluster tap adds in one step toward the tapped point (instant
+// fallback when camera animation is off / mid-animation / no dissolve target).
+const CLUSTER_TAP_ZOOM_STEP: f64 = 1.0;
+// Duration of the animated cluster dissolve-zoom (cursor-anchored ZoomAbout).
+const CLUSTER_DISSOLVE_MS: u64 = 400;
+// Duration of an animated fly-to (teleport presets / Reset view).
+const CAMERA_FLYTO_MS: u64 = 600;
+
+// Smoothstep easing (ease-in-out) for the camera-animation driver, on already-clamped
+// `t ∈ [0, 1]`. Matches the shape of `Easing::EaseInOut` without importing it.
+fn ease_smoothstep(t: f64) -> f64 {
+    t * t * (3.0 - 2.0 * t)
+}
+
 // Bearing step (degrees) for the HUD rotate-left / rotate-right buttons.
 const ROTATE_BUTTON_STEP_DEG: f64 = 15.0;
 // HUD right-panel width in logical points (egui works in points). The physical
@@ -882,6 +904,14 @@ const MARKER_STROKE_RANGE: std::ops::RangeInclusive<f32> = 0.0..=8.0;
 // up to TileId::MAX_ZOOM = 30, but 22 covers every zoom the demo reaches).
 const MARKER_ZOOM_MAX: u32 = 22;
 
+// User-pins layer (long-press drop/remove). A dedicated layer + kind kept separate
+// from the demo groups: its `ByKind(["pin"])` filter renders exactly the pins, never
+// clusters them, and draws them above the group layers.
+const PIN_LAYER_ID: &str = "user-pins";
+const PIN_KIND: &str = "pin";
+// z-index above every group layer (groups use z = ordinal, 1-based) so pins draw on top.
+const PIN_LAYER_Z: i32 = 1_000;
+
 /// How demo markers are scattered relative to the camera center.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum MarkerDistribution {
@@ -1005,6 +1035,25 @@ struct DesktopMap {
     // Pointer state for drag-to-pan (physical pixels).
     cursor: PhysicalPosition<f64>,
     dragging: bool,
+    // Tap-vs-drag detection: where the current left press started (None when no press
+    // is active or egui took it), and whether the pointer has since moved past
+    // `TAP_MAX_MOVE_PX`. A press+release with no move past the threshold is a tap.
+    press_origin: Option<PhysicalPosition<f64>>,
+    moved_since_press: bool,
+    // Long-press tracking (shares press_origin/moved_since_press with the tap machine):
+    // when the left press started, and whether the long-press already fired this press.
+    press_time: Option<Instant>,
+    long_press_fired: bool,
+    // Last tap hit-test outcome, shown in the HUD ("marker <id>" / "cluster (<n>)").
+    last_hit: Option<String>,
+    // Last long-press result (map coordinate + what's under it), shown in the HUD.
+    last_long_press: Option<String>,
+    // Camera-animation driver: when true, cluster taps animate a dissolve-zoom and
+    // teleport/reset presets fly-to instead of jumping instantly.
+    camera_anim_enabled: bool,
+    // Active camera animation: (animation, start instant, duration). Sampled each
+    // frame; cleared at completion or on manual input (drag/rotate/wheel).
+    camera_anim: Option<(CameraAnimation, Instant, Duration)>,
     // Latest keyboard modifier state; Shift/Ctrl + drag rotates instead of pans.
     modifiers: ModifiersState,
     // Tile source format, shown in the HUD.
@@ -1029,6 +1078,10 @@ struct DesktopMap {
     next_marker_id: u64,
     // Monotonic ordinal for auto-naming new groups ("group-N").
     next_group_ordinal: usize,
+    // User-dropped pins (long-press on empty map), separate from the group sets.
+    // Included in `rebuild_all_markers` so a rebuild (zoom/cluster change, group
+    // respawn) preserves them; keyed lookups scan this small collection.
+    user_pins: Vec<Marker>,
 }
 
 impl DesktopMap {
@@ -1042,6 +1095,14 @@ impl DesktopMap {
             bearing: 0.0,
             cursor: PhysicalPosition::new(0.0, 0.0),
             dragging: false,
+            press_origin: None,
+            moved_since_press: false,
+            press_time: None,
+            long_press_fired: false,
+            last_hit: None,
+            last_long_press: None,
+            camera_anim_enabled: true,
+            camera_anim: None,
             modifiers: ModifiersState::empty(),
             format: TileFormat::Raster,
             egui_ctx: None,
@@ -1062,6 +1123,7 @@ impl DesktopMap {
             next_marker_id: 0,
             // "group-1" consumed ordinal 1, so the next added group is "group-2".
             next_group_ordinal: 2,
+            user_pins: Vec::new(),
         }
     }
 
@@ -1071,13 +1133,338 @@ impl DesktopMap {
         let Some(renderer) = self.renderer.as_ref() else {
             return;
         };
-        renderer.set_camera(MapCamera {
+        renderer.set_camera(self.current_camera());
+    }
+
+    // The camera mirrored by the app's scalar fields (pitch fixed at 0).
+    fn current_camera(&self) -> MapCamera {
+        MapCamera {
             center_lat: self.center_lat,
             center_lon: self.center_lon,
             zoom: self.zoom,
             bearing: self.bearing,
             pitch: 0.0,
+        }
+    }
+
+    // The render viewport (surface size/density + the HUD content inset) the worker
+    // uses each frame — needed to sample a `ZoomAbout` animation's pin. `None` until a
+    // surface size is known.
+    fn current_viewport(&self) -> Option<RenderViewport> {
+        let window = self.window.as_ref()?;
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return None;
+        }
+        let density = window.scale_factor();
+        RenderViewport::new(size.width, size.height, density)
+            .and_then(|viewport| {
+                viewport.with_content_insets(0.0, 0.0, HUD_PANEL_WIDTH_LOGICAL * density, 0.0)
+            })
+            .ok()
+    }
+
+    // Start a camera animation now (replaces any active one).
+    fn start_camera_anim(&mut self, anim: CameraAnimation, duration: Duration) {
+        self.camera_anim = Some((anim, Instant::now(), duration));
+    }
+
+    // Advance the active camera animation to `now`, writing the sampled camera into the
+    // app's scalar fields and pushing it. Cleared when progress reaches 1.0. Runs once
+    // per rendered frame (from `run_egui_frame`).
+    fn advance_camera_animation(&mut self) {
+        let Some((anim, start, duration)) = self.camera_anim else {
+            return;
+        };
+        let Some(viewport) = self.current_viewport() else {
+            return;
+        };
+        let secs = duration.as_secs_f64();
+        let t_raw = if secs > 0.0 {
+            (start.elapsed().as_secs_f64() / secs).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let t = ease_smoothstep(t_raw);
+        match anim.sample(viewport, t) {
+            Ok(cam) => {
+                self.center_lat = cam.center_lat;
+                self.center_lon = cam.center_lon;
+                self.zoom = cam.zoom;
+                self.bearing = cam.bearing;
+                self.send_camera();
+            }
+            Err(error) => {
+                log::warn!("camera animation sample failed: {error}");
+                self.camera_anim = None;
+                return;
+            }
+        }
+        if t_raw >= 1.0 {
+            self.camera_anim = None;
+        }
+    }
+
+    // Fly-to `to` when camera animation is enabled, else jump instantly. Used by the
+    // HUD teleport presets and Reset view (the general fly-to path).
+    fn fly_or_jump_to(&mut self, to: MapCamera) {
+        if self.camera_anim_enabled {
+            let from = self.current_camera();
+            self.start_camera_anim(
+                CameraAnimation::FlyTo { from, to },
+                Duration::from_millis(CAMERA_FLYTO_MS),
+            );
+        } else {
+            // Cancel any in-flight animation so a mid-flight toggle-off + instant
+            // jump isn't clobbered by the next frame's advance_camera_animation.
+            self.camera_anim = None;
+            self.center_lat = to.center_lat;
+            self.center_lon = to.center_lon;
+            self.zoom = to.zoom;
+            self.bearing = to.bearing;
+            self.send_camera();
+        }
+    }
+
+    // I2 instant cursor-anchored single-step zoom toward the cursor (cluster-tap
+    // fallback when animation is off / mid-animation / no dissolve target).
+    fn cluster_zoom_step_instant(&mut self) {
+        let new_zoom = (self.zoom + CLUSTER_TAP_ZOOM_STEP).clamp(MIN_ZOOM, MAX_ZOOM);
+        match self.zoomed_camera_about_cursor(new_zoom) {
+            Some(camera) => {
+                self.center_lat = camera.center_lat;
+                self.center_lon = camera.center_lon;
+                self.zoom = camera.zoom;
+            }
+            None => self.zoom = new_zoom,
+        }
+        self.send_camera();
+    }
+
+    // Compute a cursor-anchored zoom to `new_zoom`, keeping the geo point under
+    // the pointer fixed. Rebuilds the same camera + viewport (including the HUD
+    // content inset) the renderer uses each frame. Returns `None` — so the caller
+    // falls back to center-anchored zoom — when the surface isn't ready, the
+    // cursor is outside the surface bounds, or the pin math fails.
+    fn zoomed_camera_about_cursor(&self, new_zoom: f64) -> Option<MapCamera> {
+        let window = self.window.as_ref()?;
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return None;
+        }
+        // Cursor outside the surface -> fall back to center-anchored zoom.
+        if !(0.0..=f64::from(size.width)).contains(&self.cursor.x)
+            || !(0.0..=f64::from(size.height)).contains(&self.cursor.y)
+        {
+            return None;
+        }
+        let density = window.scale_factor();
+        let camera = MapCamera {
+            center_lat: self.center_lat,
+            center_lon: self.center_lon,
+            zoom: self.zoom,
+            bearing: self.bearing,
+            pitch: 0.0,
+        };
+        // Same viewport + HUD inset the renderer rebuilds (see set_content_insets).
+        let viewport = match RenderViewport::new(size.width, size.height, density).and_then(
+            |viewport| {
+                viewport.with_content_insets(0.0, 0.0, HUD_PANEL_WIDTH_LOGICAL * density, 0.0)
+            },
+        ) {
+            Ok(viewport) => viewport,
+            Err(error) => {
+                log::warn!("cursor-anchored zoom: invalid viewport: {error}");
+                return None;
+            }
+        };
+        match camera.zoomed_about(viewport, (self.cursor.x, self.cursor.y), new_zoom) {
+            Ok(camera) => Some(camera),
+            Err(error) => {
+                log::warn!("cursor-anchored zoom failed: {error}");
+                None
+            }
+        }
+    }
+
+    // Resolve a tap at the current cursor against the rendered markers/clusters:
+    // a marker toggles its selection; a cluster zooms one step toward the tapped
+    // point; empty space clears the HUD readout. Called only for a genuine tap
+    // (see the MouseInput handler's tap-vs-drag gate).
+    fn handle_tap(&mut self) {
+        let hit = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.hit_test_at((self.cursor.x, self.cursor.y)));
+        match hit {
+            Some(HitTarget::Marker(id)) => {
+                if let Some(renderer) = self.renderer.as_ref() {
+                    renderer.toggle_marker_selection(id);
+                }
+                self.last_hit = Some(format!("marker {id}"));
+            }
+            Some(HitTarget::Cluster { members }) => {
+                let count = members.len();
+                if self.camera_anim.is_some() {
+                    // Mid-animation: ignore cluster taps so a running dissolve/fly-to
+                    // isn't interrupted (the user can still drag to cancel it).
+                } else if self.camera_anim_enabled {
+                    // Fly-to the cluster centroid while zooming to the dissolve zoom —
+                    // where the whole layer re-clustered no longer keeps these members
+                    // in one group. The camera center anchors at the focal point (the
+                    // visible-region center, shifted by the HUD inset), so flying to the
+                    // centroid brings the cluster to the middle of the map area, which
+                    // is the intent. Fall back to the instant step if unresolvable.
+                    match self
+                        .renderer
+                        .as_ref()
+                        .and_then(|renderer| renderer.cluster_focus_target(&members))
+                    {
+                        // Only animate to a dissolve zoom the camera can actually reach
+                        // (demo MAX_ZOOM). The dissolve cap can exceed it (cluster
+                        // max_zoom + 1); flying to a clamped, still-clustered zoom would
+                        // finish without splitting — so fall back to the instant step.
+                        Some((centroid, target_zoom)) if (target_zoom as f64) <= MAX_ZOOM => {
+                            let to = MapCamera {
+                                center_lat: centroid.lat,
+                                center_lon: centroid.lon,
+                                zoom: target_zoom as f64,
+                                bearing: self.bearing,
+                                pitch: 0.0,
+                            };
+                            self.start_camera_anim(
+                                CameraAnimation::FlyTo {
+                                    from: self.current_camera(),
+                                    to,
+                                },
+                                Duration::from_millis(CLUSTER_DISSOLVE_MS),
+                            );
+                        }
+                        // No target, or a target above the reachable ceiling → instant
+                        // single step (lets the user tap again to keep zooming in).
+                        _ => self.cluster_zoom_step_instant(),
+                    }
+                } else {
+                    // Animation disabled: keep the I2 instant single-step behavior.
+                    self.cluster_zoom_step_instant();
+                }
+                self.last_hit = Some(format!("cluster ({count})"));
+            }
+            None => self.last_hit = None,
+        }
+    }
+
+    // Fire a long-press once the left button has been held still (movement under
+    // TAP_MAX_MOVE_PX) for LONG_PRESS_MS. Runs each frame; `long_press_fired` makes it
+    // one-shot, and a drag (moved_since_press) or the release cancels candidacy — so it
+    // coexists with the I2 tap/drag state machine (a fired long-press suppresses the
+    // release-time tap; a short press still taps; a drag still pans, neither fires).
+    fn check_long_press(&mut self) {
+        if self.long_press_fired || self.moved_since_press {
+            return;
+        }
+        let (Some(_origin), Some(pressed_at)) = (self.press_origin, self.press_time) else {
+            return;
+        };
+        if pressed_at.elapsed() < Duration::from_millis(LONG_PRESS_MS) {
+            return;
+        }
+        self.long_press_fired = true;
+
+        // Resolve the map coordinate under the cursor + what (if anything) is on it via
+        // the existing reusable primitives, then hand both to the client seam. A
+        // long-press is a QUERY — it never starts a camera animation, even mid-tween.
+        let Some(viewport) = self.current_viewport() else {
+            return;
+        };
+        let camera = self.current_camera();
+        let geo = match screen_to_geo(camera, viewport, (self.cursor.x, self.cursor.y)) {
+            Ok(geo) => geo,
+            Err(error) => {
+                log::warn!("long-press screen_to_geo failed: {error}");
+                return;
+            }
+        };
+        let hit = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.hit_test_at((self.cursor.x, self.cursor.y)));
+        self.on_long_press(geo, hit);
+    }
+
+    // Client seam: a long-press delivers a MAP COORDINATE (`geo`) plus what is under it
+    // (`hit`); the client decides what to do. This demo's client behavior:
+    //   - empty map        → drop a user pin at `geo`;
+    //   - on a user pin    → remove that pin;
+    //   - on a group marker→ report only (no destructive default);
+    //   - on a cluster     → report only.
+    // Every case is surfaced in the HUD so the delivered coordinate is visible.
+    fn on_long_press(&mut self, geo: GeoPoint, hit: Option<HitTarget>) {
+        self.last_long_press = Some(match hit {
+            None => match self.drop_pin(geo) {
+                Some(id) => format!("dropped pin {id} at {:.5}, {:.5}", geo.lat, geo.lon),
+                None => format!("{:.5}, {:.5} [empty]", geo.lat, geo.lon),
+            },
+            Some(HitTarget::Marker(id)) if self.is_user_pin(id) => {
+                self.remove_pin(id);
+                format!("removed pin {id}")
+            }
+            Some(HitTarget::Marker(id)) => {
+                format!("{:.5}, {:.5} [marker {id}]", geo.lat, geo.lon)
+            }
+            Some(HitTarget::Cluster { members }) => {
+                format!("{:.5}, {:.5} [cluster({})]", geo.lat, geo.lon, members.len())
+            }
         });
+    }
+
+    // Whether `id` is one of the user-dropped pins (vs a group marker).
+    fn is_user_pin(&self, id: MarkerId) -> bool {
+        self.user_pins.iter().any(|marker| marker.id == id)
+    }
+
+    // Drop a user pin at `geo`: build a distinct-styled `kind = "pin"` marker with a
+    // fresh id, upsert it (renders immediately under the pins layer) and track it in
+    // `user_pins` (so `rebuild_all_markers` preserves it). Returns the new id, or
+    // `None` if the marker fails to build (logged, never panics).
+    fn drop_pin(&mut self, geo: GeoPoint) -> Option<MarkerId> {
+        let id = self.next_marker_id;
+        self.next_marker_id += 1;
+        // Distinct look vs the demo groups: a magenta pin with a white stroke.
+        let style = DefaultPointStyle {
+            shape: MarkerShape::Pin,
+            color: RgbaColor([230, 30, 120, 255]),
+            size_px: 24.0,
+            stroke_width_px: 2.0,
+            stroke_color: RgbaColor::WHITE,
+        };
+        let options = MarkerOptions {
+            kind: PIN_KIND.to_owned(),
+            icon: MarkerIcon::Default(style),
+            min_zoom: 0,
+            max_zoom: MARKER_ZOOM_MAX,
+            ..MarkerOptions::default()
+        };
+        let marker = match Marker::new(id, geo, options) {
+            Ok(marker) => marker,
+            Err(error) => {
+                log::warn!("failed to build pin {id}: {error}");
+                return None;
+            }
+        };
+        if let Some(renderer) = self.renderer.as_ref() {
+            renderer.upsert_markers(vec![marker.clone()]);
+        }
+        self.user_pins.push(marker);
+        Some(id)
+    }
+
+    // Remove a user pin by id from both the tracking collection and the store.
+    fn remove_pin(&mut self, id: MarkerId) {
+        self.user_pins.retain(|marker| marker.id != id);
+        if let Some(renderer) = self.renderer.as_ref() {
+            renderer.remove_marker(id);
+        }
     }
 
     // Run one egui frame on the main thread: collect input, build the UI (which
@@ -1098,6 +1485,12 @@ impl DesktopMap {
         let Some(ctx) = self.egui_ctx.clone() else {
             return;
         };
+        // Advance any active camera animation before building the UI, so the HUD shows
+        // the tweened camera and the trailing send_camera ships it.
+        self.advance_camera_animation();
+        // Time-based long-press detection (the left button held still past the
+        // threshold) — fires at most once per press.
+        self.check_long_press();
         let raw_input = match self.egui_state.as_mut() {
             Some(state) => state.take_egui_input(&window),
             None => return,
@@ -1541,16 +1934,21 @@ impl DesktopMap {
             return;
         };
         renderer.clear_markers();
+        // Groups + user pins go through the SAME store, so both must be re-upserted
+        // here — otherwise a rebuild (zoom/cluster change, group respawn) would erase
+        // the pins. This is the anti-clobber fix for long-press-dropped pins.
         let all: Vec<Marker> = self
             .marker_groups
             .iter()
             .flat_map(|group| group.spawned.iter().cloned())
+            .chain(self.user_pins.iter().cloned())
             .collect();
         renderer.upsert_markers(all);
     }
 
-    // Push every group's marker layer to the renderer. `set_marker_layer` is
-    // add-or-replace (matched by LayerId), so re-sending is idempotent.
+    // Push every group's marker layer plus the user-pins layer to the renderer.
+    // `set_marker_layer` is add-or-replace (matched by LayerId), so re-sending is
+    // idempotent.
     fn sync_marker_layers(&self) {
         let Some(renderer) = self.renderer.as_ref() else {
             return;
@@ -1560,6 +1958,26 @@ impl DesktopMap {
                 renderer.set_marker_layer(layer);
             }
         }
+        if let Some(layer) = Self::pins_layer() {
+            renderer.set_marker_layer(layer);
+        }
+    }
+
+    // The dedicated user-pins layer: `ByKind(["pin"])` so it renders exactly the
+    // long-press pins, no clustering (pins stay individual), z above the groups. Pins
+    // carry their own distinct point style on each Marker (built in `drop_pin`).
+    fn pins_layer() -> Option<MarkerLayer> {
+        let layer_id = match LayerId::new(PIN_LAYER_ID) {
+            Ok(id) => id,
+            Err(error) => {
+                log::warn!("invalid pins layer id: {error}");
+                return None;
+            }
+        };
+        let mut layer = MarkerLayer::new(layer_id, PIN_LAYER_Z);
+        layer.filter = MarkerFilter::ByKind(BTreeSet::from([PIN_KIND.to_owned()]));
+        // No `layer.cluster` set → pins are never clustered.
+        Some(layer)
     }
 
     // Spawn / respawn one group: a fresh batch at the current camera replaces its
@@ -1620,14 +2038,13 @@ impl DesktopMap {
         self.rebuild_all_markers();
     }
 
-    // Clear every group's markers (keeps the group rows and their layers).
+    // Clear every group's markers (keeps the group rows and their layers). User pins
+    // are NOT a group, so they survive — rebuild from the (now empty) groups + pins.
     fn clear_all_groups(&mut self) {
         for group in &mut self.marker_groups {
             group.spawned.clear();
         }
-        if let Some(renderer) = self.renderer.as_ref() {
-            renderer.clear_markers();
-        }
+        self.rebuild_all_markers();
     }
 
     // Add a new group with an auto name from `next_group_ordinal` and register
@@ -1649,18 +2066,32 @@ impl DesktopMap {
                     self.center_lat, self.center_lon
                 ));
                 ui.label(format!("Bearing: {:.0}°", self.bearing));
+                ui.label(format!(
+                    "last tap: {}",
+                    self.last_hit.as_deref().unwrap_or("—")
+                ));
+                ui.label(format!(
+                    "long-press: {}",
+                    self.last_long_press.as_deref().unwrap_or("—")
+                ));
+                ui.checkbox(&mut self.camera_anim_enabled, "Animate camera");
 
                 ui.label("Rotation");
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("⟲ -15°").clicked() {
+                        // Manual camera edit cancels any in-flight animation (else the
+                        // next frame's advance_camera_animation clobbers this).
+                        self.camera_anim = None;
                         self.bearing = (self.bearing - ROTATE_BUTTON_STEP_DEG).rem_euclid(360.0);
                         self.send_camera();
                     }
                     if ui.button("⟳ +15°").clicked() {
+                        self.camera_anim = None;
                         self.bearing = (self.bearing + ROTATE_BUTTON_STEP_DEG).rem_euclid(360.0);
                         self.send_camera();
                     }
                     if ui.button("North ⭯").clicked() {
+                        self.camera_anim = None;
                         self.bearing = 0.0;
                         self.send_camera();
                     }
@@ -1669,6 +2100,7 @@ impl DesktopMap {
                     .add(egui::Slider::new(&mut self.bearing, 0.0..=360.0).text("bearing"))
                     .changed()
                 {
+                    self.camera_anim = None;
                     self.send_camera();
                 }
 
@@ -1676,6 +2108,7 @@ impl DesktopMap {
                     .add(egui::Slider::new(&mut self.zoom, MIN_ZOOM..=MAX_ZOOM).text("zoom"))
                     .changed()
                 {
+                    self.camera_anim = None;
                     self.send_camera();
                 }
 
@@ -1683,6 +2116,7 @@ impl DesktopMap {
                 ui.horizontal_wrapped(|ui| {
                     for &z in ZOOM_PRESETS {
                         if ui.button(format!("z{}", z as i32)).clicked() {
+                            self.camera_anim = None;
                             self.zoom = z.clamp(MIN_ZOOM, MAX_ZOOM);
                         }
                     }
@@ -1692,18 +2126,27 @@ impl DesktopMap {
                 ui.horizontal_wrapped(|ui| {
                     for &(name, lat, lon) in TELEPORTS {
                         if ui.button(name).clicked() {
-                            self.center_lat = lat;
-                            self.center_lon = lon;
+                            // Fly to the preset (center only; keep current zoom/bearing)
+                            // when animation is on, else jump instantly.
+                            let to = MapCamera {
+                                center_lat: lat,
+                                center_lon: lon,
+                                ..self.current_camera()
+                            };
+                            self.fly_or_jump_to(to);
                         }
                     }
                 });
 
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Reset view").clicked() {
-                        self.center_lat = 0.0;
-                        self.center_lon = 0.0;
-                        self.zoom = DEFAULT_ZOOM;
-                        self.send_camera();
+                        let to = MapCamera {
+                            center_lat: 0.0,
+                            center_lon: 0.0,
+                            zoom: DEFAULT_ZOOM,
+                            ..self.current_camera()
+                        };
+                        self.fly_or_jump_to(to);
                     }
                 });
             });
@@ -2054,6 +2497,9 @@ impl ApplicationHandler for DesktopMap {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if self.dragging && !consumed {
+                    // Manual drag-pan / shift-rotate cancels any running camera
+                    // animation so the user regains control without fighting the tween.
+                    self.camera_anim = None;
                     let dx = position.x - self.cursor.x;
                     let dy = position.y - self.cursor.y;
                     let rotate = self.modifiers.shift_key() || self.modifiers.control_key();
@@ -2085,6 +2531,15 @@ impl ApplicationHandler for DesktopMap {
                         self.send_camera();
                     }
                 }
+                // Tap-vs-drag: once the pointer leaves the press point by more than the
+                // threshold, the gesture is a drag and a release will not tap.
+                if let Some(origin) = self.press_origin {
+                    let dx = position.x - origin.x;
+                    let dy = position.y - origin.y;
+                    if dx * dx + dy * dy > TAP_MAX_MOVE_PX * TAP_MAX_MOVE_PX {
+                        self.moved_since_press = true;
+                    }
+                }
                 self.cursor = position;
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -2099,25 +2554,62 @@ impl ApplicationHandler for DesktopMap {
                     },
                 ..
             } if !consumed => {
-                // Reset rotation to north.
+                // Reset rotation to north. Manual edit → cancel any running animation.
+                self.camera_anim = None;
                 self.bearing = 0.0;
                 self.send_camera();
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if button == MouseButton::Left {
-                    // Only start a drag when egui didn't take the press (else a
-                    // click on the HUD would also grab the map).
-                    self.dragging = state == ElementState::Pressed && !consumed;
+                    match state {
+                        ElementState::Pressed => {
+                            // Only start a drag / tap / long-press when egui didn't take
+                            // the press (else a click on the HUD would also grab the map).
+                            self.dragging = !consumed;
+                            self.press_origin = (!consumed).then_some(self.cursor);
+                            self.press_time = (!consumed).then(Instant::now);
+                            self.moved_since_press = false;
+                            self.long_press_fired = false;
+                        }
+                        ElementState::Released => {
+                            // A press that started on the map and never moved past the
+                            // threshold is a tap → hit-test. A drag (moved), a press egui
+                            // took (press_origin is None), or one that already fired a
+                            // long-press is NOT a tap.
+                            if self.press_origin.is_some()
+                                && !self.moved_since_press
+                                && !self.long_press_fired
+                            {
+                                self.handle_tap();
+                            }
+                            self.press_origin = None;
+                            self.press_time = None;
+                            self.dragging = false;
+                        }
+                    }
                 }
             }
             // Gated on `!consumed` so scrolling over the HUD doesn't also zoom.
             WindowEvent::MouseWheel { delta, .. } if !consumed => {
+                // Manual wheel-zoom cancels any running camera animation.
+                self.camera_anim = None;
                 // One wheel notch ~= one quarter zoom level; approximate.
                 let steps = match delta {
                     MouseScrollDelta::LineDelta(_, y) => f64::from(y),
                     MouseScrollDelta::PixelDelta(pos) => pos.y / 120.0,
                 };
-                self.zoom = (self.zoom + steps * 0.25).clamp(MIN_ZOOM, MAX_ZOOM);
+                let new_zoom = (self.zoom + steps * 0.25).clamp(MIN_ZOOM, MAX_ZOOM);
+                // Anchor the zoom at the cursor so the geo point under the pointer
+                // stays put; fall back to center-anchored zoom when the cursor is
+                // off-surface or the pin math fails.
+                match self.zoomed_camera_about_cursor(new_zoom) {
+                    Some(camera) => {
+                        self.center_lat = camera.center_lat;
+                        self.center_lon = camera.center_lon;
+                        self.zoom = camera.zoom;
+                    }
+                    None => self.zoom = new_zoom,
+                }
                 self.send_camera();
             }
             _ => {}
