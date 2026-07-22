@@ -52,9 +52,10 @@ use crate::marker_render::HitModelSnapshot;
 use osm_renderer::HitTarget;
 #[cfg(feature = "marker-render")]
 use osm_renderer::{
-    ClusterAnimationConfig, Easing, LayerGrouping, Marker, MarkerId, MarkerLayer, MarkerStore,
-    MarkerTransition, TileError, diff_transitions, ease, groupings_topologically_equal,
-    layer_fingerprints, lerp_z0, validate_latitude, validate_longitude,
+    ClusterAnimationConfig, Easing, LayerGrouping, Marker, MarkerId, MarkerInterpolationConfig,
+    MarkerLayer, MarkerStore, MarkerTransition, TileError, diff_transitions, ease,
+    groupings_topologically_equal, layer_fingerprints, lerp_z0, validate_latitude,
+    validate_longitude,
 };
 
 const DEFAULT_TILE_LAYER_ID: &str = "base";
@@ -1043,6 +1044,14 @@ impl AndroidMapRenderer {
     pub fn set_cluster_animation_config(&self, config: ClusterAnimationConfig) {
         self.send(RenderCommand::SetClusterAnimationConfig(config));
     }
+
+    /// Set the global marker feed position-interpolation config at runtime — the
+    /// default for markers whose `MarkerOptions::interpolate` is `None`. Fire-and-forget
+    /// over the same channel as `set_cluster_animation_config`; the worker stores it and
+    /// applies it to the NEXT position update (in-flight glides are not retargeted).
+    pub fn set_marker_interpolation_config(&self, config: MarkerInterpolationConfig) {
+        self.send(RenderCommand::SetMarkerInterpolationConfig(config));
+    }
 }
 
 impl Drop for AndroidMapRenderer {
@@ -1160,6 +1169,10 @@ enum RenderCommand {
     // payload over the same channel, applied to `cluster_anim_config` on the worker.
     #[cfg(feature = "marker-render")]
     SetClusterAnimationConfig(ClusterAnimationConfig),
+    // Global marker feed position-interpolation control. Applied to
+    // `marker_interp_config` on the worker; no rebuild needed on change.
+    #[cfg(feature = "marker-render")]
+    SetMarkerInterpolationConfig(MarkerInterpolationConfig),
     Shutdown,
 }
 
@@ -1293,6 +1306,11 @@ impl std::fmt::Debug for RenderCommand {
             #[cfg(feature = "marker-render")]
             RenderCommand::SetClusterAnimationConfig(config) => f
                 .debug_tuple("SetClusterAnimationConfig")
+                .field(config)
+                .finish(),
+            #[cfg(feature = "marker-render")]
+            RenderCommand::SetMarkerInterpolationConfig(config) => f
+                .debug_tuple("SetMarkerInterpolationConfig")
                 .field(config)
                 .finish(),
             RenderCommand::Shutdown => f.write_str("Shutdown"),
@@ -1586,6 +1604,19 @@ struct RendererWorker {
     // has a config to thread.
     #[cfg(feature = "marker-render")]
     cluster_anim_config: ClusterAnimationConfig,
+    // Global feed position-interpolation config (per-marker `MarkerOptions::interpolate`
+    // overrides it). Applied when a position update arrives; no rebuild on change.
+    #[cfg(feature = "marker-render")]
+    marker_interp_config: MarkerInterpolationConfig,
+    // In-flight FEED position tweens, keyed by `MarkerId` (NOT slot like `active_tweens`)
+    // and re-resolved to a slot each frame via `slot_map`. Perpetual + per-marker +
+    // staggered, so — unlike the episodic cluster tweens — it must NOT freeze rebuilds
+    // (never sets `transition_active`) and is NOT cancelled on rebuild/rebase (MoveTween
+    // stores absolute z0 + reads `marker_origin_z0` per frame, so both are transparent).
+    // Seeded in `apply_set_marker_position(s)`; drained by `advance_animations` on
+    // completion and by remove/clear (else the redraw pump would burn frames forever).
+    #[cfg(feature = "marker-render")]
+    feed_tweens: HashMap<MarkerId, MoveTween>,
     // Tweenable `MarkerId → buffer slot` map, re-derived on every full rebuild from
     // the build's `SlotOwner::Marker(..)` entries ONLY — cluster reps are excluded by
     // construction (a member's real id never resolves to a rep's slot). The Phase-C
@@ -1630,6 +1661,11 @@ struct RendererWorker {
     // cleared+refilled each tick so a K≈N break-apart pays no per-frame allocation.
     #[cfg(feature = "marker-render")]
     anim_write_scratch: Vec<(u32, [f32; 2])>,
+    // Reusable scratch for the cluster-written slots in a frame — used only when feed
+    // tweens overlap a cluster transition, to enforce cluster precedence without a
+    // per-frame `HashSet` allocation. Empty (free) in the common feed-only case.
+    #[cfg(feature = "marker-render")]
+    cluster_slot_scratch: HashSet<u32>,
     // Opt-in per-frame marker-path timing (env `OSM_MARKER_FRAME_TRACE=1`), cached
     // once at construction so the hot path pays a single bool check, never an env
     // lookup. When set, `render_frame` emits a one-line stderr breakdown for any
@@ -1988,6 +2024,10 @@ impl RendererWorker {
             #[cfg(feature = "marker-render")]
             cluster_anim_config: ClusterAnimationConfig::default(),
             #[cfg(feature = "marker-render")]
+            marker_interp_config: MarkerInterpolationConfig::default(),
+            #[cfg(feature = "marker-render")]
+            feed_tweens: HashMap::new(),
+            #[cfg(feature = "marker-render")]
             slot_map: HashMap::new(),
             #[cfg(feature = "marker-render")]
             rep_slot_map: HashMap::new(),
@@ -1999,6 +2039,8 @@ impl RendererWorker {
             transition_active: false,
             #[cfg(feature = "marker-render")]
             anim_write_scratch: Vec::new(),
+            #[cfg(feature = "marker-render")]
+            cluster_slot_scratch: HashSet::new(),
             #[cfg(feature = "marker-render")]
             marker_trace_enabled: std::env::var("OSM_MARKER_FRAME_TRACE")
                 .map(|v| v == "1")
@@ -2245,6 +2287,13 @@ impl RendererWorker {
                         self.cluster_anim_config = config;
                         self.mark_needs_render();
                     }
+                    #[cfg(feature = "marker-render")]
+                    RenderCommand::SetMarkerInterpolationConfig(config) => {
+                        // No rebuild needed — it changes only how the NEXT position
+                        // update is applied (glide vs teleport).
+                        self.marker_interp_config = config;
+                        self.mark_needs_render();
+                    }
                     RenderCommand::Shutdown => {
                         log_info("renderer worker shutting down");
                         break;
@@ -2276,6 +2325,13 @@ impl RendererWorker {
     /// for immediacy, one bypass-proof).
     #[cfg(feature = "marker-render")]
     fn apply_upsert_markers(&mut self, markers: Vec<Marker>) {
+        // Upsert = insert-or-replace: the upserted position wins immediately, so drop any
+        // in-flight feed glide for these ids (else it would keep gliding to the STALE old
+        // target, overwriting the upserted position). A client wanting a glide uses
+        // `set_marker_position`. Mirrors the remove/clear feed-tween cleanup.
+        for marker in &markers {
+            self.feed_tweens.remove(&marker.id);
+        }
         self.state.markers_mut().upsert_many(markers);
         self.mark_markers_dirty();
         self.mark_needs_render();
@@ -2340,6 +2396,9 @@ impl RendererWorker {
     fn apply_clear_markers(&mut self) {
         self.state.markers_mut().clear();
         self.cancel_active_transition();
+        // Drop all feed tweens too — otherwise a glide for a now-deleted marker would
+        // ghost AND keep the redraw pump alive forever (the #1 feed-leak risk).
+        self.feed_tweens.clear();
         self.mark_markers_dirty();
         self.mark_needs_render();
     }
@@ -2354,25 +2413,102 @@ impl RendererWorker {
     fn apply_remove_markers(&mut self, ids: Vec<MarkerId>) {
         for id in ids {
             self.state.markers_mut().remove(id);
+            // Drop any feed tween for the removed id — otherwise it would ghost a
+            // deleted marker AND keep the redraw pump alive forever (the #1 feed-leak).
+            self.feed_tweens.remove(&id);
         }
         self.cancel_active_transition();
         self.mark_markers_dirty();
         self.mark_needs_render();
     }
 
+    /// Effective feed-interpolation for a marker: the per-marker
+    /// `MarkerOptions::interpolate` override wins; `None` (or an unknown id) defers to
+    /// the global `marker_interp_config.enabled`.
+    #[cfg(feature = "marker-render")]
+    fn marker_interpolates(&self, id: MarkerId) -> bool {
+        self.state
+            .markers()
+            .get(id)
+            .and_then(|marker| marker.options.interpolate)
+            .unwrap_or(self.marker_interp_config.enabled)
+    }
+
+    /// Project a geo `(lat, lon)` to zoom-0 world px, or `None` if invalid.
+    #[cfg(feature = "marker-render")]
+    fn project_z0(lat: f64, lon: f64) -> Option<(f64, f64)> {
+        osm_renderer::GeoPoint::new(lat, lon)
+            .ok()
+            .and_then(|point| {
+                osm_renderer::MapProjection::WebMercator
+                    .project_to_world_pixels(point, 0)
+                    .ok()
+            })
+    }
+
+    /// The `from` z0 for a new feed tween of `id`, captured BEFORE the store is updated
+    /// to the target: a still-live feed tween's CURRENT eased position (retarget — the
+    /// same interruption formula the cluster path uses), else the marker's current
+    /// stored position. `None` when the id is unknown.
+    #[cfg(feature = "marker-render")]
+    fn feed_from_z0(&self, id: MarkerId, now: Instant) -> Option<(f64, f64)> {
+        if let Some(existing) = self.feed_tweens.get(&id) {
+            return Some(eased_z0(existing, now));
+        }
+        self.state
+            .markers()
+            .get(id)
+            .and_then(|marker| Self::project_z0(marker.lat, marker.lon))
+    }
+
+    /// Seed (or retarget) a feed tween for `id`, gliding `from → to` over the global
+    /// interpolation duration. `insert` overwrites any live tween (retarget). Linear
+    /// easing: a perpetual feed is constant-velocity between updates, so a retarget mid-
+    /// glide is seamless. Never touches `transition_active`.
+    #[cfg(feature = "marker-render")]
+    fn seed_feed_tween(&mut self, id: MarkerId, from: (f64, f64), to: (f64, f64), now: Instant) {
+        self.feed_tweens.insert(
+            id,
+            MoveTween {
+                from_z0: from,
+                to_z0: to,
+                start: now,
+                duration: Duration::from_millis(u64::from(self.marker_interp_config.duration_ms)),
+                easing: Easing::Linear,
+            },
+        );
+    }
+
     /// Update one marker's stored position (Phase B, Conservative — AC-8/AC-11).
-    /// The store bump (like `upsert`) arms the AC-25 gate so `take_markers_dirty`
-    /// coalesces N same-frame moves into one full rebuild; the direct
-    /// `mark_markers_dirty` mirrors the other command arms. Invalid lat/lon are
-    /// rejected at the facade, so an `Err` here is defensive only (logged, never
-    /// panics). An unknown/removed id is a silent no-op (AC-15) — nothing to
-    /// redraw. AC-12: an O(1) rebase check for the moved marker at this call site
-    /// (not a per-frame O(N) scan of all markers).
+    /// The store is ALWAYS updated to the target (the truth); the store bump arms the
+    /// AC-25 gate so `take_markers_dirty` coalesces N same-frame moves into one rebuild.
+    /// When feed-interpolation is effective for this marker, a feed tween is seeded from
+    /// its pre-update position to the new target so `advance_animations` glides it
+    /// (masking the teleport, since it runs strictly after the rebuild); otherwise it
+    /// teleports (any stale feed tween is dropped). Invalid lat/lon are rejected at the
+    /// facade, so an `Err` here is defensive only. Unknown id → silent no-op (AC-15).
+    /// AC-12: an O(1) rebase check at this call site.
     #[cfg(feature = "marker-render")]
     fn apply_set_marker_position(&mut self, id: MarkerId, lat: f64, lon: f64) {
+        let now = Instant::now();
+        let interpolate = self.marker_interpolates(id);
+        // Capture `from` BEFORE set_position overwrites the stored position.
+        let from = if interpolate {
+            self.feed_from_z0(id, now)
+        } else {
+            None
+        };
         match self.state.markers_mut().set_position(id, lat, lon) {
             Ok(true) => {
                 self.arm_marker_rebase_if_far(lat, lon);
+                if interpolate {
+                    if let (Some(from), Some(to)) = (from, Self::project_z0(lat, lon)) {
+                        self.seed_feed_tween(id, from, to, now);
+                    }
+                } else {
+                    // Not interpolating → drop any stale glide so it teleports cleanly.
+                    self.feed_tweens.remove(&id);
+                }
                 self.mark_markers_dirty();
                 self.mark_needs_render();
             }
@@ -2387,9 +2523,23 @@ impl RendererWorker {
     /// **deduped** ids it actually applied, so the O(1) AC-12 rebase check runs
     /// exactly once per moved marker — against its FINAL persisted position (read
     /// back from the store), never a second membership lookup and never a stale
-    /// duplicate coordinate. Stays O(batch), never an O(all-markers) scan.
+    /// duplicate coordinate. Stays O(batch), never an O(all-markers) scan. Feed tweens
+    /// are seeded per-id (one `mark_markers_dirty` for the whole slice, as before);
+    /// each id's `from` is captured BEFORE `set_positions` overwrites the store.
     #[cfg(feature = "marker-render")]
     fn apply_set_marker_positions(&mut self, positions: Vec<(MarkerId, f64, f64)>) {
+        let now = Instant::now();
+        // Capture pre-update `from` z0 for every interpolating id (once per id) BEFORE
+        // `set_positions` overwrites the store.
+        let mut froms: HashMap<MarkerId, (f64, f64)> = HashMap::new();
+        for &(id, ..) in &positions {
+            if self.marker_interpolates(id)
+                && !froms.contains_key(&id)
+                && let Some(from) = self.feed_from_z0(id, now)
+            {
+                froms.insert(id, from);
+            }
+        }
         match self.state.markers_mut().set_positions(&positions) {
             Ok(applied) if !applied.is_empty() => {
                 for id in applied {
@@ -2399,6 +2549,15 @@ impl RendererWorker {
                     // which for a duplicate id could be the overwritten stale one.
                     if let Some((lat, lon)) = self.state.markers().get(id).map(|m| (m.lat, m.lon)) {
                         self.arm_marker_rebase_if_far(lat, lon);
+                        if self.marker_interpolates(id) {
+                            if let (Some(from), Some(to)) =
+                                (froms.get(&id).copied(), Self::project_z0(lat, lon))
+                            {
+                                self.seed_feed_tween(id, from, to, now);
+                            }
+                        } else {
+                            self.feed_tweens.remove(&id);
+                        }
                     }
                 }
                 self.mark_markers_dirty();
@@ -2464,6 +2623,12 @@ impl RendererWorker {
     fn cancel_active_transition(&mut self) {
         self.active_tweens.clear();
         self.transition_active = false;
+        // NOTE: `feed_tweens` are deliberately NOT cleared here (nor in
+        // `force_marker_resync`). Unlike cluster tweens (slot-keyed, valid only against
+        // a frozen buffer), feed tweens are id-keyed, store absolute z0, and re-resolve
+        // their slot + read `marker_origin_z0` every frame — so a rebuild, a re-sort, or
+        // a floating-origin rebase is transparent to them. Only an actual removal of the
+        // marker invalidates a feed tween (handled in remove/clear).
     }
 
     /// Force the next `prepare_marker_instances` to rebuild + re-upload the instance
@@ -3085,44 +3250,83 @@ impl RendererWorker {
     /// dropped frames. Skips the GPU write when the surface is gone but still advances
     /// tween time. Tweens are keyed by their resolved slot, so the tick never re-resolves
     /// a slot — the seed guarantees the buffer holds that slot for the whole transition.
+    ///
+    /// Also advances the SEPARATE feed position tweens (`feed_tweens`, id-keyed) in the
+    /// same coalesced write, with CLUSTER PRECEDENCE: a marker absorbed into a cluster is
+    /// governed by the cluster tweens above, so a feed tween never writes a slot a cluster
+    /// tween already wrote this frame, nor an id absent from `slot_map` (not individually
+    /// rendered). Feed tweens NEVER touch `transition_active` (the feed is perpetual, not
+    /// an episodic transition that freezes rebuilds). The redraw pump quiesces only when
+    /// BOTH maps are empty (the top guard early-returns and stops re-arming) — a leaked
+    /// feed tween would otherwise pump 60fps forever, so remove/clear drop them.
     #[cfg(feature = "marker-render")]
     fn advance_animations(&mut self, now: Instant) {
-        if self.active_tweens.is_empty() {
+        if self.active_tweens.is_empty() && self.feed_tweens.is_empty() {
             return;
         }
         let origin = self.marker_origin_z0;
+        let cluster_was_active = !self.active_tweens.is_empty();
         // Collect this tick's eased positions into the reused scratch, dropping completed
         // tweens. The slot is the map KEY (resolved once at seed time), so there is no
         // per-tick slot lookup — the buffer is stable for the duration of a transition, so
         // a stored slot never goes stale mid-flight. ONE coalesced GPU write follows —
         // never K individual `write_buffer` calls.
-        let scratch = &mut self.anim_write_scratch;
-        scratch.clear();
-        self.active_tweens.retain(|&slot, tween| {
-            let pos = eased_z0(tween, now);
-            let rel_offset_z0 = [(pos.0 - origin.0) as f32, (pos.1 - origin.1) as f32];
-            scratch.push((slot, rel_offset_z0));
-            now.saturating_duration_since(tween.start) < tween.duration
-        });
+        self.anim_write_scratch.clear();
+        {
+            let scratch = &mut self.anim_write_scratch;
+            self.active_tweens.retain(|&slot, tween| {
+                let pos = eased_z0(tween, now);
+                scratch.push((slot, [(pos.0 - origin.0) as f32, (pos.1 - origin.1) as f32]));
+                now.saturating_duration_since(tween.start) < tween.duration
+            });
+        }
+
+        // Feed tweens (id-keyed) — re-resolve the slot each frame (so rebuild/rebase are
+        // transparent), skipping any slot a cluster tween already wrote this frame and any
+        // id not individually rendered (absent from slot_map → absorbed into a cluster).
+        if !self.feed_tweens.is_empty() {
+            // Reuse the scratch set (no per-frame allocation): the cluster-written slots
+            // to skip for cluster precedence.
+            self.cluster_slot_scratch.clear();
+            self.cluster_slot_scratch
+                .extend(self.anim_write_scratch.iter().map(|&(slot, _)| slot));
+            let cluster_slots = &self.cluster_slot_scratch;
+            let slot_map = &self.slot_map;
+            let scratch = &mut self.anim_write_scratch;
+            self.feed_tweens.retain(|id, tween| {
+                if let Some(&slot) = slot_map.get(id)
+                    && !cluster_slots.contains(&slot)
+                {
+                    let pos = eased_z0(tween, now);
+                    scratch.push((slot, [(pos.0 - origin.0) as f32, (pos.1 - origin.1) as f32]));
+                }
+                // A completed feed tween is dropped; no rebuild needed (see the settle
+                // note below), so its completion is not tracked separately.
+                now.saturating_duration_since(tween.start) < tween.duration
+            });
+        }
+
         // Skip the GPU write when the surface is absent (mirrors prepare's upload guard)
         // but still advance/complete tween time above. One coalesced write for the batch.
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.write_marker_slot_positions(&self.anim_write_scratch);
         }
 
-        if self.active_tweens.is_empty() {
-            // Last tween completed → settle. Leave the canonical static-buffer rebuild
-            // to the NEXT frame's `prepare_marker_instances` (now with
-            // `transition_active == false`), which restores AC-29 order and swaps
-            // members⇄rep. Arm the dirty gate.
-            self.transition_active = false;
+        // Cluster transition gate — feed tweens NEVER touch `transition_active`.
+        self.transition_active = !self.active_tweens.is_empty();
+        // Settle ONLY on cluster completion (the member⇄rep structural swap needs the
+        // canonical rebuild next frame, now with `transition_active == false`). A
+        // completed FEED tween needs NO rebuild: this frame already wrote `eased_z0` at
+        // t=1 (== to_z0 == target) into the slot, and the store was set to that target at
+        // update time — a rebuild would reproduce byte-identical output.
+        let cluster_completed = cluster_was_active && self.active_tweens.is_empty();
+        if cluster_completed {
             self.mark_markers_dirty();
-        } else {
-            // Still animating: hold the rebuild-deferral gate.
-            self.transition_active = true;
         }
-        // Sustain the redraw pump in both cases — the settle frame and the next animation
-        // tick both need it (`needs_render` is single-shot, so re-arm every frame).
+        // Sustain the redraw pump. Quiescence depends on the top early-return + this
+        // unconditional re-arm (NOT the dirty flag): once BOTH maps are empty this frame
+        // arms one trailing frame that renders the final slot write, then that frame hits
+        // the top early-return and stops re-arming — one trailing frame, no rebuild.
         self.mark_needs_render();
     }
 
@@ -6272,6 +6476,143 @@ mod tests {
             "a real removal bumps the store generation"
         );
         assert!(worker.markers_dirty, "removal arms the rebuild gate");
+    }
+
+    // A marker with an explicit per-marker feed-interpolation override.
+    #[cfg(feature = "marker-render")]
+    fn test_marker_interp(id: MarkerId, lat: f64, lon: f64, interpolate: Option<bool>) -> Marker {
+        use osm_core::GeoPoint;
+        use osm_renderer::MarkerOptions;
+        Marker::new(
+            id,
+            GeoPoint::new(lat, lon).unwrap(),
+            MarkerOptions {
+                interpolate,
+                ..MarkerOptions::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn feed_interpolation_global_enabled_seeds_tween_and_store_targets() {
+        // With the global config enabled, a position update seeds a feed tween from the
+        // marker's OLD projected position to the NEW one, and the store holds the target.
+        let mut worker = marker_worker();
+        worker.marker_interp_config = MarkerInterpolationConfig {
+            enabled: true,
+            duration_ms: 1000,
+        };
+        worker.apply_upsert_markers(vec![test_marker_at(1, 10.0, 20.0)]);
+        assert!(worker.take_markers_dirty());
+        assert!(worker.feed_tweens.is_empty());
+
+        worker.apply_set_marker_position(1, 11.0, 21.0);
+
+        let tween = worker.feed_tweens.get(&1).expect("feed tween seeded");
+        assert_eq!(tween.from_z0, z0_of(10.0, 20.0), "from = old projected pos");
+        assert_eq!(tween.to_z0, z0_of(11.0, 21.0), "to = new projected pos");
+        let marker = worker.state.markers().get(1).unwrap();
+        assert_eq!(
+            (marker.lat, marker.lon),
+            (11.0, 21.0),
+            "store is always the target (truth)"
+        );
+    }
+
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn feed_interpolation_global_disabled_teleports() {
+        // Default config (disabled) → no tween, the store teleports (today's behavior).
+        let mut worker = marker_worker();
+        worker.apply_upsert_markers(vec![test_marker_at(1, 10.0, 20.0)]);
+        assert!(worker.take_markers_dirty());
+
+        worker.apply_set_marker_position(1, 11.0, 21.0);
+
+        assert!(worker.feed_tweens.is_empty(), "disabled → no feed tween");
+        let marker = worker.state.markers().get(1).unwrap();
+        assert_eq!((marker.lat, marker.lon), (11.0, 21.0));
+    }
+
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn feed_interpolation_per_marker_override_wins_over_global() {
+        // Per-marker `Some(false)` suppresses a tween even with the global on;
+        // `Some(true)` seeds one even with the global off.
+        let mut worker = marker_worker();
+        worker.marker_interp_config = MarkerInterpolationConfig {
+            enabled: true,
+            duration_ms: 1000,
+        };
+        worker.apply_upsert_markers(vec![test_marker_interp(1, 10.0, 20.0, Some(false))]);
+        assert!(worker.take_markers_dirty());
+        worker.apply_set_marker_position(1, 11.0, 21.0);
+        assert!(
+            worker.feed_tweens.is_empty(),
+            "per-marker Some(false) overrides global-on"
+        );
+
+        // Fresh worker: global OFF, per-marker Some(true) → tween.
+        let mut worker = marker_worker();
+        assert!(!worker.marker_interp_config.enabled);
+        worker.apply_upsert_markers(vec![test_marker_interp(2, 10.0, 20.0, Some(true))]);
+        assert!(worker.take_markers_dirty());
+        worker.apply_set_marker_position(2, 12.0, 22.0);
+        assert!(
+            worker.feed_tweens.contains_key(&2),
+            "per-marker Some(true) overrides global-off"
+        );
+    }
+
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn feed_tweens_dropped_on_remove_and_clear() {
+        // Guards the #1 redraw-leak: a feed tween for a removed/cleared marker must not
+        // survive (it would ghost the marker AND pump redraws forever).
+        let mut worker = marker_worker();
+        worker.marker_interp_config = MarkerInterpolationConfig {
+            enabled: true,
+            duration_ms: 1000,
+        };
+        worker.apply_upsert_markers(vec![test_marker_at(1, 10.0, 20.0), test_marker_at(2, 30.0, 40.0)]);
+        assert!(worker.take_markers_dirty());
+        worker.apply_set_marker_positions(vec![(1, 11.0, 21.0), (2, 31.0, 41.0)]);
+        assert!(worker.feed_tweens.contains_key(&1) && worker.feed_tweens.contains_key(&2));
+
+        worker.apply_remove_markers(vec![1]);
+        assert!(!worker.feed_tweens.contains_key(&1), "removed id's tween dropped");
+        assert!(worker.feed_tweens.contains_key(&2), "other tween kept");
+
+        worker.apply_clear_markers();
+        assert!(worker.feed_tweens.is_empty(), "clear drops all feed tweens");
+    }
+
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn feed_tween_dropped_on_upsert() {
+        // Re-upserting a marker replaces its position immediately, so a live feed glide
+        // for that id must be dropped (else it would keep gliding to the stale target and
+        // overwrite the upserted position).
+        let mut worker = marker_worker();
+        worker.marker_interp_config = MarkerInterpolationConfig {
+            enabled: true,
+            duration_ms: 1000,
+        };
+        worker.apply_upsert_markers(vec![test_marker_at(1, 10.0, 20.0)]);
+        assert!(worker.take_markers_dirty());
+        worker.apply_set_marker_position(1, 11.0, 21.0);
+        assert!(worker.feed_tweens.contains_key(&1), "glide seeded");
+
+        worker.apply_upsert_markers(vec![test_marker_at(1, 50.0, 60.0)]);
+
+        assert!(
+            !worker.feed_tweens.contains_key(&1),
+            "upsert drops the stale feed tween"
+        );
+        let marker = worker.state.markers().get(1).unwrap();
+        assert_eq!((marker.lat, marker.lon), (50.0, 60.0), "upsert wins immediately");
     }
 
     #[cfg(feature = "marker-render")]

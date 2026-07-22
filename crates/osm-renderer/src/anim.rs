@@ -97,6 +97,47 @@ impl ClusterAnimationConfig {
     }
 }
 
+/// Central on/off control for marker FEED position-interpolation — smoothing a
+/// marker's motion between external position updates (e.g. a ~1Hz vehicle feed). One
+/// global default for ALL markers, overridable per marker via
+/// [`MarkerOptions::interpolate`](crate::MarkerOptions::interpolate). Distinct from
+/// [`ClusterAnimationConfig`]: the feed is PERPETUAL, not episodic.
+///
+/// `Default` is `{ enabled: false, duration_ms: 1000 }` — off by default (a position
+/// update teleports, today's behavior) with a 1s glide when switched on. `duration_ms`
+/// is the time to ease from the previous position to each new update's position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarkerInterpolationConfig {
+    /// Master toggle: `false` reproduces the instant position teleport.
+    pub enabled: bool,
+    /// Glide duration in milliseconds. Must be non-zero when `enabled`.
+    pub duration_ms: u32,
+}
+
+impl Default for MarkerInterpolationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            duration_ms: 1000,
+        }
+    }
+}
+
+impl MarkerInterpolationConfig {
+    /// Reject a zero duration while enabled (a zero-length glide has no defined
+    /// progress). A disabled config is always valid regardless of `duration_ms`.
+    /// Reuses [`RenderError::InvalidAnimationDuration`] — the same error
+    /// [`ClusterAnimationConfig::validate`] raises.
+    pub fn validate(self) -> Result<Self, RenderError> {
+        if self.enabled && self.duration_ms == 0 {
+            return Err(RenderError::InvalidAnimationDuration {
+                duration_ms: self.duration_ms,
+            });
+        }
+        Ok(self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,6 +211,34 @@ mod tests {
             enabled: false,
             duration_ms: 0,
             ..ClusterAnimationConfig::default()
+        };
+        assert!(disabled_zero.validate().is_ok());
+    }
+
+    #[test]
+    fn marker_interpolation_config_default_and_validate() {
+        let cfg = MarkerInterpolationConfig::default();
+        assert_eq!(
+            cfg,
+            MarkerInterpolationConfig {
+                enabled: false,
+                duration_ms: 1000,
+            }
+        );
+        assert!(cfg.validate().is_ok());
+
+        // Zero duration is rejected only while enabled.
+        let bad = MarkerInterpolationConfig {
+            enabled: true,
+            duration_ms: 0,
+        };
+        assert!(matches!(
+            bad.validate(),
+            Err(RenderError::InvalidAnimationDuration { duration_ms: 0 })
+        ));
+        let disabled_zero = MarkerInterpolationConfig {
+            enabled: false,
+            duration_ms: 0,
         };
         assert!(disabled_zero.validate().is_ok());
     }

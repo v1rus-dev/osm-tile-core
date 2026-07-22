@@ -34,6 +34,11 @@ pub struct MarkerOptions {
     pub screen_rotation: f32,
     /// Optional animation descriptor (runtime tick is a later phase).
     pub animation: Option<MarkerAnimation>,
+    /// Per-marker override for feed position-interpolation: `Some(true)`/`Some(false)`
+    /// forces it on/off for this marker; `None` (default) defers to the engine's global
+    /// [`MarkerInterpolationConfig`](crate::MarkerInterpolationConfig). Smooths a
+    /// marker's motion between external position updates.
+    pub interpolate: Option<bool>,
 }
 
 impl Default for MarkerOptions {
@@ -49,6 +54,7 @@ impl Default for MarkerOptions {
             max_zoom: TileId::MAX_ZOOM,
             screen_rotation: 0.0,
             animation: None,
+            interpolate: None,
         }
     }
 }
@@ -82,6 +88,7 @@ impl MarkerOptions {
             max_zoom,
             screen_rotation,
             animation,
+            interpolate,
         } = self;
 
         let anchor = anchor.validate()?;
@@ -100,6 +107,7 @@ impl MarkerOptions {
             max_zoom,
             screen_rotation,
             animation,
+            interpolate,
         })
     }
 }
@@ -222,6 +230,13 @@ mod tests {
     #[test]
     fn default_marker_options_are_clusterable() {
         assert!(MarkerOptions::default().clusterable);
+    }
+
+    #[test]
+    fn default_marker_options_defer_interpolation() {
+        // `None` = defer to the engine's global MarkerInterpolationConfig (additive
+        // API default; existing callers are unaffected).
+        assert_eq!(MarkerOptions::default().interpolate, None);
     }
 
     #[test]
