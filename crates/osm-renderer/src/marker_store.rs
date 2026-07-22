@@ -1,7 +1,9 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use crate::{Marker, MarkerId};
+use osm_core::{validate_latitude, validate_longitude};
+
+use crate::{Marker, MarkerId, TileError};
 
 /// Single-source-of-truth store for markers and their selection state.
 ///
@@ -85,6 +87,84 @@ impl MarkerStore {
         if self.selected.remove(&id) {
             self.generation += 1;
         }
+    }
+
+    /// Flip a marker's `clusterable` flag at runtime. Returns true if the marker existed
+    /// and the value changed (bumping generation); false otherwise.
+    pub fn set_clusterable(&mut self, id: MarkerId, clusterable: bool) -> bool {
+        let Some(marker) = self.markers.get_mut(&id) else {
+            return false;
+        };
+        if marker.options.clusterable == clusterable {
+            return false;
+        }
+        marker.options.clusterable = clusterable;
+        self.generation += 1;
+        true
+    }
+
+    /// Update a marker's geographic position, **re-validating lat/lon only**
+    /// (not the full [`Marker::validate`] — kind/zoom/rotation are unchanged, so
+    /// re-checking them would be wasted work). Mirrors the structural mutators:
+    /// on a real update the `generation` bumps **exactly like `upsert`** (a set
+    /// is always treated as a change, never a bump-on-equal-value no-op), so the
+    /// engine's AC-25 dirty gate coalesces N same-frame moves into one rebuild.
+    ///
+    /// Returns `Ok(true)` when the marker existed and was updated; `Ok(false)`
+    /// for an unknown/removed id — a silent no-op (mirroring `remove` /
+    /// `set_clusterable`). Invalid lat/lon takes the existing
+    /// `validate_latitude` / `validate_longitude` error path (`Err`) — no panic,
+    /// no silent clamp (AC-15).
+    pub fn set_position(&mut self, id: MarkerId, lat: f64, lon: f64) -> Result<bool, TileError> {
+        validate_latitude(lat)?;
+        validate_longitude(lon)?;
+        let Some(marker) = self.markers.get_mut(&id) else {
+            return Ok(false);
+        };
+        marker.lat = lat;
+        marker.lon = lon;
+        self.generation += 1;
+        Ok(true)
+    }
+
+    /// Batch position update — **best-effort partial success** (AC-15). Every
+    /// entry's lat/lon is re-validated FIRST: an invalid coordinate rejects the
+    /// whole call with `Err` before any write (atomic-on-validation — no partial
+    /// mutation, no silent clamp). Then each known id is applied (unknown ids
+    /// skipped) and `generation` bumps **once** (mirroring `upsert_many`). A
+    /// duplicate id within the slice → last write wins (later entries overwrite).
+    ///
+    /// Returns `Ok(applied)` — the **deduped** ids that existed and were written
+    /// (one entry per moved marker even if the slice repeated an id), so the
+    /// caller can run its per-mover post-processing (the AC-12 rebase check)
+    /// exactly once against each marker's FINAL persisted position, never a
+    /// stale duplicate. Empty when nothing matched (no bump). Preserves the
+    /// invalid-coord `Err` path unchanged.
+    pub fn set_positions(
+        &mut self,
+        positions: &[(MarkerId, f64, f64)],
+    ) -> Result<Vec<MarkerId>, TileError> {
+        for &(_, lat, lon) in positions {
+            validate_latitude(lat)?;
+            validate_longitude(lon)?;
+        }
+        let mut applied: Vec<MarkerId> = Vec::new();
+        let mut seen: HashSet<MarkerId> = HashSet::new();
+        for &(id, lat, lon) in positions {
+            if let Some(marker) = self.markers.get_mut(&id) {
+                marker.lat = lat;
+                marker.lon = lon;
+                // Dedup so a repeated id yields one applied entry (last write
+                // already won above); keeps this O(batch), not O(batch²).
+                if seen.insert(id) {
+                    applied.push(id);
+                }
+            }
+        }
+        if !applied.is_empty() {
+            self.generation += 1;
+        }
+        Ok(applied)
     }
 
     /// Whether the given id is currently selected.
@@ -175,7 +255,13 @@ impl StackingEntry {
 ///    screen paint in front. `total_cmp` gives a total order over `f64`,
 ///    keeping the sort deterministic even for non-finite/degenerate latitudes.
 /// 4. `MarkerId` ascending — the stable final tiebreak.
-fn stacking_cmp(left: &StackingEntry, right: &StackingEntry) -> Ordering {
+///
+/// Public so callers holding `(StackingEntry, T)` pairs (e.g. the GPU pipeline's
+/// `(StackingEntry, MarkerInstance)` pairs and the hit-test's
+/// `(StackingEntry, MarkerFootprint)` pairs) can sort by the AC-29 key directly
+/// without round-tripping through [`stacking_order`] — some of those `T` payloads
+/// (a cluster representative) have no backing store `Marker` to re-look-up.
+pub fn stacking_cmp(left: &StackingEntry, right: &StackingEntry) -> Ordering {
     left.z_index
         .cmp(&right.z_index)
         .then_with(|| left.on_top.cmp(&right.on_top))
@@ -336,6 +422,147 @@ mod tests {
         store.clear();
         let before = store.generation();
         store.clear(); // already empty
+        assert_eq!(store.generation(), before);
+    }
+
+    #[test]
+    fn set_clusterable_toggles_flag_and_bumps_on_change() {
+        let mut store = MarkerStore::new();
+        store.upsert(marker(1, "a"));
+        assert!(store.get(1).unwrap().options.clusterable); // default true
+        let before = store.generation();
+
+        // Real change: flip to false, returns true and bumps.
+        assert!(store.set_clusterable(1, false));
+        assert!(!store.get(1).unwrap().options.clusterable);
+        assert_eq!(store.generation(), before + 1);
+    }
+
+    #[test]
+    fn set_clusterable_no_op_does_not_bump() {
+        let mut store = MarkerStore::new();
+        store.upsert(marker(1, "a")); // clusterable defaults to true
+        let before = store.generation();
+
+        // Same value → no change, no bump, returns false.
+        assert!(!store.set_clusterable(1, true));
+        // Missing id → no change, no bump, returns false.
+        assert!(!store.set_clusterable(99, false));
+        assert_eq!(store.generation(), before);
+    }
+
+    // --- AC-15: set_position / set_positions error & edge contract ---------
+
+    #[test]
+    fn set_position_updates_known_marker_and_bumps() {
+        let mut store = MarkerStore::new();
+        store.upsert(marker(1, "a"));
+        let before = store.generation();
+
+        assert!(store.set_position(1, 10.0, 20.0).unwrap());
+        assert_eq!(store.generation(), before + 1);
+        let m = store.get(1).unwrap();
+        assert_eq!((m.lat, m.lon), (10.0, 20.0));
+    }
+
+    #[test]
+    fn set_position_unknown_id_is_silent_no_op() {
+        let mut store = MarkerStore::new();
+        store.upsert(marker(1, "a"));
+        let before = store.generation();
+
+        // Unknown id → Ok(false), no bump, no state change.
+        assert!(!store.set_position(99, 10.0, 20.0).unwrap());
+        assert_eq!(store.generation(), before);
+    }
+
+    #[test]
+    fn set_position_invalid_lat_lon_errors_without_mutating() {
+        let mut store = MarkerStore::new();
+        store.upsert(marker(1, "a"));
+        let (lat0, lon0) = {
+            let m = store.get(1).unwrap();
+            (m.lat, m.lon)
+        };
+        let before = store.generation();
+
+        assert!(matches!(
+            store.set_position(1, 91.0, 0.0),
+            Err(TileError::InvalidLatitude { .. })
+        ));
+        assert!(matches!(
+            store.set_position(1, 0.0, 181.0),
+            Err(TileError::InvalidLongitude { .. })
+        ));
+        // Validation happens before the write: no mutation, no bump.
+        let m = store.get(1).unwrap();
+        assert_eq!((m.lat, m.lon), (lat0, lon0));
+        assert_eq!(store.generation(), before);
+    }
+
+    #[test]
+    fn set_positions_is_best_effort_partial_success_and_bumps_once() {
+        let mut store = MarkerStore::new();
+        store.upsert_many([marker(1, "a"), marker(2, "b")]);
+        let before = store.generation();
+
+        // Unknown id 99 is skipped; 1 and 2 are applied; one bump for the call.
+        let mut applied = store
+            .set_positions(&[(1, 10.0, 20.0), (99, 1.0, 2.0), (2, 30.0, 40.0)])
+            .unwrap();
+        applied.sort_unstable();
+        assert_eq!(applied, vec![1, 2], "only the known ids are reported applied");
+        assert_eq!(store.generation(), before + 1);
+        assert_eq!(
+            (store.get(1).unwrap().lat, store.get(1).unwrap().lon),
+            (10.0, 20.0)
+        );
+        assert_eq!(
+            (store.get(2).unwrap().lat, store.get(2).unwrap().lon),
+            (30.0, 40.0)
+        );
+        assert!(store.get(99).is_none());
+    }
+
+    #[test]
+    fn set_positions_duplicate_id_last_write_wins() {
+        let mut store = MarkerStore::new();
+        store.upsert(marker(1, "a"));
+
+        // A repeated id is reported once (deduped), and the LAST write is what
+        // persists — so a caller's per-mover check sees only the final position.
+        let applied = store
+            .set_positions(&[(1, 10.0, 20.0), (1, 50.0, 60.0)])
+            .unwrap();
+        assert_eq!(applied, vec![1], "a duplicate id is reported exactly once");
+        let m = store.get(1).unwrap();
+        assert_eq!((m.lat, m.lon), (50.0, 60.0));
+    }
+
+    #[test]
+    fn set_positions_invalid_entry_rejects_whole_batch_atomically() {
+        let mut store = MarkerStore::new();
+        store.upsert_many([marker(1, "a"), marker(2, "b")]);
+        let before = store.generation();
+
+        // Second entry is invalid → the whole call errors, nothing is written.
+        assert!(matches!(
+            store.set_positions(&[(1, 10.0, 20.0), (2, 999.0, 0.0)]),
+            Err(TileError::InvalidLatitude { .. })
+        ));
+        assert_eq!(store.generation(), before);
+        // Marker 1 keeps its original (validated-at-construction) coordinate.
+        let m = store.get(1).unwrap();
+        assert_eq!((m.lat, m.lon), (53.9, 27.56));
+    }
+
+    #[test]
+    fn set_positions_no_known_ids_does_not_bump() {
+        let mut store = MarkerStore::new();
+        store.upsert(marker(1, "a"));
+        let before = store.generation();
+
+        assert!(store.set_positions(&[(99, 1.0, 2.0)]).unwrap().is_empty());
         assert_eq!(store.generation(), before);
     }
 

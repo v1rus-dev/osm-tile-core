@@ -45,7 +45,11 @@ use osm_renderer::{
 // Marker command payloads — only reachable behind the GPU marker pass, so gated
 // with the `marker-render` feature (never in a `mobile`-only graph).
 #[cfg(feature = "marker-render")]
-use osm_renderer::{Marker, MarkerId, MarkerLayer};
+use osm_renderer::{
+    ClusterAnimationConfig, Easing, LayerGrouping, Marker, MarkerId, MarkerLayer, MarkerStore,
+    MarkerTransition, TileError, diff_transitions, ease, groupings_topologically_equal,
+    layer_fingerprints, lerp_z0, validate_latitude, validate_longitude,
+};
 
 const DEFAULT_TILE_LAYER_ID: &str = "base";
 // Android logcat tag + priority levels — only referenced by the Android log sink.
@@ -856,12 +860,65 @@ impl AndroidMapRenderer {
         self.send(RenderCommand::Select { id, selected });
     }
 
+    /// Update a marker's authoritative stored position (AC-8). Flows through the
+    /// same `RenderCommand` channel as the other marker mutators; the worker
+    /// bumps the store generation so the AC-25 dirty gate rebuilds once next
+    /// frame (Conservative — no separate position channel). lat/lon are
+    /// validated up front (mirroring `Marker::new`), returning the existing
+    /// [`TileError`] on an invalid coordinate — no panic, no silent clamp
+    /// (AC-15). An unknown/removed id is a silent no-op on the worker.
+    ///
+    /// Unlike `MarkerStore::set_position` (which returns `Result<bool, TileError>`
+    /// where `false` = unknown-id no-op), this facade returns `Result<(), TileError>`
+    /// and does NOT surface the no-op/unknown-id signal: the update is dispatched
+    /// fire-and-forget over the async `RenderCommand` channel, so whether the id
+    /// existed cannot be reported synchronously here.
+    pub fn set_marker_position(&self, id: MarkerId, lat: f64, lon: f64) -> Result<(), TileError> {
+        validate_latitude(lat)?;
+        validate_longitude(lon)?;
+        self.send(RenderCommand::SetMarkerPosition { id, lat, lon });
+        Ok(())
+    }
+
+    /// Batch form of [`Self::set_marker_position`] (AC-8): one channel send and
+    /// one coalesced rebuild for the whole slice — load-bearing for the AC-13
+    /// bench (N moves ≠ N sends). Every entry's lat/lon is validated first, so
+    /// any invalid coordinate rejects the whole call before sending (no partial
+    /// send). On the worker it is best-effort partial success — unknown ids are
+    /// skipped and a duplicate id → last write wins (AC-15).
+    ///
+    /// Like [`Self::set_marker_position`], the returned `Result<(), TileError>`
+    /// carries only the up-front validation outcome, NOT the worker's per-id
+    /// applied/no-op result: the batch is dispatched fire-and-forget over the
+    /// async `RenderCommand` channel and cannot synchronously report which ids
+    /// existed.
+    pub fn set_marker_positions(
+        &self,
+        positions: &[(MarkerId, f64, f64)],
+    ) -> Result<(), TileError> {
+        for &(_, lat, lon) in positions {
+            validate_latitude(lat)?;
+            validate_longitude(lon)?;
+        }
+        self.send(RenderCommand::SetMarkerPositions(positions.to_vec()));
+        Ok(())
+    }
+
     /// Remove all markers from the shared marker store. Needed because
     /// `upsert_markers` only inserts/replaces and can never shrink the set — a
     /// caller respawning a smaller set (or clearing entirely) must clear first,
     /// otherwise stale markers linger. Thin wrapper over `MarkerStore::clear`.
     pub fn clear_markers(&self) {
         self.send(RenderCommand::ClearMarkers);
+    }
+
+    /// Set the central cluster break-apart / merge animation config at runtime — one
+    /// toggle for ALL clusters (Phase C). Fire-and-forget over the same
+    /// `RenderCommand` channel as the other setters (mirroring `set_camera`); the
+    /// worker stores it and applies it on the next rebuild. Flip `enabled` to switch
+    /// between animated transitions and the instant cluster swap.
+    pub fn set_cluster_animation_config(&self, config: ClusterAnimationConfig) {
+        self.send(RenderCommand::SetClusterAnimationConfig(config));
     }
 }
 
@@ -955,8 +1012,22 @@ enum RenderCommand {
         id: MarkerId,
         selected: bool,
     },
+    // Dynamic marker position updates (Phase B, Conservative). Single + batch;
+    // the batch is one send per frame so N moves coalesce to one rebuild.
+    #[cfg(feature = "marker-render")]
+    SetMarkerPosition {
+        id: MarkerId,
+        lat: f64,
+        lon: f64,
+    },
+    #[cfg(feature = "marker-render")]
+    SetMarkerPositions(Vec<(MarkerId, f64, f64)>),
     #[cfg(feature = "marker-render")]
     ClearMarkers,
+    // Central cluster-animation control (Phase C, T-5). Mirrors `SetCamera`: a typed
+    // payload over the same channel, applied to `cluster_anim_config` on the worker.
+    #[cfg(feature = "marker-render")]
+    SetClusterAnimationConfig(ClusterAnimationConfig),
     Shutdown,
 }
 
@@ -1066,7 +1137,24 @@ impl std::fmt::Debug for RenderCommand {
                 .field("selected", selected)
                 .finish(),
             #[cfg(feature = "marker-render")]
+            RenderCommand::SetMarkerPosition { id, lat, lon } => f
+                .debug_struct("SetMarkerPosition")
+                .field("id", id)
+                .field("lat", lat)
+                .field("lon", lon)
+                .finish(),
+            #[cfg(feature = "marker-render")]
+            RenderCommand::SetMarkerPositions(positions) => f
+                .debug_tuple("SetMarkerPositions")
+                .field(positions)
+                .finish(),
+            #[cfg(feature = "marker-render")]
             RenderCommand::ClearMarkers => f.write_str("ClearMarkers"),
+            #[cfg(feature = "marker-render")]
+            RenderCommand::SetClusterAnimationConfig(config) => f
+                .debug_tuple("SetClusterAnimationConfig")
+                .field(config)
+                .finish(),
             RenderCommand::Shutdown => f.write_str("Shutdown"),
         }
     }
@@ -1332,6 +1420,86 @@ struct RendererWorker {
     // rebuild so `R` follows the camera; an ordinary move does not (AC-25).
     #[cfg(feature = "marker-render")]
     marker_origin_z0: (f64, f64),
+    // Snapped integer zoom the CURRENT marker instance buffer's clustering was
+    // computed at (AC-18/AC-25). Cluster output depends on the snapped zoom (T-6
+    // projects to world-px at `lower_tile_zoom()`), so a snapped-zoom crossing
+    // while clustering is active must arm a rebuild — but ONLY then. `None` until
+    // the first rebuild (or after a forced resync); recorded on every rebuild so a
+    // steady frame at the same snapped zoom does not re-cluster (AC-25). A
+    // camera-only zoom that does not change `lower_tile_zoom()`, or a crossing
+    // where no layer clusters at that zoom, leaves this untouched → zero rebuilds.
+    #[cfg(feature = "marker-render")]
+    last_cluster_zoom: Option<u32>,
+    // Whether the CURRENTLY-built marker instance buffer is a clustered one (some
+    // layer clustered at `last_cluster_zoom`). Needed to arm a rebuild when zooming
+    // OUT of the clustering band: at the new snapped zoom no layer clusters, so
+    // `clustering_active_at(new)` is false and would not arm — but the buffer still
+    // holds zoom-`last_cluster_zoom` cluster reps that must be de-clustered (AC-14).
+    // Init `false`; recorded on every rebuild; reset by `force_marker_resync`.
+    #[cfg(feature = "marker-render")]
+    buffer_is_clustered: bool,
+    // Central cluster-animation control (Phase C). Passed into
+    // `build_marker_instances` on every rebuild; when disabled the rebuild builds no
+    // grouping snapshot and stays exactly its Phase-B cost. Default is enabled
+    // (250ms EaseOut). The runtime setter (RenderCommand + facade) lands with the
+    // tween runtime (T-6); the field exists now so the slot-map / grouping foundation
+    // has a config to thread.
+    #[cfg(feature = "marker-render")]
+    cluster_anim_config: ClusterAnimationConfig,
+    // Tweenable `MarkerId → buffer slot` map, re-derived on every full rebuild from
+    // the build's `SlotOwner::Marker(..)` entries ONLY — cluster reps are excluded by
+    // construction (a member's real id never resolves to a rep's slot). The Phase-C
+    // tween (T-5) writes marker positions through this map without a full rebuild;
+    // built here now so the data is available. Empty until the first rebuild.
+    #[cfg(feature = "marker-render")]
+    slot_map: HashMap<MarkerId, u32>,
+    // Tweenable `Rep min_id → buffer slot` map, re-derived on every full rebuild from the
+    // build's `SlotOwner::Rep(min_id)` entries ONLY (the SEPARATE rep companion to
+    // `slot_map`; reps stay excluded from `slot_map` by construction). Lets the Phase-C
+    // rep animation (cluster merge / split) address a representative's slot the same way
+    // member tweens address a marker's — so a rep's position can slide between centroids
+    // instead of popping. Empty until the first clustered rebuild.
+    #[cfg(feature = "marker-render")]
+    rep_slot_map: HashMap<MarkerId, u32>,
+    // The previous full rebuild's per-layer multi-member grouping snapshot (or `None`
+    // when animations are disabled / nothing clustered). The transition-diff (T-4/T-6)
+    // diffs the new grouping against this; stored here now so the foundation retains
+    // it across rebuilds.
+    #[cfg(feature = "marker-render")]
+    prev_grouping: Option<Vec<LayerGrouping>>,
+    // In-flight cluster break-apart / merge / split tweens (Phase C, T-5), keyed by the
+    // target's BUFFER SLOT (not a `MarkerId`). The slot is resolved ONCE at seed time
+    // (member via `slot_map`, rep via `rep_slot_map`) and stored as the key — the buffer
+    // is stable for the duration of a transition (break-apart rebuilds-now then holds;
+    // merge/split-merge defers), so `advance_animations` writes each tween at its stored
+    // slot directly with no per-tick map lookup. Slot-keying also lets a rep and a member
+    // that share an id (a rep's `min_id` IS a real member id) coexist without collision.
+    // Seeded by the transition-diff (T-6); empty when nothing is animating. `insert`
+    // overwrites any prior tween at the same slot (cancel-and-retarget on interruption).
+    #[cfg(feature = "marker-render")]
+    active_tweens: HashMap<u32, MoveTween>,
+    // Set while `active_tweens` is non-empty: it gates `prepare_marker_instances` to
+    // DEFER (not clear) the whole-buffer rebuild during a transition, so the per-frame
+    // tween writes are not clobbered and an unrelated `generation`-bump is applied at
+    // settle rather than dropped. Cleared when the last tween completes (settle) or on
+    // a structural cancel (rebase / resync).
+    #[cfg(feature = "marker-render")]
+    transition_active: bool,
+    // Reusable scratch for `advance_animations`: the per-frame `(slot, rel_offset_z0)`
+    // batch handed to the ONE coalesced `write_marker_slot_positions` call. Retained and
+    // cleared+refilled each tick so a K≈N break-apart pays no per-frame allocation.
+    #[cfg(feature = "marker-render")]
+    anim_write_scratch: Vec<(u32, [f32; 2])>,
+    // Opt-in per-frame marker-path timing (env `OSM_MARKER_FRAME_TRACE=1`), cached
+    // once at construction so the hot path pays a single bool check, never an env
+    // lookup. When set, `render_frame` emits a one-line stderr breakdown for any
+    // frame slower than `MARKER_FRAME_TRACE_BUDGET_MS`.
+    #[cfg(feature = "marker-render")]
+    marker_trace_enabled: bool,
+    // Scratch accumulator for the current frame's substep timings; reset at the top
+    // of `prepare_marker_instances_at` and populated only when the trace is enabled.
+    #[cfg(feature = "marker-render")]
+    marker_trace: MarkerFrameTrace,
     // Shared, last-writer-wins telemetry snapshot published once per frame.
     stats: Arc<Mutex<TelemetrySnapshot>>,
     // Cross-thread pipeline telemetry written by the tile-loader thread; sampled
@@ -1357,6 +1525,52 @@ struct CameraMotion {
 struct FrameTiming {
     last_frame: Option<Instant>,
     frame_interval: Duration,
+}
+
+// Per-frame marker-path timing accumulator (Phase-C perf diagnostics, opt-in via
+// the `OSM_MARKER_FRAME_TRACE=1` env var). Purely additive instrumentation: every
+// write is guarded by the cached `marker_trace_enabled` bool, so when the trace is
+// off this struct is only reset (a handful of stores) and never read. It records
+// the wall-clock cost of each substep of the real `render_frame` marker path so a
+// slow frame can be attributed to a specific stage (clustering rebuild vs diff vs
+// tween tick vs GPU) instead of guessed at. Milliseconds throughout.
+#[cfg(feature = "marker-render")]
+#[derive(Debug, Clone, Copy, Default)]
+struct MarkerFrameTrace {
+    // `build_marker_instances` (clustering `cluster()` + grouping snapshot + AC-29
+    // sort) — non-zero only on a frame that actually rebuilt.
+    build_ms: f64,
+    // `groupings_topologically_equal` short-circuit check inside `try_seed_transition`.
+    topeq_ms: f64,
+    // `involved_positions` projection inside `try_seed_transition`.
+    involved_ms: f64,
+    // `diff_transitions` (the O(G²) `best_match_prev` diff) inside `try_seed_transition`.
+    diff_ms: f64,
+    // `rebuild_slot_map` inside `commit_full_rebuild`.
+    slotmap_ms: f64,
+    // Whole `try_seed_transition` call (covers topeq + involved + diff + a possible
+    // break-apart commit + tween seeding).
+    seed_ms: f64,
+    // Whole `prepare_marker_instances_at` call.
+    prepare_ms: f64,
+    // Whole `advance_animations` coalesced-tween tick.
+    anim_ms: f64,
+    // Whether `build_marker_instances` ran this frame (a full O(N) rebuild landed).
+    rebuild_happened: bool,
+    // Whether a transition seeded this frame (`try_seed_transition` returned true).
+    seed_happened: bool,
+}
+
+// Frame-time threshold (ms) above which the `OSM_MARKER_FRAME_TRACE` trace emits a
+// per-frame breakdown line to stderr. ~16 ms is the 60 fps budget.
+#[cfg(feature = "marker-render")]
+const MARKER_FRAME_TRACE_BUDGET_MS: f64 = 16.0;
+
+// Convert a `Duration` to fractional milliseconds for the frame trace.
+#[cfg(feature = "marker-render")]
+#[inline]
+fn dur_ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
 }
 
 /// A per-frame overlay composited on top of the map content. Implemented by the
@@ -1446,6 +1660,116 @@ const PLAN_TILE_FLOOR: usize = 64;
 #[cfg(feature = "marker-render")]
 const MARKER_ORIGIN_REBASE_PX: f64 = 2_097_152.0; // 2^21
 
+/// One in-flight cluster-transition position tween (Phase C, T-5). Interpolates a
+/// marker from `from_z0` to `to_z0` in zoom-0 world pixels over `duration` starting at
+/// `start`, using ABSOLUTE elapsed progress (`clamp01((now - start)/duration)`) — no
+/// accumulated `last_tick`/dt, so a dropped frame never desyncs the animation.
+#[cfg(feature = "marker-render")]
+#[derive(Debug, Clone, Copy)]
+struct MoveTween {
+    from_z0: (f64, f64),
+    to_z0: (f64, f64),
+    start: Instant,
+    duration: Duration,
+    easing: Easing,
+}
+
+/// The eased zoom-0 world-pixel position of `tween` at `now` — the ONE formula shared
+/// by the per-tick `advance_animations` loop AND (T-6) the interruption path (a
+/// re-entrant tween's new `from` is `eased_z0(old_tween, now)`), so the two never use
+/// two different curves. Progress is absolute (`elapsed / duration`, clamped to
+/// `[0, 1]`); a zero-duration tween reads as complete (`t = 1`). `saturating_duration_since`
+/// guards against `now < start`.
+#[cfg(feature = "marker-render")]
+fn eased_z0(tween: &MoveTween, now: Instant) -> (f64, f64) {
+    let duration_s = tween.duration.as_secs_f32();
+    let t = if duration_s > 0.0 {
+        (now.saturating_duration_since(tween.start).as_secs_f32() / duration_s).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    lerp_z0(tween.from_z0, tween.to_z0, ease(tween.easing, t))
+}
+
+/// Total multi-member cluster membership across every layer of a grouping snapshot
+/// (each snapshotted group has `count >= 2`). Used to detect the direction of a
+/// snapped-zoom crossing (T-6): a monotonic crossing either RAISES membership
+/// (markers merge into clusters → members LOSE their individual slots) or LOWERS it
+/// (clusters break apart → members GAIN individual slots).
+#[cfg(feature = "marker-render")]
+fn membership_count(grouping: &[LayerGrouping]) -> usize {
+    grouping
+        .iter()
+        .flat_map(|layer| layer.groups.iter())
+        .map(|group| group.member_ids.len())
+        .sum()
+}
+
+/// Total number of multi-member cluster groups across every layer of a grouping snapshot.
+/// The secondary crossing-direction signal (T-6): when membership is FLAT (a pure rep
+/// split / merge), a rising group count is a cluster SPLIT (break-apart branch) and a
+/// falling one is a cluster MERGE (merge branch).
+#[cfg(feature = "marker-render")]
+fn group_count(grouping: &[LayerGrouping]) -> usize {
+    grouping.iter().map(|layer| layer.groups.len()).sum()
+}
+
+/// Real zoom-0 world-pixel position of every marker in a group whose topology CHANGED
+/// between `prev` and `next` — the `current_pos` map `diff_transitions` needs for a
+/// break-apart child's `to` and a merge member's `from`. Projected straight from the
+/// store the SAME way `build_marker_instances` projects (`project_to_world_pixels(.., 0)`),
+/// so a tween endpoint lands byte-for-byte where a full rebuild would place the marker.
+///
+/// A group whose `(layer_idx, topology_fingerprint)` appears in BOTH frames is **stable**
+/// — its members are never tweened (the diff marks them stable) — so projecting them is
+/// wasted work and they are skipped. Cost is therefore O(members of *changed* groups),
+/// narrower than the union of all involved members, and never the whole store. (A
+/// fingerprint collision could at worst skip a member that needed projecting, dropping
+/// one frame's tween for it — the same accepted, astronomically-unlikely degradation the
+/// topology short-circuit carries.)
+#[cfg(feature = "marker-render")]
+fn involved_positions(
+    store: &MarkerStore,
+    prev: &[LayerGrouping],
+    next: &[LayerGrouping],
+) -> HashMap<MarkerId, (f64, f64)> {
+    let fingerprints = |groupings: &[LayerGrouping]| -> HashSet<(usize, u64)> {
+        layer_fingerprints(groupings).collect()
+    };
+    let prev_fps = fingerprints(prev);
+    let next_fps = fingerprints(next);
+
+    let mut ids: HashSet<MarkerId> = HashSet::new();
+    // A prev group is stable iff its fingerprint also exists in next (and vice-versa);
+    // only changed groups contribute members that might tween.
+    for layer in prev.iter() {
+        for group in &layer.groups {
+            if next_fps.contains(&(layer.layer_idx, group.topology_fingerprint)) {
+                continue;
+            }
+            ids.extend(group.member_ids.iter().copied());
+        }
+    }
+    for layer in next.iter() {
+        for group in &layer.groups {
+            if prev_fps.contains(&(layer.layer_idx, group.topology_fingerprint)) {
+                continue;
+            }
+            ids.extend(group.member_ids.iter().copied());
+        }
+    }
+    let mut out = HashMap::with_capacity(ids.len());
+    for id in ids {
+        if let Some(marker) = store.get(id)
+            && let Ok(z0) =
+                osm_renderer::MapProjection::WebMercator.project_to_world_pixels(marker.point(), 0)
+        {
+            out.insert(id, z0);
+        }
+    }
+    out
+}
+
 impl RendererWorker {
     fn new(
         state: RenderState,
@@ -1497,6 +1821,30 @@ impl RendererWorker {
             marker_rebuild_count: 0,
             #[cfg(feature = "marker-render")]
             marker_origin_z0: (0.0, 0.0),
+            #[cfg(feature = "marker-render")]
+            last_cluster_zoom: None,
+            #[cfg(feature = "marker-render")]
+            buffer_is_clustered: false,
+            #[cfg(feature = "marker-render")]
+            cluster_anim_config: ClusterAnimationConfig::default(),
+            #[cfg(feature = "marker-render")]
+            slot_map: HashMap::new(),
+            #[cfg(feature = "marker-render")]
+            rep_slot_map: HashMap::new(),
+            #[cfg(feature = "marker-render")]
+            prev_grouping: None,
+            #[cfg(feature = "marker-render")]
+            active_tweens: HashMap::new(),
+            #[cfg(feature = "marker-render")]
+            transition_active: false,
+            #[cfg(feature = "marker-render")]
+            anim_write_scratch: Vec::new(),
+            #[cfg(feature = "marker-render")]
+            marker_trace_enabled: std::env::var("OSM_MARKER_FRAME_TRACE")
+                .map(|v| v == "1")
+                .unwrap_or(false),
+            #[cfg(feature = "marker-render")]
+            marker_trace: MarkerFrameTrace::default(),
             stats,
             pipeline,
             prefetch_enabled: true,
@@ -1710,8 +2058,21 @@ impl RendererWorker {
                         self.apply_select(id, selected);
                     }
                     #[cfg(feature = "marker-render")]
+                    RenderCommand::SetMarkerPosition { id, lat, lon } => {
+                        self.apply_set_marker_position(id, lat, lon);
+                    }
+                    #[cfg(feature = "marker-render")]
+                    RenderCommand::SetMarkerPositions(positions) => {
+                        self.apply_set_marker_positions(positions);
+                    }
+                    #[cfg(feature = "marker-render")]
                     RenderCommand::ClearMarkers => {
                         self.apply_clear_markers();
+                    }
+                    #[cfg(feature = "marker-render")]
+                    RenderCommand::SetClusterAnimationConfig(config) => {
+                        self.cluster_anim_config = config;
+                        self.mark_needs_render();
                     }
                     RenderCommand::Shutdown => {
                         log_info("renderer worker shutting down");
@@ -1752,7 +2113,12 @@ impl RendererWorker {
     /// Add or replace a marker layer (matched by `LayerId`). A layer change does
     /// NOT touch the marker-store generation, so the direct `mark_markers_dirty`
     /// is what arms the gate here — exactly the case the generation-delta
-    /// derivation alone would miss.
+    /// derivation alone would miss. A layer swap can enable/disable/re-parameterise
+    /// clustering, changing the marker SET the buffer holds (members ⇄ reps), so it
+    /// also cancels any in-flight transition unconditionally: the tweens were seeded
+    /// against the old layer's buffer and would otherwise ghost past the AC-25 zoom
+    /// gate. Cancelling unconditionally is cheap (a `Vec::clear` + a bool) and safe
+    /// even for a same-shape replacement — the settle rebuild rebuilds the buffer.
     #[cfg(feature = "marker-render")]
     fn apply_set_marker_layer(&mut self, layer: MarkerLayer) {
         match self
@@ -1762,6 +2128,7 @@ impl RendererWorker {
         {
             Ok(()) => {
                 log_info("marker layer added or replaced");
+                self.cancel_active_transition();
                 self.mark_markers_dirty();
                 self.mark_needs_render();
             }
@@ -1785,18 +2152,121 @@ impl RendererWorker {
     /// Remove all markers from the store, arming a rebuild so the emptied set is
     /// re-uploaded. `MarkerStore::clear` bumps the generation only when the store
     /// was non-empty, so the direct `mark_markers_dirty` here also covers a
-    /// redundant clear of an already-empty store.
+    /// redundant clear of an already-empty store. Clearing the set is structural, so it
+    /// must also cancel any in-flight transition — otherwise the AC-25 zoom gate would
+    /// early-return and the live tweens would keep animating deleted markers (ghosts).
     #[cfg(feature = "marker-render")]
     fn apply_clear_markers(&mut self) {
         self.state.markers_mut().clear();
+        self.cancel_active_transition();
         self.mark_markers_dirty();
         self.mark_needs_render();
+    }
+
+    /// Update one marker's stored position (Phase B, Conservative — AC-8/AC-11).
+    /// The store bump (like `upsert`) arms the AC-25 gate so `take_markers_dirty`
+    /// coalesces N same-frame moves into one full rebuild; the direct
+    /// `mark_markers_dirty` mirrors the other command arms. Invalid lat/lon are
+    /// rejected at the facade, so an `Err` here is defensive only (logged, never
+    /// panics). An unknown/removed id is a silent no-op (AC-15) — nothing to
+    /// redraw. AC-12: an O(1) rebase check for the moved marker at this call site
+    /// (not a per-frame O(N) scan of all markers).
+    #[cfg(feature = "marker-render")]
+    fn apply_set_marker_position(&mut self, id: MarkerId, lat: f64, lon: f64) {
+        match self.state.markers_mut().set_position(id, lat, lon) {
+            Ok(true) => {
+                self.arm_marker_rebase_if_far(lat, lon);
+                self.mark_markers_dirty();
+                self.mark_needs_render();
+            }
+            Ok(false) => {} // unknown/removed id → silent no-op
+            Err(error) => log_warn(format!("ignored invalid marker position: {error}")),
+        }
+    }
+
+    /// Batch position update (AC-8/AC-15). One store bump (like `upsert_many`)
+    /// for the whole slice → one coalesced rebuild — load-bearing for AC-13.
+    /// `set_positions` handles best-effort partial success and returns the
+    /// **deduped** ids it actually applied, so the O(1) AC-12 rebase check runs
+    /// exactly once per moved marker — against its FINAL persisted position (read
+    /// back from the store), never a second membership lookup and never a stale
+    /// duplicate coordinate. Stays O(batch), never an O(all-markers) scan.
+    #[cfg(feature = "marker-render")]
+    fn apply_set_marker_positions(&mut self, positions: Vec<(MarkerId, f64, f64)>) {
+        match self.state.markers_mut().set_positions(&positions) {
+            Ok(applied) if !applied.is_empty() => {
+                for id in applied {
+                    // Read the marker's actually-persisted final position once
+                    // (last-write-wins already resolved by the store) and run the
+                    // AC-12 rebase check against it — not the raw batch entry,
+                    // which for a duplicate id could be the overwritten stale one.
+                    if let Some((lat, lon)) = self.state.markers().get(id).map(|m| (m.lat, m.lon)) {
+                        self.arm_marker_rebase_if_far(lat, lon);
+                    }
+                }
+                self.mark_markers_dirty();
+                self.mark_needs_render();
+            }
+            Ok(_) => {} // no known ids matched → silent no-op
+            Err(error) => log_warn(format!("ignored invalid marker positions batch: {error}")),
+        }
+    }
+
+    /// AC-12: O(1) floating-origin guard at the position-update call site. Projects
+    /// the moved marker's NEW geo position to zoom-0 world px, measures its distance
+    /// from the current instance-buffer origin `R` in current-zoom SCREEN px, and if
+    /// it exceeds [`MARKER_ORIGIN_REBASE_PX`] arms the existing rebase/full-rebuild
+    /// path (`force_marker_resync`), which re-bases `R` on the next rebuild. The
+    /// per-frame pan check (`prepare_marker_instances`) only catches the CAMERA
+    /// panning away from `R`; a marker that jumps far from `R` while the camera is
+    /// stationary needs this call-site check. In Conservative the generation bump
+    /// already guarantees a rebuild, so this is belt-and-suspenders for the extreme
+    /// case; it is the precision guard AC-12 mandates be present at the call site.
+    /// Whether a zoom-0 world-px point lies outside the origin-rebase budget: its
+    /// delta from the current instance-buffer origin `R` (`marker_origin_z0`),
+    /// projected to current-zoom SCREEN px, exceeds [`MARKER_ORIGIN_REBASE_PX`]
+    /// (squared comparison, no sqrt). Shared by the AC-12 call-site guard
+    /// (`arm_marker_rebase_if_far`) and the per-frame pan check
+    /// (`prepare_marker_instances`) so the identical geometry lives in one place.
+    #[cfg(feature = "marker-render")]
+    fn z0_exceeds_rebase_budget(&self, z0: (f64, f64)) -> bool {
+        let scale = 2_f64.powf(self.state.camera().zoom);
+        let dx_px = (z0.0 - self.marker_origin_z0.0) * scale;
+        let dy_px = (z0.1 - self.marker_origin_z0.1) * scale;
+        dx_px * dx_px + dy_px * dy_px > MARKER_ORIGIN_REBASE_PX * MARKER_ORIGIN_REBASE_PX
+    }
+
+    #[cfg(feature = "marker-render")]
+    fn arm_marker_rebase_if_far(&mut self, lat: f64, lon: f64) {
+        let Ok(z0) = osm_renderer::GeoPoint::new(lat, lon).and_then(|point| {
+            osm_renderer::MapProjection::WebMercator.project_to_world_pixels(point, 0)
+        }) else {
+            return;
+        };
+        if self.z0_exceeds_rebase_budget(z0) {
+            self.force_marker_resync();
+        }
     }
 
     /// Arm the marker instance-buffer dirty gate directly (command-arm path).
     #[cfg(feature = "marker-render")]
     fn mark_markers_dirty(&mut self) {
         self.markers_dirty = true;
+    }
+
+    /// Cancel any in-flight cluster transition and settle immediately. Called by every
+    /// structural mutation that changes the marker SET the tweens were seeded against —
+    /// a `force_marker_resync` (surface recreate / far rebase), the per-frame rebase-arm,
+    /// a `ClearMarkers`, and a marker-layer swap. A tween is keyed by a buffer slot that
+    /// only means anything against the buffer it was seeded from; once the set changes,
+    /// every live tween is stale and, since the AC-25 gate early-returns when the zoom did
+    /// not move, would keep animating now-deleted markers for up to `duration_ms` (ghost
+    /// markers). Dropping the tweens + clearing `transition_active` lets the ordinary
+    /// rebuild produce the canonical buffer with no half-applied animation.
+    #[cfg(feature = "marker-render")]
+    fn cancel_active_transition(&mut self) {
+        self.active_tweens.clear();
+        self.transition_active = false;
     }
 
     /// Force the next `prepare_marker_instances` to rebuild + re-upload the instance
@@ -1810,6 +2280,15 @@ impl RendererWorker {
     fn force_marker_resync(&mut self) {
         self.markers_dirty = true;
         self.last_marker_generation = u64::MAX;
+        // Drop the recorded cluster zoom so the forced rebuild re-clusters from
+        // scratch and re-anchors it (the rebuild block records it again).
+        self.last_cluster_zoom = None;
+        self.buffer_is_clustered = false;
+        // Cancel-on-structural-resync (T-5): a hard rebuild (surface recreate, or a
+        // rebase via `arm_marker_rebase_if_far`) re-derives the slot map and buffer,
+        // invalidating any in-flight tween. Clear the tweens and settle so the forced
+        // rebuild produces the canonical buffer with no half-applied animation.
+        self.cancel_active_transition();
     }
 
     /// The camera center in the zoom-0 world-pixel space (the space
@@ -1849,6 +2328,28 @@ impl RendererWorker {
         dirty
     }
 
+    /// Whether any marker layer actually produces clusters at `snapped_zoom` —
+    /// full parity with `build_marker_instances`' clustering gate: the layer has
+    /// `cluster: Some(opts)` AND `snapped_zoom <= opts.max_zoom` AND the layer is
+    /// contributing (`common.visible` AND `layer.min_zoom <= snapped_zoom <=
+    /// layer.max_zoom`). Used to decide whether a snapped-zoom crossing must arm a
+    /// cluster recompute (AC-18) WITHOUT arming a wasted rebuild when output would
+    /// be byte-identical (no clustering layer, layer hidden, or snapped outside a
+    /// layer's / the cluster's zoom range) — that is what keeps AC-25 intact.
+    ///
+    /// It deliberately does NOT evaluate `layer.filter.matches` (whether a filter
+    /// excludes every marker is a harder per-marker problem), so a crossing above a
+    /// fully-filtered-out clustering layer can still arm one wasted — but correct —
+    /// rebuild: an accepted, narrower scope than full per-marker parity.
+    #[cfg(feature = "marker-render")]
+    fn clustering_active_at(&self, snapped_zoom: u32) -> bool {
+        self.state
+            .layers()
+            .layers()
+            .iter()
+            .any(|layer| matches!(layer, MapLayer::Marker(m) if m.clusters_at(snapped_zoom)))
+    }
+
     /// Per-frame marker instance-buffer gate (AC-25). When `take_markers_dirty`
     /// reports a change, rebuild the instance list from the shared store, bump the
     /// instrumentation counter, and re-upload to the GPU (if a surface exists). A
@@ -1856,8 +2357,26 @@ impl RendererWorker {
     /// an unrelated trigger (tile prefetch) never touches the marker buffer. Kept
     /// separate from the per-frame uniform write (which is cheap and always runs in
     /// the marker pass), so a camera-only move is a pure uniform update.
-    #[cfg(feature = "marker-render")]
+    // Wall-clock entry retained for the pre-Phase-C worker tests (they don't animate,
+    // so the exact `now` is irrelevant). `render_frame` calls `prepare_marker_instances_at`
+    // directly with the frame's `now` so seeded tween starts share the exact instant
+    // `advance_animations` then ticks against (t = 0 on the seed frame).
+    #[cfg(all(test, feature = "marker-render"))]
     fn prepare_marker_instances(&mut self) {
+        self.prepare_marker_instances_at(Instant::now());
+    }
+
+    /// Per-frame marker instance-buffer gate at an explicit `now` (Phase C, T-6): the
+    /// `now` becomes the `start` of any tween this rebuild seeds and the sample point
+    /// for a re-entrant tween's interrupted `from`, so the seed and the same-frame
+    /// `advance_animations` agree on absolute progress.
+    #[cfg(feature = "marker-render")]
+    fn prepare_marker_instances_at(&mut self, now: Instant) {
+        // Reset this frame's marker-path trace accumulator (zero-cost when the trace
+        // is off — a handful of stores, never read).
+        if self.marker_trace_enabled {
+            self.marker_trace = MarkerFrameTrace::default();
+        }
         let center_z0 = self.camera_center_z0();
 
         // Floating-origin re-base: if the camera has panned past the pixel budget
@@ -1865,27 +2384,489 @@ impl RendererWorker {
         // against a fresh `R` (kept near the camera → f32-precise at high zoom).
         // Gated on a non-empty store: with nothing to place there is nothing to
         // re-base, and the initial `R` (0,0) would otherwise spuriously trip this.
-        if !self.state.markers().is_empty() {
-            let scale = 2_f64.powf(self.state.camera().zoom);
-            let dx_px = (center_z0.0 - self.marker_origin_z0.0) * scale;
-            let dy_px = (center_z0.1 - self.marker_origin_z0.1) * scale;
-            if dx_px * dx_px + dy_px * dy_px > MARKER_ORIGIN_REBASE_PX * MARKER_ORIGIN_REBASE_PX {
-                self.markers_dirty = true;
+        if !self.state.markers().is_empty() && self.z0_exceeds_rebase_budget(center_z0) {
+            self.markers_dirty = true;
+            // Cancel-on-structural-resync (rebase-arm branch, T-5): a floating-origin
+            // rebase re-bases `R` and re-derives the slot map, invalidating every
+            // in-flight tween's offset basis. A hard rebase must win NOW — cancel the
+            // transition and settle so the ordinary rebuild below runs cleanly.
+            self.cancel_active_transition();
+        }
+
+        // Phase-C tween gate (T-5, arch C-2). While a cluster transition is animating
+        // (and no structural rebase above cancelled it), the per-frame tween writes own
+        // the instance buffer. DEFER the whole-buffer rebuild to settle: skip the
+        // cluster-crossing rebuild-arm below and do NOT call `take_markers_dirty`, so
+        // `markers_dirty` is left SET (never cleared) — an unrelated `generation`-bump
+        // on another layer mid-transition is applied by the settle rebuild, not dropped.
+        // `advance_animations` clears `transition_active` when the last tween completes;
+        // the NEXT frame then runs the ordinary rebuild (= settle).
+        //
+        // EXCEPTION — re-entrant crossing (interruption, plan §D, T-6). A NEW snapped-zoom
+        // crossing (fast pinch-zoom) that arrives before settle must RE-TARGET the
+        // in-flight tweens, not be deferred. Detect it exactly as the crossing-arm below
+        // does (snapped moved off the animation's anchored `last_cluster_zoom`, and
+        // clustering is involved at the new zoom or in the current buffer); on such a
+        // crossing fall through so the interception re-diffs and re-seeds (its seed
+        // reads each still-active tween's current interpolated position for the new
+        // `from`, and `insert` overwrites — never accumulates). Any other frame defers.
+        if self.transition_active {
+            let snapped = self.state.camera().lower_tile_zoom();
+            let re_entrant_crossing = self.last_cluster_zoom != Some(snapped)
+                && (self.clustering_active_at(snapped) || self.buffer_is_clustered);
+            if !re_entrant_crossing {
+                return;
             }
+            // Arm the rebuild so `take_markers_dirty` triggers the re-diff below.
+            self.markers_dirty = true;
+        }
+
+        // Clustering output depends on the SNAPPED integer zoom (T-6 projects to
+        // world-px at `lower_tile_zoom()`), so a snapped-zoom crossing while a layer
+        // is actually clustering at that zoom must arm a recompute. This sees the
+        // already-coalesced camera (a fast multi-level zoom between frames lands on
+        // one snapped value here → one rebuild), and stays AC-25-safe: a camera-only
+        // zoom that does not move `lower_tile_zoom()`, or a crossing where nothing
+        // clusters, arms nothing.
+        // Arm on a snapped-zoom change whenever clustering affects EITHER the new
+        // snapped zoom OR the currently-built buffer. The `buffer_is_clustered`
+        // clause is what handles zooming OUT of the band: at the new zoom nothing
+        // clusters (so `clustering_active_at` is false), but the buffer still holds
+        // stale cluster reps built at the old zoom that must be de-clustered (AC-14).
+        let snapped = self.state.camera().lower_tile_zoom();
+        if self.last_cluster_zoom != Some(snapped)
+            && (self.clustering_active_at(snapped) || self.buffer_is_clustered)
+        {
+            self.markers_dirty = true;
         }
 
         if !self.take_markers_dirty() {
             return;
         }
-        // Re-base `R` to the current camera center for this rebuild, so the freshly
-        // built offsets are all measured from near the camera.
-        self.marker_origin_z0 = center_z0;
-        self.marker_rebuild_count = self.marker_rebuild_count.saturating_add(1);
-        let instances =
-            crate::marker_render::build_marker_instances(&self.state, self.marker_origin_z0);
-        if let Some(gpu) = self.gpu.as_mut() {
-            gpu.upload_marker_instances(&instances, self.marker_origin_z0);
+        // Prospective floating-origin for this rebuild — re-based to the camera center
+        // so the freshly built offsets are measured from near the camera. Committed by
+        // the instant-rebuild and break-apart paths (both upload a new buffer). A
+        // MERGE-defer keeps the CURRENT buffer + its old origin, so it must NOT adopt
+        // this — handled inside `try_seed_transition`.
+        let new_origin = center_z0;
+        let new_clustered = self.clustering_active_at(snapped);
+
+        // One full CPU rebuild. `groupings` is `Some` iff cluster animations are enabled
+        // (the transition-diff's only consumer); on the disabled path it stays `None`.
+        let build_t = self.marker_trace_enabled.then(Instant::now);
+        let output = crate::marker_render::build_marker_instances(
+            &self.state,
+            new_origin,
+            &self.cluster_anim_config,
+        );
+        if let Some(t) = build_t {
+            self.marker_trace.build_ms = dur_ms(t.elapsed());
+            self.marker_trace.rebuild_happened = true;
         }
+
+        // Phase-C transition interception (T-6). When enabled and the per-layer diff of
+        // this rebuild's grouping against `prev_grouping` is non-empty, seed an animated
+        // break-apart / merge instead of an instant swap and handle the buffer per
+        // direction; then this frame is done (`advance_animations` runs the first tick +
+        // the redraw pump). An empty diff (camera-only crossing → AC-25, or a within-
+        // cluster move → AC-16) or a disabled config falls through to the instant swap.
+        let seed_t = self.marker_trace_enabled.then(Instant::now);
+        if self.cluster_anim_config.enabled
+            && self.try_seed_transition(&output, new_origin, snapped, new_clustered, now)
+        {
+            if let Some(t) = seed_t {
+                self.marker_trace.seed_ms = dur_ms(t.elapsed());
+                self.marker_trace.seed_happened = true;
+            }
+            return;
+        }
+        if let Some(t) = seed_t {
+            // Seed evaluated but returned false (topology equal / empty diff / no
+            // seedable subset) — still record how long the diff attempt cost.
+            self.marker_trace.seed_ms = dur_ms(t.elapsed());
+        }
+
+        // Instant rebuild (Phase-B path / settle / disabled): commit the freshly built
+        // buffer. Anchor the cluster zoom + clustered flag to this rebuild so the next
+        // frame at the same snapped zoom does not double-rebuild and a later crossing
+        // back out of the band still arms a de-cluster (AC-14/AC-25). `output.groupings`
+        // is MOVED into the commit (no clone).
+        self.commit_full_rebuild(
+            &output.instances,
+            &output.slots,
+            output.groupings,
+            new_origin,
+            snapped,
+            new_clustered,
+        );
+    }
+
+    /// Re-derive BOTH tweenable slot maps from a rebuild's per-slot owner tags: the member
+    /// `MarkerId → slot` map from `Marker(..)` entries and the SEPARATE rep `min_id → slot`
+    /// map from `Rep(..)` entries. Reps stay excluded from the member map by construction
+    /// (a member's real id never resolves to a rep's slot); the rep map is what lets a
+    /// representative be tweened on a cluster merge / split. Called on every full rebuild so
+    /// a rebase / re-sort never leaves a stale slot index (Phase C, T-1).
+    #[cfg(feature = "marker-render")]
+    fn rebuild_slot_map(&mut self, slots: &[crate::marker_render::SlotOwner]) {
+        self.slot_map.clear();
+        self.rep_slot_map.clear();
+        for (slot, owner) in slots.iter().enumerate() {
+            match owner {
+                crate::marker_render::SlotOwner::Marker(id) => {
+                    self.slot_map.insert(*id, slot as u32);
+                }
+                crate::marker_render::SlotOwner::Rep(min_id) => {
+                    self.rep_slot_map.insert(*min_id, slot as u32);
+                }
+            }
+        }
+    }
+
+    /// Commit a freshly built marker buffer as the live one: anchor the cluster zoom +
+    /// clustered flag, bump the rebuild count, re-derive the slot map, retain the grouping
+    /// snapshot for the transition-diff (T-4/T-6), and upload the instances. Shared by the
+    /// instant-swap path and the break-apart seed (identical commit order). `groupings` is
+    /// taken by value so the instant path can MOVE `output.groupings` (no clone) while the
+    /// break-apart path passes an owned clone (it still needs `output` afterwards).
+    #[cfg(feature = "marker-render")]
+    fn commit_full_rebuild(
+        &mut self,
+        instances: &[crate::marker_render::MarkerInstance],
+        slots: &[crate::marker_render::SlotOwner],
+        groupings: Option<Vec<LayerGrouping>>,
+        new_origin: (f64, f64),
+        snapped: u32,
+        new_clustered: bool,
+    ) {
+        self.marker_origin_z0 = new_origin;
+        self.last_cluster_zoom = Some(snapped);
+        self.buffer_is_clustered = new_clustered;
+        self.marker_rebuild_count = self.marker_rebuild_count.saturating_add(1);
+        let slotmap_t = self.marker_trace_enabled.then(Instant::now);
+        self.rebuild_slot_map(slots);
+        if let Some(t) = slotmap_t {
+            self.marker_trace.slotmap_ms += dur_ms(t.elapsed());
+        }
+        self.prev_grouping = groupings;
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.upload_marker_instances(instances, new_origin);
+        }
+    }
+
+    /// Try to intercept a pending full rebuild as an animated cluster break-apart /
+    /// merge (Phase C, T-6). `output` is this frame's freshly built buffer (origin
+    /// `new_origin`, snapped zoom `new_snapped`, `new_clustered` = whether it clusters).
+    ///
+    /// Returns `false` — leaving all worker state untouched — when there is nothing to
+    /// animate: no previous grouping to diff against (first rebuild), or the per-layer
+    /// [`diff_transitions`] is empty (camera-only crossing → AC-25, or a within-cluster
+    /// move → AC-16). The caller then performs the ordinary instant rebuild.
+    ///
+    /// Returns `true` after seeding `active_tweens` and handling the buffer by DIRECTION
+    /// (a monotonic snapped-zoom crossing is entirely one or the other):
+    /// - **Break-apart** (membership FALLS — members gain individual slots): upload the
+    ///   new de-clustered buffer FIRST so the members have slots + `slot_map` entries,
+    ///   then seed tweens `old centroid → real position`. The same-frame first tick
+    ///   collapses them back to the old centroid (t = 0); later frames animate outward.
+    /// - **Merge** (membership RISES or holds — members lose individual slots): DEFER the
+    ///   clustered rebuild (keep the current de-clustered buffer + `slot_map` + origin so
+    ///   members keep their slots), seed tweens `real position → new centroid`; the
+    ///   deferred rebuild lands at settle and materialises the reps.
+    ///
+    /// Interruption (plan §D): a tween already live for an id restarts from its CURRENT
+    /// interpolated position (`eased_z0`), and `insert` overwrites — never accumulates.
+    #[cfg(feature = "marker-render")]
+    fn try_seed_transition(
+        &mut self,
+        output: &crate::marker_render::MarkerBuildOutput,
+        new_origin: (f64, f64),
+        new_snapped: u32,
+        new_clustered: bool,
+        now: Instant,
+    ) -> bool {
+        // Both groupings are required to diff. `groupings` is `Some` here (enabled), and
+        // `prev_grouping` is `None` only on the very first rebuild (nothing to animate
+        // from) or right after a structural resync.
+        let Some(new_grouping) = output.groupings.as_ref() else {
+            return false;
+        };
+        let Some(prev_grouping) = self.prev_grouping.as_ref() else {
+            return false;
+        };
+
+        // Cheap topology short-circuit (perf MAJOR). If no cluster's member SET changed
+        // between frames — the common depot case: hundreds of stable clusters, a few
+        // Phase-B movers that stay within their cluster — the diff is provably empty. Skip
+        // the O(G²) `diff_transitions` + the involved-position projection entirely and let
+        // the caller do the ordinary rebuild (this is also the AC-25 camera-only crossing
+        // and the AC-16 within-cluster move). O(clusters), never O(N markers).
+        let topeq_t = self.marker_trace_enabled.then(Instant::now);
+        let topeq = groupings_topologically_equal(prev_grouping, new_grouping);
+        if let Some(t) = topeq_t {
+            self.marker_trace.topeq_ms = dur_ms(t.elapsed());
+        }
+        if topeq {
+            return false;
+        }
+
+        let involved_t = self.marker_trace_enabled.then(Instant::now);
+        let current_pos = involved_positions(self.state.markers(), prev_grouping, new_grouping);
+        if let Some(t) = involved_t {
+            self.marker_trace.involved_ms = dur_ms(t.elapsed());
+        }
+        let diff_t = self.marker_trace_enabled.then(Instant::now);
+        let transitions = diff_transitions(prev_grouping, new_grouping, &current_pos);
+        if let Some(t) = diff_t {
+            self.marker_trace.diff_ms = dur_ms(t.elapsed());
+        }
+        if transitions.is_empty() {
+            // No membership change (camera-only crossing / within-cluster move) → let the
+            // caller do the ordinary instant rebuild. Worker state untouched.
+            return false;
+        }
+
+        // Direction of the crossing. `is_break_apart` is a single GLOBAL binary flag that
+        // decides which buffer the animation runs against:
+        //   - break-apart (rebuild the NEW buffer NOW): members gain individual slots and
+        //     newly-SPLIT reps gain their own slots, so both are addressable to tween.
+        //   - merge (DEFER the rebuild, keep the current buffer): merging members keep their
+        //     slots and MERGING reps keep theirs until the settle rebuild materialises the
+        //     combined rep.
+        // Total clustered membership is the primary signal — FALLING = a member break-apart,
+        // RISING = a member merge. A pure REP split / merge keeps every member clustered, so
+        // membership is FLAT; the group COUNT then decides (more groups → a cluster SPLIT →
+        // break-apart branch; fewer groups → a cluster MERGE → merge branch). A monotonic
+        // snapped-zoom crossing keeps these consistent; a mixed cross-layer frame degrades
+        // gracefully (losing-direction tweens fail the seedable check below and are dropped;
+        // the settle rebuild fixes those layers). No corruption, at worst a missed
+        // sub-animation on the rarer direction.
+        let prev_members = membership_count(prev_grouping);
+        let new_members = membership_count(new_grouping);
+        let is_break_apart = if new_members != prev_members {
+            new_members < prev_members
+        } else {
+            group_count(new_grouping) > group_count(prev_grouping)
+        };
+        // (immutable borrows of `self.prev_grouping` / `output.groupings` end here —
+        // `transitions` and the counts are owned.)
+
+        // SEEDABLE subset (CRITICAL). A tween can only be driven if its target will own an
+        // INDIVIDUAL slot in the buffer displayed during the animation. A MEMBER resolves
+        // through `slot_map`, a REP through `rep_slot_map`. A target with no slot would be a
+        // stale write and, if it emptied the tween set the same frame, a spurious settle +
+        // snap — so it is excluded here (a pure cross-cluster migrant, in a Rep in BOTH
+        // frames, is addressable in NEITHER map → correctly dropped). Addressability by
+        // direction:
+        //   - break-apart: the NEW buffer is uploaded now → address via `output.slots`
+        //     (member `Marker(id)` / rep `Rep(min_id)`).
+        //   - merge: the CURRENT buffer is kept → address via the live `slot_map` /
+        //     `rep_slot_map`.
+        let seedable: Vec<&MarkerTransition> = if is_break_apart {
+            // Both sets are filled from `output.slots` (one insert per slot), so size to
+            // it up front to avoid rehash growth on the O(N) fill.
+            let mut new_marker_ids: HashSet<MarkerId> = HashSet::with_capacity(output.slots.len());
+            let mut new_rep_ids: HashSet<MarkerId> = HashSet::with_capacity(output.slots.len());
+            for owner in &output.slots {
+                match owner {
+                    crate::marker_render::SlotOwner::Marker(id) => {
+                        new_marker_ids.insert(*id);
+                    }
+                    crate::marker_render::SlotOwner::Rep(min_id) => {
+                        new_rep_ids.insert(*min_id);
+                    }
+                }
+            }
+            transitions
+                .iter()
+                .filter(|t| {
+                    if t.is_rep {
+                        new_rep_ids.contains(&t.id)
+                    } else {
+                        new_marker_ids.contains(&t.id)
+                    }
+                })
+                .collect()
+        } else {
+            transitions
+                .iter()
+                .filter(|t| {
+                    if t.is_rep {
+                        self.rep_slot_map.contains_key(&t.id)
+                    } else {
+                        self.slot_map.contains_key(&t.id)
+                    }
+                })
+                .collect()
+        };
+        if seedable.is_empty() {
+            // Nothing individually animatable this frame (e.g. a purely-migration frame:
+            // every changed marker is clustered in both frames). Do NOT commit to a
+            // transition — leave all worker state untouched and return false so the caller
+            // runs the ordinary instant rebuild (rep counts change with NO individual snap
+            // and NO extra settle frame), recording `prev_grouping = new` consistently.
+            return false;
+        }
+
+        let duration = Duration::from_millis(u64::from(self.cluster_anim_config.duration_ms));
+        let easing = self.cluster_anim_config.easing;
+
+        // Interruption support (break-apart only). The break-apart rebuild below REASSIGNS
+        // slots, invalidating the slot-keyed tweens still in flight. Capture their current
+        // on-screen position keyed by the STABLE identity (member id / rep min_id) via the
+        // CURRENT maps BEFORE the rebuild, so a re-seeded target restarts from where it
+        // visually is. Only built when actually interrupting a break-apart (rare — never
+        // per-tick); the merge branch keeps the buffer, so it reads the prior tween by slot
+        // directly below and needs no reverse map.
+        let prior_interp: HashMap<(bool, MarkerId), (f64, f64)> =
+            if is_break_apart && !self.active_tweens.is_empty() {
+                let mut rev: HashMap<u32, (bool, MarkerId)> =
+                    HashMap::with_capacity(self.slot_map.len() + self.rep_slot_map.len());
+                for (&id, &slot) in &self.slot_map {
+                    rev.insert(slot, (false, id));
+                }
+                for (&min_id, &slot) in &self.rep_slot_map {
+                    rev.insert(slot, (true, min_id));
+                }
+                self.active_tweens
+                    .iter()
+                    .filter_map(|(&slot, tw)| rev.get(&slot).map(|&owner| (owner, eased_z0(tw, now))))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+
+        if is_break_apart {
+            // BREAK-APART / cluster SPLIT: rebuild + upload the new buffer FIRST so the
+            // leaving members AND the newly-split reps gain slots (a member's tween `to` is
+            // its real position, a split rep's `to` is its new centroid — this buffer places
+            // both there, so the settle rebuild is a no-op re-affirm). `output` is a shared
+            // `&MarkerBuildOutput`, so the grouping is cloned (can't move out of a borrow).
+            self.commit_full_rebuild(
+                &output.instances,
+                &output.slots,
+                output.groupings.clone(),
+                new_origin,
+                new_snapped,
+                new_clustered,
+            );
+            // The rebuild re-sorted the buffer → every prior slot key is now stale. Drop the
+            // in-flight tweens; re-seeded targets restart from `prior_interp` (their on-
+            // screen position), and any non-re-seeded stale tween would otherwise write a
+            // wrong slot. Fresh (non-interrupted) break-aparts have an empty map here.
+            self.active_tweens.clear();
+        } else {
+            // MERGE / cluster MERGE: DEFER the rebuild — keep the current buffer, its slot
+            // maps, and its origin so merging members keep their slots and merging reps keep
+            // theirs, and the tween writes stay consistent with the already-uploaded
+            // instances. Record the new grouping as `prev` (so the settle rebuild diffs
+            // clustered-vs-clustered → empty → no re-animation) and anchor the crossing so
+            // the deferred settle recognises it as resolved. The settle rebuild (armed by
+            // `advance_animations` when the last tween completes) materialises the reps.
+            self.last_cluster_zoom = Some(new_snapped);
+            // `buffer_is_clustered` is set to the eventual (post-settle) clustered state
+            // AHEAD of the deferred upload — the buffer on the GPU is still the current one
+            // until settle. Safe: the ONLY reader before settle is the re-entrant crossing
+            // gate in `prepare_marker_instances`, and treating the buffer as "will be
+            // clustered" is exactly what that gate wants.
+            self.buffer_is_clustered = new_clustered;
+            self.prev_grouping = output.groupings.clone();
+        }
+
+        // Seed the SEEDABLE tweens (members AND reps). Resolve each target's slot in the
+        // NOW-CURRENT buffer (break-apart: post-commit maps of the new buffer; merge: the
+        // retained maps). `insert` is keyed by slot and overwrites any prior tween at that
+        // slot (cancel-and-retarget, never accumulate). Interruption `from`: break-apart
+        // reads `prior_interp` by identity (slots were reassigned); merge reads the still-
+        // present prior tween at the same (unchanged) slot directly.
+        for transition in &seedable {
+            let slot = if transition.is_rep {
+                self.rep_slot_map.get(&transition.id).copied()
+            } else {
+                self.slot_map.get(&transition.id).copied()
+            };
+            // Seedability was proven above, so the slot resolves; guard defensively.
+            let Some(slot) = slot else { continue };
+            let from_z0 = if is_break_apart {
+                prior_interp
+                    .get(&(transition.is_rep, transition.id))
+                    .copied()
+                    .unwrap_or(transition.from_z0)
+            } else {
+                match self.active_tweens.get(&slot) {
+                    Some(prior) => eased_z0(prior, now),
+                    None => transition.from_z0,
+                }
+            };
+            self.active_tweens.insert(
+                slot,
+                MoveTween {
+                    from_z0,
+                    to_z0: transition.to_z0,
+                    start: now,
+                    duration,
+                    easing,
+                },
+            );
+        }
+        self.transition_active = true;
+        // Sustain the redraw pump; `advance_animations` runs the first tick this frame.
+        self.mark_needs_render();
+        true
+    }
+
+    /// Advance every in-flight cluster tween to `now`, writing their eased positions to
+    /// the GPU in ONE coalesced buffer write (Phase C, T-5). MUST run STRICTLY AFTER
+    /// `prepare_marker_instances` in `render_frame` (perf CRIT): the tween write must be
+    /// the LAST write before `gpu.render`, so if a full rebuild landed the same frame the
+    /// tween masks any snap (0 visible bad frames). Cost is O(active tweens), never
+    /// O(markers) — it iterates only `active_tweens` and drops completed ones via
+    /// `retain` — and issues exactly ONE `queue.write_buffer` per frame regardless of K
+    /// (via `write_marker_slot_positions` over a retained scratch batch; no per-frame
+    /// allocation). This is the fix for the K≈N break-apart write storm (K individual
+    /// 8-byte writes → 1 range write). Progress is absolute (`eased_z0`), robust to
+    /// dropped frames. Skips the GPU write when the surface is gone but still advances
+    /// tween time. Tweens are keyed by their resolved slot, so the tick never re-resolves
+    /// a slot — the seed guarantees the buffer holds that slot for the whole transition.
+    #[cfg(feature = "marker-render")]
+    fn advance_animations(&mut self, now: Instant) {
+        if self.active_tweens.is_empty() {
+            return;
+        }
+        let origin = self.marker_origin_z0;
+        // Collect this tick's eased positions into the reused scratch, dropping completed
+        // tweens. The slot is the map KEY (resolved once at seed time), so there is no
+        // per-tick slot lookup — the buffer is stable for the duration of a transition, so
+        // a stored slot never goes stale mid-flight. ONE coalesced GPU write follows —
+        // never K individual `write_buffer` calls.
+        let scratch = &mut self.anim_write_scratch;
+        scratch.clear();
+        self.active_tweens.retain(|&slot, tween| {
+            let pos = eased_z0(tween, now);
+            let rel_offset_z0 = [(pos.0 - origin.0) as f32, (pos.1 - origin.1) as f32];
+            scratch.push((slot, rel_offset_z0));
+            now.saturating_duration_since(tween.start) < tween.duration
+        });
+        // Skip the GPU write when the surface is absent (mirrors prepare's upload guard)
+        // but still advance/complete tween time above. One coalesced write for the batch.
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.write_marker_slot_positions(&self.anim_write_scratch);
+        }
+
+        if self.active_tweens.is_empty() {
+            // Last tween completed → settle. Leave the canonical static-buffer rebuild
+            // to the NEXT frame's `prepare_marker_instances` (now with
+            // `transition_active == false`), which restores AC-29 order and swaps
+            // members⇄rep. Arm the dirty gate.
+            self.transition_active = false;
+            self.mark_markers_dirty();
+        } else {
+            // Still animating: hold the rebuild-deferral gate.
+            self.transition_active = true;
+        }
+        // Sustain the redraw pump in both cases — the settle frame and the next animation
+        // tick both need it (`needs_render` is single-shot, so re-arm every frame).
+        self.mark_needs_render();
     }
 
     fn time_until_next_frame(&self) -> Option<Duration> {
@@ -2076,7 +3057,25 @@ impl RendererWorker {
         // the only consumer. Rebuild the instance buffer first, but only if a marker
         // change is pending (AC-25) — a camera-only frame does no marker CPU work.
         #[cfg(feature = "marker-render")]
-        self.prepare_marker_instances();
+        {
+            let prepare_t = self.marker_trace_enabled.then(Instant::now);
+            self.prepare_marker_instances_at(render_started);
+            if let Some(t) = prepare_t {
+                self.marker_trace.prepare_ms = dur_ms(t.elapsed());
+            }
+        }
+        // Phase-C tween tick (T-5) — STRICTLY AFTER `prepare_marker_instances` so the
+        // eased slot-writes are the LAST marker writes before `gpu.render` below,
+        // masking any full rebuild that landed this frame. `render_started` is this
+        // frame's `now` (absolute-progress model).
+        #[cfg(feature = "marker-render")]
+        {
+            let anim_t = self.marker_trace_enabled.then(Instant::now);
+            self.advance_animations(render_started);
+            if let Some(t) = anim_t {
+                self.marker_trace.anim_ms = dur_ms(t.elapsed());
+            }
+        }
         let zoom = camera.zoom;
         let center_z0 = osm_renderer::GeoPoint::new(camera.center_lat, camera.center_lon)
             .and_then(|center| {
@@ -2098,6 +3097,8 @@ impl RendererWorker {
                 )
             })
             .unwrap_or((0.0, 0.0));
+        #[cfg(feature = "marker-render")]
+        let gpu_render_t = self.marker_trace_enabled.then(Instant::now);
         if let Some(gpu) = self.gpu.as_mut()
             && let Some(render_stats) = gpu.render(
                 visible_tiles.as_deref(),
@@ -2111,12 +3112,61 @@ impl RendererWorker {
         {
             stats = render_stats;
         }
+        #[cfg(feature = "marker-render")]
+        {
+            let gpu_render_ms = gpu_render_t.map(|t| dur_ms(t.elapsed())).unwrap_or(0.0);
+            self.emit_marker_frame_trace(render_started, gpu_render_ms);
+        }
         self.remember_drawn_tiles(&stats.drawn_visible_tile_ids);
         let render_counts = (stats.visible_tiles, stats.drawn_tiles, stats.missing_tiles);
         self.telemetry
             .record_render(render_started.elapsed(), stats);
         self.write_stats_snapshot(previous_frame, render_started, render_counts);
         self.log_telemetry_if_due();
+    }
+
+    /// Emit the opt-in (`OSM_MARKER_FRAME_TRACE=1`) per-frame marker-path breakdown to
+    /// stderr when a frame overran the ~60 fps budget. One line per slow frame, cheap
+    /// to format because it only runs past the budget gate and only when tracing is on.
+    /// `gpu_render_ms` is measured in `render_frame` (the pipeline lives on `GpuSurface`,
+    /// not the worker) and threaded in; every other substep was accumulated into
+    /// `self.marker_trace` during this frame's prepare/advance.
+    #[cfg(feature = "marker-render")]
+    fn emit_marker_frame_trace(&self, frame_started: Instant, gpu_render_ms: f64) {
+        if !self.marker_trace_enabled {
+            return;
+        }
+        let total_ms = dur_ms(frame_started.elapsed());
+        if total_ms < MARKER_FRAME_TRACE_BUDGET_MS {
+            return;
+        }
+        let t = &self.marker_trace;
+        // stderr, one line: total, marker N, active tweens, whether a full rebuild and
+        // a transition-seed happened this frame, whether a transition is still active,
+        // then the per-substep millisecond breakdown.
+        eprintln!(
+            "OSM_MARKER_FRAME_TRACE total={total_ms:.2}ms N={n} tweens={tweens} \
+             rebuild={rebuild} seed={seed} transition_active={active} snapped={snapped} \
+             clustered={clustered} | prepare={prepare:.2} build={build:.2} \
+             seed_diff={seed_diff:.2}(topeq={topeq:.2} involved={involved:.2} diff={diff:.2}) \
+             slot_map={slotmap:.2} anim={anim:.2} gpu={gpu:.2}",
+            n = self.state.markers().len(),
+            tweens = self.active_tweens.len(),
+            rebuild = t.rebuild_happened,
+            seed = t.seed_happened,
+            active = self.transition_active,
+            snapped = self.state.camera().lower_tile_zoom(),
+            clustered = self.buffer_is_clustered,
+            prepare = t.prepare_ms,
+            build = t.build_ms,
+            seed_diff = t.seed_ms,
+            topeq = t.topeq_ms,
+            involved = t.involved_ms,
+            diff = t.diff_ms,
+            slotmap = t.slotmap_ms,
+            anim = t.anim_ms,
+            gpu = gpu_render_ms,
+        );
     }
 
     /// Publishes the current telemetry into the shared snapshot (last-writer-wins,
@@ -4080,6 +5130,19 @@ impl GpuSurface {
             .upload_instances(&self.device, &self.queue, instances);
     }
 
+    /// Coalesced, position-only write for a batch of marker slots — the Phase-C tween's
+    /// per-tick GPU write (T-5). Mirrors [`upload_marker_instances`] as the thin
+    /// `GpuSurface` seam over [`MarkerPipeline::write_marker_slot_positions`]: it moves
+    /// each `(slot, rel_offset_z0)` in `updates` via a single `queue.write_buffer` over
+    /// the touched slot range, without a full buffer rebuild. The caller guarantees the
+    /// slots were produced by the current rebuild's slot map and the origin `R` is
+    /// unchanged.
+    #[cfg(feature = "marker-render")]
+    fn write_marker_slot_positions(&mut self, updates: &[(u32, [f32; 2])]) {
+        self.markers
+            .write_marker_slot_positions(&self.queue, updates);
+    }
+
     /// Encode the marker pass into the shared frame encoder. Refreshes the per-frame
     /// camera uniform from the SHARED `ViewRotation` (one rotation impl — the vertex
     /// shader reproduces `project_geo_to_screen` from these terms, guarded by the
@@ -4822,6 +5885,39 @@ mod tests {
     }
 
     #[cfg(feature = "marker-render")]
+    fn test_marker_at(id: MarkerId, lat: f64, lon: f64) -> Marker {
+        use osm_core::GeoPoint;
+        use osm_renderer::MarkerOptions;
+        Marker::new(id, GeoPoint::new(lat, lon).unwrap(), MarkerOptions::default()).unwrap()
+    }
+
+    // z0 world-pixel position of a geo point, for asserting instance offsets.
+    #[cfg(feature = "marker-render")]
+    fn z0_of(lat: f64, lon: f64) -> (f64, f64) {
+        use osm_renderer::{GeoPoint, MapProjection};
+        MapProjection::WebMercator
+            .project_to_world_pixels(GeoPoint::new(lat, lon).unwrap(), 0)
+            .unwrap()
+    }
+
+    // Test shim: run the full rebuild and take just the ordered instance list, so
+    // the Phase-B assertions stay unchanged after `build_marker_instances` grew a
+    // `MarkerBuildOutput` return. Default (enabled) config — the instance output is
+    // identical regardless of the animation flag.
+    #[cfg(feature = "marker-render")]
+    fn build_instances(
+        state: &RenderState,
+        origin: (f64, f64),
+    ) -> Vec<crate::marker_render::MarkerInstance> {
+        crate::marker_render::build_marker_instances(
+            state,
+            origin,
+            &ClusterAnimationConfig::default(),
+        )
+        .instances
+    }
+
+    #[cfg(feature = "marker-render")]
     #[test]
     fn upsert_markers_command_arms_dirty_and_bumps_generation() {
         let mut worker = marker_worker();
@@ -4969,6 +6065,632 @@ mod tests {
         assert_eq!(
             worker.marker_rebuild_count, 2,
             "a layer change triggers exactly one rebuild"
+        );
+    }
+
+    // --- T-7: AC-25-safe snapped-zoom cluster-recompute trigger ------------
+    //
+    // Clustering output depends on the snapped integer zoom (T-6 projects to
+    // world-px at `lower_tile_zoom()`), so a snapped crossing while a layer
+    // actually clusters at that zoom must arm exactly one rebuild — and nothing
+    // else may (AC-25). All worker-level with `gpu: None` (the rebuild DECISION is
+    // pure). Each test first establishes a baseline rebuild + consumes its
+    // dirtiness, then measures the zoom/pan crossing in isolation.
+
+    // A visible marker layer with clustering enabled. `cluster_max_zoom` sets the
+    // cluster's own `max_zoom` (the zoom at/above which clustering stops); the
+    // layer's own range stays full (0..=30) and visible so the gate is driven by
+    // the cluster `max_zoom` unless a test mutates the returned layer.
+    #[cfg(feature = "marker-render")]
+    fn clustering_layer(cluster_max_zoom: u32) -> MarkerLayer {
+        let mut layer = MarkerLayer::new(LayerId::new("pins").unwrap(), 0);
+        layer.cluster = Some(osm_renderer::ClusterOptions {
+            max_zoom: cluster_max_zoom,
+            ..osm_renderer::ClusterOptions::default()
+        });
+        layer
+    }
+
+    // A marker of the given `kind` so a `MarkerFilter::ByKind` layer claims it (used by the
+    // mixed-direction two-layer test, where each layer owns a distinct marker kind).
+    #[cfg(feature = "marker-render")]
+    fn test_marker_kind(id: MarkerId, lat: f64, lon: f64, kind: &str) -> Marker {
+        use osm_core::GeoPoint;
+        use osm_renderer::MarkerOptions;
+        Marker::new(
+            id,
+            GeoPoint::new(lat, lon).unwrap(),
+            MarkerOptions {
+                kind: kind.to_owned(),
+                ..MarkerOptions::default()
+            },
+        )
+        .unwrap()
+    }
+
+    // A clustering layer with its own id / z_index / `ByKind` filter / cluster `max_zoom`, so
+    // two of them each own a disjoint marker set (first-match-wins by kind) in one build.
+    #[cfg(feature = "marker-render")]
+    fn kind_clustering_layer(id: &str, z_index: i32, kind: &str, cluster_max_zoom: u32) -> MarkerLayer {
+        let mut layer = MarkerLayer::new(LayerId::new(id).unwrap(), z_index);
+        layer.filter =
+            osm_renderer::MarkerFilter::ByKind(std::collections::BTreeSet::from([kind.to_owned()]));
+        layer.cluster = Some(osm_renderer::ClusterOptions {
+            max_zoom: cluster_max_zoom,
+            ..osm_renderer::ClusterOptions::default()
+        });
+        layer
+    }
+
+    // Set the camera at `zoom` keeping lat/lon fixed at (0,0) so a zoom change
+    // never moves the z0 origin (no floating-origin rebase interference — its
+    // budget is 2^21 px and unreachable at these zooms anyway).
+    #[cfg(feature = "marker-render")]
+    fn set_zoom(worker: &mut RendererWorker, zoom: f64) {
+        worker
+            .state
+            .set_camera(MapCamera::new(0.0, 0.0, zoom).unwrap())
+            .unwrap();
+    }
+
+    // Build a worker with a clustering layer + two markers, camera at zoom 4, and
+    // one baseline rebuild already consumed (so `last_cluster_zoom == Some(4)` and
+    // the gate is clean). Returns the worker ready to measure a crossing.
+    #[cfg(feature = "marker-render")]
+    fn clustered_baseline_worker(layer: MarkerLayer) -> RendererWorker {
+        let mut worker = marker_worker();
+        worker.apply_set_marker_layer(layer);
+        worker.apply_upsert_markers(vec![test_marker(1), test_marker(2)]);
+        set_zoom(&mut worker, 4.0);
+        worker.prepare_marker_instances();
+        assert_eq!(worker.marker_rebuild_count, 1, "baseline rebuild");
+        worker
+    }
+
+    // --- Phase C foundation: slot map + retained grouping (T-1 / T-2) -------
+
+    // PC-4: the tweenable slot map is built from `SlotOwner::Marker(..)` entries
+    // only, so clustered members (which live in a Rep slot) are excluded by
+    // construction — a member's id never resolves to the rep's slot.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn slot_map_excludes_reps() {
+        let mut worker = marker_worker();
+        worker.apply_set_marker_layer(clustering_layer(16));
+        // 10 co-located markers → one cluster rep; one far marker → a singleton.
+        let mut markers: Vec<Marker> =
+            (1..=10).map(|id| test_marker_at(id, 53.9, 27.56)).collect();
+        markers.push(test_marker_at(99, 0.0, 0.0));
+        worker.apply_upsert_markers(markers);
+        set_zoom(&mut worker, 4.0);
+        worker.prepare_marker_instances();
+
+        assert!(
+            worker.slot_map.contains_key(&99),
+            "the far singleton is a real, tween-addressable marker slot"
+        );
+        for member in 1..=10u64 {
+            assert!(
+                !worker.slot_map.contains_key(&member),
+                "clustered member {member} lives in a Rep slot — never a slot-map key"
+            );
+        }
+        assert_eq!(
+            worker.slot_map.len(),
+            1,
+            "only the singleton is tween-addressable; the rep is excluded"
+        );
+    }
+
+    // PC-4: the slot map is re-derived from the new id-order on every full rebuild,
+    // so a re-sort (a latitude-rank change) never leaves a stale slot index.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn slot_map_rederived_after_rebuild() {
+        let mut worker = marker_worker();
+        worker.apply_upsert_markers(vec![
+            test_marker_at(1, 10.0, 10.0),
+            test_marker_at(2, 60.0, 10.0),
+            test_marker_at(3, 35.0, 10.0),
+        ]);
+        worker.prepare_marker_instances();
+        // AC-29 order is ascending Web-Mercator y = descending latitude: 2(60)→slot0,
+        // 3(35)→slot1, 1(10)→slot2.
+        assert_eq!(worker.slot_map.get(&2), Some(&0));
+        assert_eq!(worker.slot_map.get(&3), Some(&1));
+        assert_eq!(worker.slot_map.get(&1), Some(&2));
+
+        // Move marker 1 to the highest latitude → it re-sorts to slot 0.
+        worker.apply_set_marker_position(1, 80.0, 10.0);
+        worker.prepare_marker_instances();
+        assert_eq!(
+            worker.slot_map.get(&1),
+            Some(&0),
+            "slot map re-derived from the new id-order after the rebuild"
+        );
+        assert_eq!(worker.slot_map.len(), 3);
+    }
+
+    // PC-3 foundation: with animations enabled (default), a clustered rebuild retains
+    // the per-layer multi-member grouping snapshot on the worker (the diff input).
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn prev_grouping_retained_after_clustered_rebuild() {
+        let mut worker = marker_worker();
+        worker.apply_set_marker_layer(clustering_layer(16));
+        worker.apply_upsert_markers(
+            (1..=5).map(|id| test_marker_at(id, 53.9, 27.56)).collect(),
+        );
+        set_zoom(&mut worker, 4.0);
+        worker.prepare_marker_instances();
+
+        let grouping = worker
+            .prev_grouping
+            .as_ref()
+            .expect("enabled config retains the grouping snapshot");
+        assert_eq!(grouping.len(), 1, "one clustered layer with a multi-member group");
+        assert_eq!(grouping[0].groups[0].member_ids.len(), 5);
+    }
+
+    // (a) Pan at a fixed snapped zoom → snapped unchanged → 0 further rebuilds,
+    // even with clustering active.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn cluster_pan_only_causes_zero_rebuilds() {
+        let mut worker = clustered_baseline_worker(clustering_layer(16));
+
+        // Pan (change lon) but keep zoom 4.0 → snapped stays 4.
+        worker
+            .state
+            .set_camera(MapCamera::new(0.0, 5.0, 4.0).unwrap())
+            .unwrap();
+        worker.prepare_marker_instances();
+
+        assert_eq!(
+            worker.marker_rebuild_count, 1,
+            "a pan at fixed snapped zoom must not re-cluster"
+        );
+    }
+
+    // (b) Sub-integer zoom that stays within one integer (4.2, 4.8 → snapped 4) →
+    // 0 further rebuilds.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn cluster_sub_integer_zoom_causes_zero_rebuilds() {
+        let mut worker = clustered_baseline_worker(clustering_layer(16));
+
+        for zoom in [4.2, 4.8, 4.999] {
+            set_zoom(&mut worker, zoom);
+            worker.prepare_marker_instances();
+        }
+
+        assert_eq!(
+            worker.marker_rebuild_count, 1,
+            "sub-integer zoom within one integer must not re-cluster"
+        );
+    }
+
+    // (c) Zoom across an integer with NO clustering layer present → 0 rebuilds.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn cluster_zoom_crossing_without_clustering_layer_causes_zero_rebuilds() {
+        // Plain layer, `cluster: None`.
+        let mut worker =
+            clustered_baseline_worker(MarkerLayer::new(LayerId::new("pins").unwrap(), 0));
+
+        set_zoom(&mut worker, 5.0);
+        worker.prepare_marker_instances();
+
+        assert_eq!(
+            worker.marker_rebuild_count, 1,
+            "a crossing with no clustering layer must not re-cluster"
+        );
+    }
+
+    // (d) Zoom across an integer while the ONLY clustering layer's cluster
+    // `max_zoom` is below both zooms (snapped > opts.max_zoom at both) → 0.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn cluster_zoom_crossing_above_cluster_max_zoom_causes_zero_rebuilds() {
+        // cluster max_zoom = 3; crossing 4 → 5 is above it at both ends.
+        let mut worker = clustered_baseline_worker(clustering_layer(3));
+
+        set_zoom(&mut worker, 5.0);
+        worker.prepare_marker_instances();
+
+        assert_eq!(
+            worker.marker_rebuild_count, 1,
+            "a crossing above the cluster max_zoom must not re-cluster"
+        );
+    }
+
+    // (e) Zoom across an integer while the only clustering layer is hidden
+    // (`visible=false`), OR snapped is outside the layer's own zoom range → 0.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn cluster_zoom_crossing_hidden_or_out_of_range_layer_causes_zero_rebuilds() {
+        // Hidden layer.
+        let mut hidden = clustering_layer(16);
+        hidden.common.visible = false;
+        let mut worker = clustered_baseline_worker(hidden);
+        set_zoom(&mut worker, 5.0);
+        worker.prepare_marker_instances();
+        assert_eq!(
+            worker.marker_rebuild_count, 1,
+            "a crossing under a hidden clustering layer must not re-cluster"
+        );
+
+        // Layer whose own zoom range (10..=30) excludes the crossed zooms 4 and 5.
+        let mut out_of_range = clustering_layer(16);
+        out_of_range.min_zoom = 10;
+        let mut worker = clustered_baseline_worker(out_of_range);
+        set_zoom(&mut worker, 5.0);
+        worker.prepare_marker_instances();
+        assert_eq!(
+            worker.marker_rebuild_count, 1,
+            "a crossing outside the layer's own zoom range must not re-cluster"
+        );
+    }
+
+    // (f) Zoom across an integer with clustering active → exactly 1 rebuild.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn cluster_zoom_crossing_with_clustering_active_causes_one_rebuild() {
+        let mut worker = clustered_baseline_worker(clustering_layer(16));
+
+        // Cross 4 → 5: clustering is active at snapped 5, and it differs from the
+        // recorded `last_cluster_zoom` (4) → exactly one recompute.
+        set_zoom(&mut worker, 5.0);
+        worker.prepare_marker_instances();
+        assert_eq!(
+            worker.marker_rebuild_count, 2,
+            "a snapped crossing with clustering active re-clusters exactly once"
+        );
+
+        // A steady frame at the same snapped zoom does not re-cluster again.
+        worker.prepare_marker_instances();
+        assert_eq!(
+            worker.marker_rebuild_count, 2,
+            "the recorded cluster zoom prevents a double rebuild"
+        );
+    }
+
+    // (g) Fast multi-level zoom coalesced into one camera step (4 → 10 in one set)
+    // with clustering active → exactly 1 rebuild (the compare sees the already
+    // coalesced camera).
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn cluster_fast_multi_level_zoom_coalesces_to_one_rebuild() {
+        let mut worker = clustered_baseline_worker(clustering_layer(16));
+
+        // Jump multiple integer levels in ONE camera update, then a single frame.
+        set_zoom(&mut worker, 10.0);
+        worker.prepare_marker_instances();
+
+        assert_eq!(
+            worker.marker_rebuild_count, 2,
+            "a fast multi-level zoom coalesces to exactly one recompute"
+        );
+    }
+
+    // (h) Zoom OUT of the clustering band: a clustered buffer built inside the band
+    // must be rebuilt (de-clustered) when the snapped zoom crosses ABOVE the
+    // cluster's `max_zoom`, even though clustering is inactive at the new zoom —
+    // otherwise stale cluster reps persist above the band (AC-14 regression). The
+    // `buffer_is_clustered` flag arms this crossing; exactly one de-cluster rebuild,
+    // then zero further at the new steady zoom.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn cluster_zoom_out_of_band_causes_one_decluster_rebuild() {
+        // Baseline: clustered buffer at snapped 4, cluster max_zoom 16.
+        let mut worker = clustered_baseline_worker(clustering_layer(16));
+        assert!(
+            worker.buffer_is_clustered,
+            "baseline buffer built inside the band is clustered"
+        );
+
+        // Cross to snapped 17 — above the cluster's max_zoom 16, so clustering is
+        // INACTIVE at the new zoom. The stale clustered buffer must still be rebuilt.
+        set_zoom(&mut worker, 17.0);
+        worker.prepare_marker_instances();
+        assert_eq!(
+            worker.marker_rebuild_count, 2,
+            "zooming out of the clustering band de-clusters exactly once"
+        );
+        assert!(
+            !worker.buffer_is_clustered,
+            "the rebuilt buffer above the band is not clustered"
+        );
+
+        // A following steady frame at the new zoom → no further rebuild.
+        worker.prepare_marker_instances();
+        assert_eq!(
+            worker.marker_rebuild_count, 2,
+            "a steady frame above the band must not rebuild again"
+        );
+    }
+
+    // --- Phase B: dynamic marker positions (Conservative) ------------------
+    //
+    // AC-8/9/10/11/12/14a/16. Conservative reuses the AC-25 gate: a position
+    // update bumps the store generation exactly like `upsert`, so N updates in
+    // one frame coalesce to one rebuild; the output is a full rebuild via
+    // `build_marker_instances`, so it is byte-identical to a fresh build.
+
+    // AC-11: N position updates in ONE frame → exactly one rebuild (coalesced by
+    // the existing `take_markers_dirty` edge gate), single + batch forms.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn n_position_updates_in_one_frame_cause_one_rebuild() {
+        let mut worker = marker_worker();
+        worker.apply_upsert_markers(vec![test_marker(1)]);
+        worker.prepare_marker_instances();
+        assert_eq!(worker.marker_rebuild_count, 1, "baseline rebuild");
+
+        // Five single-marker moves with NO frame between them.
+        for i in 0..5 {
+            worker.apply_set_marker_position(1, 53.9 + f64::from(i) * 0.001, 27.56);
+        }
+        worker.prepare_marker_instances();
+        assert_eq!(
+            worker.marker_rebuild_count, 2,
+            "N same-frame single moves coalesce to exactly one rebuild"
+        );
+
+        // A batch of moves (incl. a duplicate id) is one store bump → one rebuild.
+        worker.apply_set_marker_positions(vec![(1, 54.0, 27.5), (1, 54.1, 27.4)]);
+        worker.prepare_marker_instances();
+        assert_eq!(
+            worker.marker_rebuild_count, 3,
+            "a batch move is a single coalesced rebuild"
+        );
+    }
+
+    // AC-11: a position update does not desync the generation gate — after the
+    // move's rebuild is consumed, an unrelated frame reports clean (zero rebuild).
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn position_update_does_not_desync_generation_gate() {
+        let mut worker = marker_worker();
+        worker.apply_upsert_markers(vec![test_marker(1)]);
+        assert!(worker.take_markers_dirty()); // consume the upsert
+
+        worker.apply_set_marker_position(1, 40.0, 10.0);
+        // Exactly one dirty edge, then clean — the gate is not left desynced.
+        assert!(worker.take_markers_dirty());
+        assert!(
+            !worker.take_markers_dirty(),
+            "a consumed position update must not report dirty again"
+        );
+    }
+
+    // AC-15 at the command layer: an unknown id is a silent no-op — no store bump,
+    // no armed rebuild.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn set_position_unknown_id_arms_no_rebuild() {
+        let mut worker = marker_worker();
+        worker.apply_upsert_markers(vec![test_marker(1)]);
+        assert!(worker.take_markers_dirty()); // consume the upsert
+        let gen_before = worker.state.markers().generation();
+
+        worker.apply_set_marker_position(99, 40.0, 10.0);
+
+        assert_eq!(
+            worker.state.markers().generation(),
+            gen_before,
+            "an unknown id must not bump the store generation"
+        );
+        assert!(
+            !worker.take_markers_dirty(),
+            "an unknown-id position update arms no rebuild"
+        );
+    }
+
+    // AC-9: a non-clustered marker renders at the new projected position next
+    // frame, byte-identical to a full rebuild from a fresh store (same
+    // `rel_offset_z0` while the origin `R` is unchanged).
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn moved_non_clustered_marker_is_byte_identical_to_full_rebuild() {
+        let origin = z0_of(53.9, 27.56);
+
+        // Live worker: upsert at the old position, then move.
+        let mut worker = marker_worker();
+        worker.apply_upsert_markers(vec![test_marker_at(1, 53.9, 27.56)]);
+        worker.apply_set_marker_position(1, 54.0, 28.0);
+        let moved = build_instances(&worker.state, origin);
+
+        // Reference: a fresh store built directly with the marker at the new pos.
+        let mut reference_worker = marker_worker();
+        reference_worker.apply_upsert_markers(vec![test_marker_at(1, 54.0, 28.0)]);
+        let reference =
+            build_instances(&reference_worker.state, origin);
+
+        assert_eq!(
+            moved, reference,
+            "a moved marker must be byte-identical to a full rebuild at the new pos"
+        );
+    }
+
+    // AC-10: a clustered marker moved across the radius de-clusters, and the
+    // source cluster's count-driven size updates. 10 tightly-grouped markers form
+    // one rep (count 10 → 44 px bucket); moving one far leaves a rep of 9 (32 px
+    // bucket) plus a singleton (16 px point) — 1 instance becomes 2.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn moved_clustered_marker_declusters_and_updates_count() {
+        let origin = z0_of(53.9, 27.56);
+        let mut worker = marker_worker();
+        worker.apply_set_marker_layer(clustering_layer(16));
+        worker.apply_upsert_markers((1..=10).map(|id| test_marker_at(id, 53.9, 27.56)).collect());
+        set_zoom(&mut worker, 4.0);
+
+        let before = build_instances(&worker.state, origin);
+        assert_eq!(before.len(), 1, "10 grouped markers form one cluster rep");
+        assert_eq!(
+            before[0].size_px, 44.0,
+            "count 10 selects the medium (>=10) size bucket"
+        );
+
+        // Move marker 1 far away (crosses the radius) → de-clusters.
+        worker.apply_set_marker_position(1, 0.0, 0.0);
+        let after = build_instances(&worker.state, origin);
+        assert_eq!(
+            after.len(),
+            2,
+            "the departed marker de-clusters: cluster rep (9) + one singleton"
+        );
+        assert!(
+            after.iter().any(|i| i.size_px == 32.0),
+            "the source cluster's count drops to 9 → small (<10) size bucket"
+        );
+        assert!(
+            after.iter().any(|i| i.size_px == 16.0),
+            "the departed marker renders as a normal 16 px point"
+        );
+    }
+
+    // AC-16: a member moved WITHIN the cluster (no radius crossing) drags the
+    // representative's centroid — the rep is the mean of member positions, so the
+    // rep offset shifts by (member delta) / count. Two members at zoom 4 stay
+    // grouped (60 px radius spans several degrees at z4); move one member and
+    // assert the rep offset shifts by exactly half the member's z0 delta.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn within_cluster_move_drifts_representative_centroid() {
+        let origin = z0_of(53.9, 27.5);
+        let mut worker = marker_worker();
+        worker.apply_set_marker_layer(clustering_layer(16));
+        worker.apply_upsert_markers(vec![
+            test_marker_at(1, 53.9, 27.0),
+            test_marker_at(2, 53.9, 28.0),
+        ]);
+        set_zoom(&mut worker, 4.0);
+
+        let before = build_instances(&worker.state, origin);
+        assert_eq!(before.len(), 1, "two nearby markers form one cluster rep");
+        let rep_before = before[0].rel_offset_z0;
+
+        // Move member 2 by +0.5° lon; 28.5° is still within the radius of member 1
+        // (27.0°) at zoom 4, so no radius crossing — the cluster stays formed.
+        worker.apply_set_marker_position(2, 53.9, 28.5);
+        let after = build_instances(&worker.state, origin);
+        assert_eq!(after.len(), 1, "the member stayed within the cluster");
+        let rep_after = after[0].rel_offset_z0;
+
+        // Expected: centroid shifts by (member2_new_z0 − member2_old_z0) / 2.
+        let (old_x, old_y) = z0_of(53.9, 28.0);
+        let (new_x, new_y) = z0_of(53.9, 28.5);
+        let expect_dx = ((new_x - old_x) / 2.0) as f32;
+        let expect_dy = ((new_y - old_y) / 2.0) as f32;
+        let got_dx = rep_after[0] - rep_before[0];
+        let got_dy = rep_after[1] - rep_before[1];
+        assert!(
+            (got_dx - expect_dx).abs() < 1e-4 && (got_dy - expect_dy).abs() < 1e-4,
+            "rep centroid must shift by delta/count: got ({got_dx}, {got_dy}), \
+             expected ({expect_dx}, {expect_dy})"
+        );
+    }
+
+    // AC-14a: the Conservative full rebuild re-sorts (AC-29), so after a move the
+    // instance order still honors the stacking key. For a single non-clustered
+    // layer the key reduces to descending latitude = ascending Web-Mercator y, so
+    // the emitted instances' `rel_offset_z0[1]` must be non-decreasing — before
+    // AND after a move that changes a marker's latitude rank.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn stacking_order_holds_after_move() {
+        let origin = z0_of(40.0, 10.0);
+        let mut worker = marker_worker();
+        worker.apply_upsert_markers(vec![
+            test_marker_at(1, 10.0, 10.0),
+            test_marker_at(2, 60.0, 10.0),
+            test_marker_at(3, 35.0, 10.0),
+        ]);
+
+        let ys_sorted = |instances: &[crate::marker_render::MarkerInstance]| {
+            instances
+                .windows(2)
+                .all(|w| w[0].rel_offset_z0[1] <= w[1].rel_offset_z0[1])
+        };
+
+        let before = build_instances(&worker.state, origin);
+        assert_eq!(before.len(), 3);
+        assert!(
+            ys_sorted(&before),
+            "AC-29 order: instances ascending in Web-Mercator y (descending latitude)"
+        );
+
+        // Move marker 1 to the highest latitude — its stacking rank changes; the
+        // re-sort must keep the output ordered.
+        worker.apply_set_marker_position(1, 80.0, 10.0);
+        let after = build_instances(&worker.state, origin);
+        assert_eq!(after.len(), 3);
+        assert!(
+            ys_sorted(&after),
+            "the full rebuild re-sorts, so AC-29 order still holds after the move"
+        );
+    }
+
+    // AC-12: a marker jumping far from the origin `R` (past the rebase budget)
+    // while the camera is stationary arms the origin-rebase / full-rebuild path at
+    // the O(1) call site (here observed via `force_marker_resync` clearing the
+    // recorded cluster zoom). A small move leaves the origin state untouched.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn far_marker_move_arms_origin_rebase_at_call_site() {
+        let mut worker = marker_worker();
+        worker.apply_upsert_markers(vec![test_marker_at(1, 0.0, 0.0)]);
+        // High zoom: the rebase budget is in current-zoom SCREEN px (2^21), and the
+        // z0 world is only 256 px wide, so a geographic jump only trips the budget at
+        // a high zoom where `dz0 · 2^zoom` can exceed 2^21.
+        set_zoom(&mut worker, 20.0);
+        worker.prepare_marker_instances();
+        // A rebuild records the snapped cluster zoom; `R` is the camera center (0,0).
+        assert_eq!(worker.last_cluster_zoom, Some(20));
+
+        // A tiny move near `R` must NOT trip the rebase (origin state preserved).
+        worker.apply_set_marker_position(1, 0.001, 0.001);
+        assert_eq!(
+            worker.last_cluster_zoom,
+            Some(20),
+            "a small move must not arm a rebase"
+        );
+
+        // A several-degree jump at zoom 20 is millions of screen px from `R`
+        // (> 2^21), so the O(1) call-site check must arm `force_marker_resync`,
+        // which resets the recorded cluster zoom to `None`.
+        worker.apply_set_marker_position(1, 0.0, 5.0);
+        assert_eq!(
+            worker.last_cluster_zoom, None,
+            "a far jump arms the origin rebase / full rebuild at the call site"
+        );
+    }
+
+    // AC-12 + AC-15: a batch carrying a DUPLICATE id must run the call-site rebase
+    // check against the marker's FINAL persisted position, not a stale earlier
+    // entry. Here the first (overwritten) entry is a far jump that WOULD trip the
+    // rebase, but the winning last entry lands back at `R`; the check must see the
+    // final position and arm NO rebase (guards against the pre-fix double-lookup
+    // that evaluated the stale coordinate).
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn batch_duplicate_id_rebase_check_uses_final_position() {
+        let mut worker = marker_worker();
+        worker.apply_upsert_markers(vec![test_marker_at(1, 0.0, 0.0)]);
+        set_zoom(&mut worker, 20.0);
+        worker.prepare_marker_instances();
+        assert_eq!(worker.last_cluster_zoom, Some(20));
+
+        // Duplicate id: the stale first entry (0, 5.0) is a far jump that would
+        // trip the rebase; the winning last entry (0, 0) is back at `R`. The
+        // check must use the FINAL persisted (0, 0) → no rebase armed.
+        worker.apply_set_marker_positions(vec![(1, 0.0, 5.0), (1, 0.0, 0.0)]);
+        assert_eq!(
+            worker.last_cluster_zoom,
+            Some(20),
+            "the rebase check must evaluate the final persisted position, not the stale duplicate"
         );
     }
 
@@ -5321,6 +7043,1241 @@ mod tests {
         // One-shot: the next steady frame does not rebuild again.
         worker.prepare_marker_instances();
         assert_eq!(worker.marker_rebuild_count, 2);
+    }
+
+    // --- Phase C: tween runtime + advance + gate + cancel (T-5) -------------
+
+    // Seed a tween whose id owns a slot in the given worker (so `advance_animations`
+    // can address it). The worker's `gpu` is None (headless), matching every other
+    // worker-level marker test — the write is a no-op there and the assertions target
+    // state transitions + `eased_z0`, not GPU bytes.
+    #[cfg(feature = "marker-render")]
+    fn seed_slotted_tween(worker: &mut RendererWorker, id: MarkerId, tween: MoveTween) {
+        worker.apply_upsert_markers(vec![test_marker_at(id, 53.9, 27.56)]);
+        worker.prepare_marker_instances();
+        assert!(
+            worker.slot_map.contains_key(&id),
+            "the seeded marker must be a tween-addressable slot"
+        );
+        // Tweens are keyed by buffer slot (not id); resolve the marker's slot to insert.
+        let slot = worker.slot_map[&id];
+        worker.active_tweens.insert(slot, tween);
+    }
+
+    // Resolve a marker id to its active MEMBER tween via the slot map (tweens are now
+    // slot-keyed). Panics if the id has no slot or no active tween.
+    #[cfg(feature = "marker-render")]
+    fn member_tween(worker: &RendererWorker, id: MarkerId) -> MoveTween {
+        let slot = worker.slot_map[&id];
+        worker.active_tweens[&slot]
+    }
+
+    // Resolve a rep's min-id to its active REP tween via the rep slot map.
+    #[cfg(feature = "marker-render")]
+    fn rep_tween(worker: &RendererWorker, min_id: MarkerId) -> MoveTween {
+        let slot = worker.rep_slot_map[&min_id];
+        worker.active_tweens[&slot]
+    }
+
+    // The member ids that currently own an active tween (reverse the member slot map),
+    // sorted — the id-space view the pre-slot-keying tests asserted on `active_tweens`.
+    #[cfg(feature = "marker-render")]
+    fn active_member_ids(worker: &RendererWorker) -> Vec<MarkerId> {
+        let mut ids: Vec<MarkerId> = worker
+            .slot_map
+            .iter()
+            .filter(|(_, slot)| worker.active_tweens.contains_key(slot))
+            .map(|(&id, _)| id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    // Active MEMBER tweens keyed by marker id (reverse of the slot key) — used by the
+    // interruption test to snapshot pre-interruption tweens.
+    #[cfg(feature = "marker-render")]
+    fn active_member_tweens(worker: &RendererWorker) -> HashMap<MarkerId, MoveTween> {
+        worker
+            .slot_map
+            .iter()
+            .filter_map(|(&id, slot)| worker.active_tweens.get(slot).map(|&tw| (id, tw)))
+            .collect()
+    }
+
+    // PC-6: the shared eased-position primitive is exact at the endpoints and applies
+    // the easing curve at the temporal midpoint (absolute elapsed/duration progress).
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn eased_z0_endpoints_and_midpoint() {
+        let start = Instant::now();
+        let d = Duration::from_millis(100);
+        let tween = MoveTween {
+            from_z0: (10.0, -4.0),
+            to_z0: (30.0, 6.0),
+            start,
+            duration: d,
+            easing: Easing::EaseOut,
+        };
+
+        // t = 0 → exactly `from`.
+        assert_eq!(eased_z0(&tween, start), (10.0, -4.0));
+        // t ≥ 1 → exactly `to` (clamped).
+        assert_eq!(eased_z0(&tween, start + d), (30.0, 6.0));
+        assert_eq!(eased_z0(&tween, start + d * 2), (30.0, 6.0));
+
+        // Temporal midpoint t = 0.5 → EaseOut maps to 0.75 progress:
+        // x = 10 + 0.75·20 = 25, y = -4 + 0.75·10 = 3.5. Proves the curve is applied
+        // (a linear interp would give the 20 / 1 midpoint).
+        let mid = eased_z0(&tween, start + d / 2);
+        assert!(
+            (mid.0 - 25.0).abs() < 1e-6 && (mid.1 - 3.5).abs() < 1e-6,
+            "expected eased midpoint (25, 3.5), got {mid:?}"
+        );
+    }
+
+    // PC-6: a seeded tween reads active (transition_active set) while in flight, then
+    // is dropped and clears the gate once its absolute progress reaches completion.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn tween_active_then_completes_and_clears() {
+        let mut worker = marker_worker();
+        let start = Instant::now();
+        let d = Duration::from_millis(100);
+        seed_slotted_tween(
+            &mut worker,
+            1,
+            MoveTween {
+                from_z0: (0.0, 0.0),
+                to_z0: (100.0, 50.0),
+                start,
+                duration: d,
+                easing: Easing::Linear,
+            },
+        );
+
+        // Advance at t = 0 → still active, transition gate set.
+        worker.advance_animations(start);
+        assert_eq!(worker.active_tweens.len(), 1);
+        assert!(worker.transition_active);
+
+        // Advance well past the duration → dropped, gate cleared.
+        worker.advance_animations(start + Duration::from_millis(150));
+        assert!(worker.active_tweens.is_empty());
+        assert!(!worker.transition_active);
+    }
+
+    // PC-6: with no surface the write is skipped (no panic) but the tween still
+    // advances by absolute time and completes.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn advance_skips_gpu_write_when_surface_absent() {
+        let mut worker = marker_worker();
+        assert!(worker.gpu.is_none(), "worker-level tests are headless");
+        let start = Instant::now();
+        let d = Duration::from_millis(100);
+        seed_slotted_tween(
+            &mut worker,
+            1,
+            MoveTween {
+                from_z0: (0.0, 0.0),
+                to_z0: (10.0, 10.0),
+                start,
+                duration: d,
+                easing: Easing::EaseOut,
+            },
+        );
+
+        // No panic despite `gpu == None`; the tween is still live mid-flight.
+        worker.advance_animations(start + d / 2);
+        assert_eq!(worker.active_tweens.len(), 1);
+        assert!(worker.transition_active);
+
+        // And still completes on time.
+        worker.advance_animations(start + d + Duration::from_millis(1));
+        assert!(worker.active_tweens.is_empty());
+        assert!(!worker.transition_active);
+    }
+
+    // PC-6: when the last tween completes, the settle arms `markers_dirty` so the NEXT
+    // `prepare_marker_instances` rebuilds the canonical static buffer.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn completed_tweens_trigger_settle_dirty() {
+        let mut worker = marker_worker();
+        let start = Instant::now();
+        let d = Duration::from_millis(100);
+        seed_slotted_tween(
+            &mut worker,
+            1,
+            MoveTween {
+                from_z0: (0.0, 0.0),
+                to_z0: (5.0, 5.0),
+                start,
+                duration: d,
+                easing: Easing::Linear,
+            },
+        );
+        // The baseline rebuild consumed the gate.
+        assert!(!worker.markers_dirty);
+        let baseline = worker.marker_rebuild_count;
+
+        // Complete the tween → settle arms the gate but does NOT rebuild inline.
+        worker.advance_animations(start + d * 2);
+        assert!(worker.active_tweens.is_empty());
+        assert!(!worker.transition_active);
+        assert!(
+            worker.markers_dirty,
+            "settle must arm the dirty gate for the next frame's canonical rebuild"
+        );
+        assert_eq!(worker.marker_rebuild_count, baseline, "no inline rebuild inside advance");
+
+        // The next frame (transition_active == false) performs the settle rebuild.
+        worker.prepare_marker_instances();
+        assert_eq!(worker.marker_rebuild_count, baseline + 1);
+        assert!(!worker.markers_dirty);
+    }
+
+    // PC-6 / arch C-2: while a transition is active, `prepare_marker_instances` DEFERS
+    // the whole-buffer rebuild — it leaves an unrelated `markers_dirty` SET (never
+    // consumed), so the deferred update lands on the settle rebuild instead of being
+    // dropped.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn transition_active_defers_rebuild_not_clears() {
+        let mut worker = marker_worker();
+        worker.apply_upsert_markers(vec![test_marker_at(1, 53.9, 27.56)]);
+        worker.prepare_marker_instances();
+        let baseline = worker.marker_rebuild_count;
+
+        // In-flight transition + an unrelated update that armed the dirty gate.
+        worker.transition_active = true;
+        worker.mark_markers_dirty();
+        assert!(worker.markers_dirty);
+
+        worker.prepare_marker_instances();
+        assert_eq!(
+            worker.marker_rebuild_count, baseline,
+            "an active transition must defer (not run) the whole-buffer rebuild"
+        );
+        assert!(
+            worker.markers_dirty,
+            "the deferred dirty state is left SET, never consumed mid-transition"
+        );
+
+        // Once the transition ends the deferred update drives exactly one rebuild.
+        worker.transition_active = false;
+        worker.prepare_marker_instances();
+        assert_eq!(
+            worker.marker_rebuild_count,
+            baseline + 1,
+            "the settle rebuild applies the deferred update"
+        );
+        assert!(!worker.markers_dirty);
+    }
+
+    // PC-6: a structural resync (surface recreate, or a far rebase via
+    // `arm_marker_rebase_if_far`) cancels any in-flight animation cleanly.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn resync_cancels_active_tweens() {
+        let mut worker = marker_worker();
+        let start = Instant::now();
+        seed_slotted_tween(
+            &mut worker,
+            1,
+            MoveTween {
+                from_z0: (0.0, 0.0),
+                to_z0: (9.0, 9.0),
+                start,
+                duration: Duration::from_millis(100),
+                easing: Easing::Linear,
+            },
+        );
+        worker.transition_active = true;
+
+        worker.force_marker_resync();
+
+        assert!(worker.active_tweens.is_empty(), "resync clears in-flight tweens");
+        assert!(!worker.transition_active, "resync settles the transition gate");
+    }
+
+    // Fix 1 (MAJOR): a structural marker-SET mutation mid-animation must cancel the in-flight
+    // transition. `ClearMarkers` removes every marker, but the AC-25 zoom gate early-returns
+    // when the snapped zoom did not change — so without an explicit cancel the live tweens
+    // would keep animating now-deleted markers for up to `duration_ms` (ghost markers). The
+    // shared `cancel_active_transition` helper (also used by resync / rebase-arm) fixes it.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn clear_markers_cancels_active_transition() {
+        let mut worker = marker_worker();
+        let start = Instant::now();
+        seed_slotted_tween(
+            &mut worker,
+            1,
+            MoveTween {
+                from_z0: (0.0, 0.0),
+                to_z0: (9.0, 9.0),
+                start,
+                duration: Duration::from_millis(250),
+                easing: Easing::Linear,
+            },
+        );
+        worker.transition_active = true;
+        assert!(!worker.active_tweens.is_empty(), "precondition: a transition is in flight");
+
+        worker.apply_clear_markers();
+
+        assert!(worker.active_tweens.is_empty(), "ClearMarkers cancels the in-flight tweens");
+        assert!(!worker.transition_active, "ClearMarkers settles the transition gate");
+
+        // No ghost animation: with the tween set emptied, the next `advance_animations` is a
+        // no-op (early return) — no deleted marker is written after the clear.
+        worker.advance_animations(start + Duration::from_millis(100));
+        assert!(worker.active_tweens.is_empty(), "no tween resurrected on the next advance");
+        assert!(!worker.transition_active, "the gate stays settled after advance");
+    }
+
+    // Fix 2 (MINOR): TWO layers cross in OPPOSITE directions in ONE prepare frame — layer A
+    // breaks apart while layer B merges. The global `is_break_apart` flag can only pick ONE
+    // direction (the majority by clustered-membership); the losing-direction layer's
+    // transitions must be DROPPED by the seedable filter (never written to a wrong slot, never
+    // corrupt), and its markers/reps still land at their correct final positions via the
+    // rebuilt buffer. Pins the documented safe-degradation in `try_seed_transition`.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn mixed_direction_two_layers_seeds_only_majority_and_drops_minority() {
+        use osm_renderer::{GroupSnapshot, LayerGrouping};
+
+        let mut worker = marker_worker();
+        // Layer A (z0, kind "a") spread → individual at z17; Layer B (z1, kind "b") tight →
+        // one cluster. Both cluster-eligible at z17 (cluster max_zoom 20 ≥ 17).
+        worker.apply_set_marker_layer(kind_clustering_layer("a", 0, "a", 20));
+        worker.apply_set_marker_layer(kind_clustering_layer("b", 1, "b", 20));
+        worker.apply_upsert_markers(vec![
+            test_marker_kind(1, 53.90, 27.50, "a"),
+            test_marker_kind(2, 53.90, 27.56, "a"),
+            test_marker_kind(3, 53.90, 27.62, "a"),
+            test_marker_kind(10, 53.90000, 27.70000, "b"),
+            test_marker_kind(11, 53.90001, 27.70001, "b"),
+        ]);
+        set_zoom(&mut worker, 17.0);
+        worker.prepare_marker_instances();
+
+        // Real build: layer A's 3 markers are individual (own slots); layer B is ONE cluster.
+        for id in [1u64, 2, 3] {
+            assert!(worker.slot_map.contains_key(&id), "layer A marker {id} individual at z17");
+        }
+        let rep_b = 10u64; // min member id of layer B's cluster = its rep key
+        assert!(worker.rep_slot_map.contains_key(&rep_b), "layer B is one cluster (rep slot)");
+        let b_centroid = centroid_of(&[z0_of(53.90000, 27.70000), z0_of(53.90001, 27.70001)]);
+
+        // Synthesize the OPPOSITE previous frame: layer A (idx 0) was ONE cluster; layer B was
+        // individual (no group → simply omitted from prev). Diffing this against the real build
+        // gives layer A a break-apart (3 leavers) AND layer B a merge (2 joiners) in one frame.
+        let a_centroid =
+            centroid_of(&[z0_of(53.90, 27.50), z0_of(53.90, 27.56), z0_of(53.90, 27.62)]);
+        let a_members = vec![1u64, 2, 3];
+        worker.prev_grouping = Some(vec![LayerGrouping {
+            layer_idx: 0,
+            groups: vec![GroupSnapshot {
+                member_ids: a_members.clone(),
+                centroid_z0: a_centroid,
+                topology_fingerprint: osm_renderer::topology_fingerprint(&a_members),
+            }],
+        }]);
+        worker.mark_markers_dirty();
+
+        let now = Instant::now();
+        worker.prepare_marker_instances_at(now); // must not panic / write a wrong slot
+
+        // Majority direction is break-apart (prev 3 clustered members > new 2): only layer A's
+        // 3 members are tweened; layer B's 2 merge members are DROPPED (clustered → no
+        // individual slot in the break-apart buffer), never mis-written.
+        assert!(worker.transition_active, "the majority-direction transition is seeded");
+        assert_eq!(
+            active_member_ids(&worker),
+            vec![1, 2, 3],
+            "only layer A (majority break-apart) is tweened; layer B is dropped"
+        );
+        for (id, real) in [
+            (1u64, z0_of(53.90, 27.50)),
+            (2, z0_of(53.90, 27.56)),
+            (3, z0_of(53.90, 27.62)),
+        ] {
+            let tween = member_tween(&worker, id);
+            assert!(z0_close(tween.from_z0, a_centroid), "id {id} breaks apart FROM old A centroid");
+            assert!(z0_close(tween.to_z0, real), "id {id} lands at its real individual position");
+        }
+
+        // Layer B (minority merge) is NOT corrupted: its members own no stray individual slot,
+        // and its cluster rep is retained at the correct centroid in the rebuilt buffer (the
+        // settle rebuild needs no fixup for it).
+        assert!(
+            !worker.slot_map.contains_key(&10) && !worker.slot_map.contains_key(&11),
+            "layer B members stay clustered — no stray individual slot written"
+        );
+        assert!(worker.rep_slot_map.contains_key(&rep_b), "layer B rep retained after the mixed frame");
+        let b_group = worker
+            .prev_grouping
+            .as_ref()
+            .unwrap()
+            .iter()
+            .flat_map(|l| l.groups.iter())
+            .find(|g| g.member_ids.contains(&10))
+            .expect("layer B cluster present in the rebuilt grouping");
+        assert!(
+            z0_close(b_group.centroid_z0, b_centroid),
+            "layer B rep landed at its real centroid, uncorrupted"
+        );
+    }
+
+    // --- Phase C: transition interception (T-6) -----------------------------
+
+    // Componentwise near-equality for zoom-0 world-pixel positions. `eps` is generous
+    // vs f64 precision (values are O(100)); it only absorbs summation-order rounding in
+    // the pipeline's centroid vs the test's own mean.
+    #[cfg(feature = "marker-render")]
+    fn z0_close(a: (f64, f64), b: (f64, f64)) -> bool {
+        (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6
+    }
+
+    // Mean of the given markers' zoom-0 world positions — the cluster centroid the
+    // pipeline's shared `cluster_centroid` helper produces (same sum/n formula).
+    #[cfg(feature = "marker-render")]
+    fn centroid_of(points: &[(f64, f64)]) -> (f64, f64) {
+        let n = points.len() as f64;
+        let (sx, sy) = points
+            .iter()
+            .fold((0.0, 0.0), |(ax, ay), p| (ax + p.0, ay + p.1));
+        (sx / n, sy / n)
+    }
+
+    // Three markers close enough to cluster together at any zoom `<= cluster max_zoom`
+    // (16), yet at distinct real positions so a break-apart's `from` (centroid) and
+    // `to` (real pos) differ. The layer clusters below zoom 17 and stops at/above it,
+    // so a 4↔17 snapped-zoom crossing is a clean full de-cluster / merge.
+    #[cfg(feature = "marker-render")]
+    fn three_clusterable_markers() -> Vec<Marker> {
+        vec![
+            test_marker_at(1, 53.9, 27.56),
+            test_marker_at(2, 53.9, 27.60),
+            test_marker_at(3, 53.9, 27.52),
+        ]
+    }
+
+    // A fresh worker with the 3 clusterable markers already collapsed into one cluster
+    // at zoom 4 (one initial rebuild, prev_grouping seeded). The full marker set exists
+    // BEFORE the first cluster rebuild, so no spurious merge transition is armed by
+    // adding a marker to an existing cluster — the worker is idle, ready to measure a
+    // crossing in isolation.
+    #[cfg(feature = "marker-render")]
+    fn clustered_three_worker() -> RendererWorker {
+        let mut worker = marker_worker();
+        worker.apply_set_marker_layer(clustering_layer(16));
+        worker.apply_upsert_markers(three_clusterable_markers());
+        set_zoom(&mut worker, 4.0);
+        worker.prepare_marker_instances();
+        assert!(
+            worker.active_tweens.is_empty(),
+            "the initial cluster build arms no transition (prev_grouping was empty)"
+        );
+        assert_eq!(worker.prev_grouping.as_ref().unwrap()[0].groups[0].member_ids.len(), 3);
+        worker
+    }
+
+    // PC-1: a zoom-in that DE-clusters (crossing above the cluster `max_zoom`) seeds a
+    // break-apart — each leaving member starts at the OLD cluster centroid (t = 0) and
+    // ends at its real individual position (settle), and the de-clustered buffer is
+    // rebuilt FIRST so the members have tween-addressable slots.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn zoom_in_declusters_seeds_break_apart_from_old_centroid() {
+        let mut worker = clustered_three_worker();
+        let old_centroid = centroid_of(&[
+            z0_of(53.9, 27.56),
+            z0_of(53.9, 27.60),
+            z0_of(53.9, 27.52),
+        ]);
+        let rebuilds_before = worker.marker_rebuild_count;
+
+        // Zoom-in past the cluster band (snapped 4 → 17): full de-cluster.
+        set_zoom(&mut worker, 17.0);
+        let now = Instant::now();
+        worker.prepare_marker_instances_at(now);
+
+        assert!(worker.transition_active, "a de-cluster crossing arms a transition");
+        assert_eq!(worker.active_tweens.len(), 3, "all 3 members break apart");
+        assert!(
+            worker.marker_rebuild_count > rebuilds_before,
+            "break-apart rebuilds the de-clustered buffer FIRST"
+        );
+        let duration = Duration::from_millis(250);
+        for (id, real) in [
+            (1u64, z0_of(53.9, 27.56)),
+            (2, z0_of(53.9, 27.60)),
+            (3, z0_of(53.9, 27.52)),
+        ] {
+            let tween = member_tween(&worker, id);
+            assert!(
+                z0_close(tween.from_z0, old_centroid),
+                "id {id} starts at the OLD centroid, got {:?}",
+                tween.from_z0
+            );
+            assert!(
+                z0_close(tween.to_z0, real),
+                "id {id} ends at its real position, got {:?}",
+                tween.to_z0
+            );
+            // t = 0 → old centroid; settle → real position (via the shared eased fn).
+            assert!(z0_close(eased_z0(&tween, now), old_centroid));
+            assert!(z0_close(eased_z0(&tween, now + duration), real));
+            // The member now owns a slot (de-clustered buffer rebuilt first).
+            assert!(worker.slot_map.contains_key(&id), "id {id} gained a slot");
+        }
+    }
+
+    // PC-1/PC-2: a partial split (5 → surviving sub-group of 3 + 2 leaving singletons)
+    // seeds tweens for ONLY the 2 leaving members; the surviving sub-group stays a rep.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn partial_split_only_leaving_members_seeded() {
+        let mut worker = marker_worker();
+        worker.apply_set_marker_layer(clustering_layer(16));
+        // 1,2,3 tight at the centre (cluster at every tested zoom); 4,5 on opposite
+        // sides, close enough to join at zoom 6 but outside the radius at zoom 13.
+        worker.apply_upsert_markers(vec![
+            test_marker_at(1, 53.9, 27.560),
+            test_marker_at(2, 53.9, 27.561),
+            test_marker_at(3, 53.9, 27.559),
+            test_marker_at(4, 53.9, 27.590),
+            test_marker_at(5, 53.9, 27.530),
+        ]);
+        set_zoom(&mut worker, 6.0);
+        worker.prepare_marker_instances();
+        // Baseline is one 5-member cluster.
+        let g = worker.prev_grouping.as_ref().unwrap();
+        assert_eq!(g[0].groups[0].member_ids.len(), 5, "all 5 cluster at zoom 6");
+        let old_centroid = centroid_of(&[
+            z0_of(53.9, 27.560),
+            z0_of(53.9, 27.561),
+            z0_of(53.9, 27.559),
+            z0_of(53.9, 27.590),
+            z0_of(53.9, 27.530),
+        ]);
+
+        // Zoom in to 13: 1,2,3 stay clustered; 4,5 leave as singletons.
+        set_zoom(&mut worker, 13.0);
+        let now = Instant::now();
+        worker.prepare_marker_instances_at(now);
+
+        assert!(worker.transition_active);
+        assert_eq!(active_member_ids(&worker), vec![4, 5], "only the 2 leaving members are seeded");
+        for (id, real) in [(4u64, z0_of(53.9, 27.590)), (5, z0_of(53.9, 27.530))] {
+            let tween = member_tween(&worker, id);
+            assert!(z0_close(tween.from_z0, old_centroid), "id {id} from old centroid");
+            assert!(z0_close(tween.to_z0, real), "id {id} to real position");
+        }
+    }
+
+    // PC-2: a zoom-out that RE-clusters seeds a merge — each member starts at its real
+    // position and ends at the NEW cluster centroid, and the clustered rebuild is
+    // DEFERRED (the current de-clustered buffer is kept until settle).
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn zoom_out_clusters_seeds_merge_to_new_centroid() {
+        let mut worker = marker_worker();
+        worker.apply_set_marker_layer(clustering_layer(16));
+        worker.apply_upsert_markers(three_clusterable_markers());
+        // Baseline ABOVE the cluster band → 3 individuals (de-clustered buffer).
+        set_zoom(&mut worker, 17.0);
+        worker.prepare_marker_instances();
+        assert!(
+            worker.prev_grouping.as_ref().unwrap().is_empty(),
+            "no clusters above the band"
+        );
+        for id in 1..=3u64 {
+            assert!(worker.slot_map.contains_key(&id), "individual slot for {id}");
+        }
+        let rebuilds_before = worker.marker_rebuild_count;
+        let new_centroid = centroid_of(&[
+            z0_of(53.9, 27.56),
+            z0_of(53.9, 27.60),
+            z0_of(53.9, 27.52),
+        ]);
+
+        // Zoom out into the band (snapped 17 → 4): re-cluster.
+        set_zoom(&mut worker, 4.0);
+        let now = Instant::now();
+        worker.prepare_marker_instances_at(now);
+
+        assert!(worker.transition_active, "a merge crossing arms a transition");
+        assert_eq!(worker.active_tweens.len(), 3, "all 3 merge inward");
+        assert_eq!(
+            worker.marker_rebuild_count, rebuilds_before,
+            "the clustered rebuild is DEFERRED until settle (no rebuild now)"
+        );
+        for (id, real) in [
+            (1u64, z0_of(53.9, 27.56)),
+            (2, z0_of(53.9, 27.60)),
+            (3, z0_of(53.9, 27.52)),
+        ] {
+            let tween = member_tween(&worker, id);
+            assert!(z0_close(tween.from_z0, real), "id {id} from = real position");
+            assert!(z0_close(tween.to_z0, new_centroid), "id {id} to = new centroid");
+            // Members keep their slots (buffer not rebuilt) so the tween can address them.
+            assert!(worker.slot_map.contains_key(&id), "id {id} keeps its slot");
+        }
+    }
+
+    // PC (arch M-2) / CRITICAL fix: a PURE cross-cluster migration (a marker clustered in
+    // BOTH frames moves from group A to group B) has NO individual slot in the displayed
+    // buffer — it is in a Rep before and after. It must NOT be seeded: an unwritable tween
+    // is dropped on the first `advance_animations` tick, which (if it were the only tween)
+    // would empty the set the same frame → a spurious settle + an instant rep snap.
+    // Instead the frame renders as an ORDINARY rebuild (rep counts change, no snap, no
+    // extra settle frame).
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn migration_only_frame_does_not_snap_or_spurious_settle() {
+        let mut worker = marker_worker();
+        worker.apply_set_marker_layer(clustering_layer(16));
+        // Two tight, well-separated clusters A (~27.50) and B (~27.70) at zoom 10.
+        worker.apply_upsert_markers(vec![
+            test_marker_at(1, 53.9, 27.500),
+            test_marker_at(2, 53.9, 27.501),
+            test_marker_at(3, 53.9, 27.499),
+            test_marker_at(4, 53.9, 27.700),
+            test_marker_at(5, 53.9, 27.701),
+            test_marker_at(6, 53.9, 27.699),
+        ]);
+        set_zoom(&mut worker, 10.0);
+        worker.prepare_marker_instances();
+        let g = worker.prev_grouping.as_ref().unwrap();
+        assert_eq!(g[0].groups.len(), 2, "two clusters A and B at zoom 10");
+        // Neither cluster's members are individually addressable (both are Reps).
+        for id in 1..=6u64 {
+            assert!(!worker.slot_map.contains_key(&id), "id {id} lives in a Rep, no slot");
+        }
+        let rebuilds_before = worker.marker_rebuild_count;
+
+        // Move marker 3 from A's vicinity into B's vicinity → A' = {1,2}, B' = {3,4,5,6}.
+        // Marker 3 is a pure migrant: clustered (in a Rep) in BOTH the prev and new frame.
+        worker.apply_set_marker_position(3, 53.9, 27.700);
+        let now = Instant::now();
+        worker.prepare_marker_instances_at(now);
+
+        // No tween seeded — the migrant has no addressable slot in either buffer.
+        assert!(
+            worker.active_tweens.is_empty(),
+            "a pure migrant is not seeded (unwritable tween)"
+        );
+        assert!(
+            !worker.transition_active,
+            "no transition committed for a purely-migration frame"
+        );
+        // Exactly ONE ordinary rebuild — no defer, no spurious extra settle frame.
+        assert_eq!(
+            worker.marker_rebuild_count,
+            rebuilds_before + 1,
+            "the migration frame is a single normal rebuild"
+        );
+        // The new grouping was recorded consistently by the ordinary rebuild path.
+        let g2 = worker.prev_grouping.as_ref().unwrap();
+        assert_eq!(g2[0].groups.len(), 2, "still two clusters (A' and B') after the migration");
+
+        // Advancing leaves nothing dangling and never flips the gate on.
+        worker.advance_animations(now);
+        assert!(worker.active_tweens.is_empty(), "no tween left dangling");
+        assert!(!worker.transition_active);
+    }
+
+    // PC (arch M-3, Fix 3 — accepted limitation): a PARTIAL merge INTO an already-existing
+    // rep animates ONLY the joining members. The pre-existing rep is excluded from tweening
+    // by construction (reps never own a `slot_map` slot), so it keeps its old centroid and
+    // pops (position + size bucket) at settle — a deliberately-pinned limitation.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn partial_merge_into_existing_rep_animates_only_joiners() {
+        let mut worker = marker_worker();
+        worker.apply_set_marker_layer(clustering_layer(16));
+        // 1,2,3 tight (a rep at every tested zoom); 4,5 on opposite sides — singletons at
+        // zoom 13, close enough to join {1,2,3} when zoomed out to 6.
+        worker.apply_upsert_markers(vec![
+            test_marker_at(1, 53.9, 27.560),
+            test_marker_at(2, 53.9, 27.561),
+            test_marker_at(3, 53.9, 27.559),
+            test_marker_at(4, 53.9, 27.590),
+            test_marker_at(5, 53.9, 27.530),
+        ]);
+        // Baseline at zoom 13: {1,2,3} is a rep; 4,5 are individually-visible singletons.
+        set_zoom(&mut worker, 13.0);
+        worker.prepare_marker_instances();
+        let g = worker.prev_grouping.as_ref().unwrap();
+        assert_eq!(g[0].groups.len(), 1, "one rep {{1,2,3}} at zoom 13");
+        assert_eq!(g[0].groups[0].member_ids.len(), 3);
+        for id in [4u64, 5] {
+            assert!(worker.slot_map.contains_key(&id), "id {id} is a singleton slot at zoom 13");
+        }
+        for id in [1u64, 2, 3] {
+            assert!(!worker.slot_map.contains_key(&id), "id {id} lives in the rep, no slot");
+        }
+
+        let new_centroid = centroid_of(&[
+            z0_of(53.9, 27.560),
+            z0_of(53.9, 27.561),
+            z0_of(53.9, 27.559),
+            z0_of(53.9, 27.590),
+            z0_of(53.9, 27.530),
+        ]);
+
+        // Zoom out to 6: 4,5 merge INTO the existing {1,2,3} rep → {1,2,3,4,5}.
+        set_zoom(&mut worker, 6.0);
+        let now = Instant::now();
+        worker.prepare_marker_instances_at(now);
+
+        assert!(worker.transition_active, "a merge crossing arms a transition");
+        assert_eq!(
+            active_member_ids(&worker),
+            vec![4, 5],
+            "ONLY the joining members animate; the existing rep {{1,2,3}} is not tweened"
+        );
+        for (id, real) in [(4u64, z0_of(53.9, 27.590)), (5, z0_of(53.9, 27.530))] {
+            let tween = member_tween(&worker, id);
+            assert!(z0_close(tween.from_z0, real), "joiner {id} from = its real position");
+            assert!(z0_close(tween.to_z0, new_centroid), "joiner {id} to = the merged centroid");
+        }
+    }
+
+    // PC (arch M-2, plan §D): a NEW crossing before settle restarts each affected tween
+    // from its CURRENT interpolated position, and `insert` OVERWRITES (never accumulates).
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn interrupted_transition_restarts_from_current_interpolated_position() {
+        let mut worker = clustered_three_worker();
+
+        // First crossing: zoom in → break-apart (seed at t0).
+        set_zoom(&mut worker, 17.0);
+        let t0 = Instant::now();
+        worker.prepare_marker_instances_at(t0);
+        assert_eq!(worker.active_tweens.len(), 3);
+        // Capture the original tweens (by marker id) so we can compute their interpolated
+        // midpoints; tweens are slot-keyed, so reverse-map through the slot map.
+        let originals: HashMap<MarkerId, MoveTween> = active_member_tweens(&worker);
+        let duration = Duration::from_millis(250);
+        let mid = t0 + duration / 2;
+
+        // Advance to the temporal midpoint, then a SECOND crossing (zoom back out).
+        worker.advance_animations(mid);
+        set_zoom(&mut worker, 4.0);
+        worker.prepare_marker_instances_at(mid);
+
+        assert_eq!(
+            worker.active_tweens.len(),
+            3,
+            "insert OVERWRITES per slot — no accumulation, no leaked tween"
+        );
+        for id in 1..=3u64 {
+            let expected_from = eased_z0(&originals[&id], mid);
+            let restarted = member_tween(&worker, id);
+            assert!(
+                z0_close(restarted.from_z0, expected_from),
+                "id {id} restarts from its current interpolated position {expected_from:?}, got {:?}",
+                restarted.from_z0
+            );
+            assert_eq!(restarted.start, mid, "the restarted tween starts at `now`");
+        }
+    }
+
+    // PC-9 (AC-16): a clustered-member move that stays WITHIN the same multi-member
+    // cluster yields an empty diff → the ordinary full rebuild runs, no tween is seeded.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn within_cluster_move_falls_back_to_rebuild() {
+        let mut worker = marker_worker();
+        worker.apply_set_marker_layer(clustering_layer(16));
+        worker.apply_upsert_markers(vec![
+            test_marker_at(1, 53.9, 27.560),
+            test_marker_at(2, 53.9, 27.561),
+            test_marker_at(3, 53.9, 27.559),
+        ]);
+        set_zoom(&mut worker, 8.0);
+        worker.prepare_marker_instances();
+        let rebuilds_before = worker.marker_rebuild_count;
+
+        // Nudge marker 1 a hair — it stays inside the same {1,2,3} cluster.
+        worker.apply_set_marker_position(1, 53.9, 27.5605);
+        let now = Instant::now();
+        worker.prepare_marker_instances_at(now);
+
+        assert!(worker.active_tweens.is_empty(), "within-cluster move = no animation (AC-16)");
+        assert!(!worker.transition_active);
+        assert!(
+            worker.marker_rebuild_count > rebuilds_before,
+            "the ordinary full rebuild still runs"
+        );
+    }
+
+    // PC (backward compat): with the config disabled, a de-cluster crossing uses the
+    // instant swap — no tweens, an immediate rebuild.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn disabled_config_uses_instant_swap() {
+        let mut worker = clustered_three_worker();
+        worker.cluster_anim_config = ClusterAnimationConfig {
+            enabled: false,
+            ..ClusterAnimationConfig::default()
+        };
+        let rebuilds_before = worker.marker_rebuild_count;
+
+        set_zoom(&mut worker, 17.0);
+        worker.prepare_marker_instances_at(Instant::now());
+
+        assert!(worker.active_tweens.is_empty(), "disabled → no animation");
+        assert!(!worker.transition_active);
+        assert!(
+            worker.marker_rebuild_count > rebuilds_before,
+            "disabled → the instant rebuild runs immediately"
+        );
+    }
+
+    // AC-25: a pure camera-only change (pan / sub-snapped zoom, no cluster-set change)
+    // arms no animation AND performs zero marker rebuilds.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn camera_only_change_arms_no_animation() {
+        let mut worker = clustered_three_worker();
+        let rebuilds_before = worker.marker_rebuild_count;
+
+        // A zoom change that does NOT cross the snapped integer (4.0 → 4.4 both floor
+        // to 4) and no marker mutation: the AC-25 gate performs zero work.
+        set_zoom(&mut worker, 4.4);
+        worker.prepare_marker_instances_at(Instant::now());
+
+        assert!(worker.active_tweens.is_empty(), "no cluster-set change → no animation");
+        assert!(!worker.transition_active);
+        assert_eq!(
+            worker.marker_rebuild_count, rebuilds_before,
+            "AC-25: a camera-only change rebuilds nothing"
+        );
+    }
+
+    // Two tight, well-separated clusters A (~27.50) and B (~27.70): separate at zoom 10,
+    // one merged cluster at zoom 4. All 6 stay clustered across the crossing.
+    #[cfg(feature = "marker-render")]
+    fn two_clusters_markers() -> Vec<Marker> {
+        vec![
+            test_marker_at(1, 53.9, 27.500),
+            test_marker_at(2, 53.9, 27.501),
+            test_marker_at(3, 53.9, 27.499),
+            test_marker_at(4, 53.9, 27.700),
+            test_marker_at(5, 53.9, 27.701),
+            test_marker_at(6, 53.9, 27.699),
+        ]
+    }
+
+    // PC (rep animation): a zoom-OUT that MERGES two clusters into one seeds a REP tween
+    // per old cluster — each old rep slides from its own centroid to the combined
+    // centroid, keyed by its slot (min id). Membership is FLAT (all 6 stay clustered), so
+    // the group-count fall selects the merge branch: the rebuild is DEFERRED and the
+    // single merged rep materialises at settle.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn cluster_merge_animates_reps_to_combined_centroid() {
+        let mut worker = marker_worker();
+        worker.apply_set_marker_layer(clustering_layer(16));
+        worker.apply_upsert_markers(two_clusters_markers());
+        set_zoom(&mut worker, 10.0);
+        worker.prepare_marker_instances();
+        let g = worker.prev_grouping.as_ref().unwrap();
+        assert_eq!(g[0].groups.len(), 2, "two separate clusters at zoom 10");
+        // The two OLD reps live in the current buffer, keyed by their min ids (1 and 4).
+        assert!(worker.rep_slot_map.contains_key(&1), "old rep A (min id 1) has a slot");
+        assert!(worker.rep_slot_map.contains_key(&4), "old rep B (min id 4) has a slot");
+        let rebuilds_before = worker.marker_rebuild_count;
+        let a_centroid = centroid_of(&[z0_of(53.9, 27.500), z0_of(53.9, 27.501), z0_of(53.9, 27.499)]);
+        let b_centroid = centroid_of(&[z0_of(53.9, 27.700), z0_of(53.9, 27.701), z0_of(53.9, 27.699)]);
+        let merged = centroid_of(&[
+            z0_of(53.9, 27.500), z0_of(53.9, 27.501), z0_of(53.9, 27.499),
+            z0_of(53.9, 27.700), z0_of(53.9, 27.701), z0_of(53.9, 27.699),
+        ]);
+
+        // Zoom out to 4 → A and B collapse into one cluster.
+        set_zoom(&mut worker, 4.0);
+        let now = Instant::now();
+        worker.prepare_marker_instances_at(now);
+
+        assert!(worker.transition_active, "a cluster merge arms a transition");
+        assert_eq!(
+            worker.marker_rebuild_count, rebuilds_before,
+            "a cluster merge DEFERS the clustered rebuild (reps kept until settle)"
+        );
+        assert_eq!(worker.active_tweens.len(), 2, "exactly the two old reps animate");
+        assert!(
+            active_member_ids(&worker).is_empty(),
+            "no individual member tween — every marker stays clustered"
+        );
+        let ta = rep_tween(&worker, 1);
+        assert!(z0_close(ta.from_z0, a_centroid), "rep A from its own old centroid");
+        assert!(z0_close(ta.to_z0, merged), "rep A to the merged centroid");
+        let tb = rep_tween(&worker, 4);
+        assert!(z0_close(tb.from_z0, b_centroid), "rep B from its own old centroid");
+        assert!(z0_close(tb.to_z0, merged), "rep B to the merged centroid");
+    }
+
+    // PC (rep animation): a zoom-IN that SPLITS one cluster into two seeds a REP tween per
+    // NEW cluster — each new rep emerges from the old centroid to its own new centroid,
+    // keyed by its slot (min id). Membership is FLAT, group count RISES → break-apart
+    // branch: the new de-clustered buffer is rebuilt FIRST so the new reps own slots.
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn cluster_split_animates_reps_from_old_centroid() {
+        let mut worker = marker_worker();
+        worker.apply_set_marker_layer(clustering_layer(16));
+        worker.apply_upsert_markers(two_clusters_markers());
+        // Baseline at zoom 4 → a single merged cluster {1..6} (rep keyed by min id 1).
+        set_zoom(&mut worker, 4.0);
+        worker.prepare_marker_instances();
+        let g = worker.prev_grouping.as_ref().unwrap();
+        assert_eq!(g[0].groups.len(), 1, "one merged cluster at zoom 4");
+        assert_eq!(g[0].groups[0].member_ids.len(), 6);
+        assert!(worker.rep_slot_map.contains_key(&1), "the single rep (min id 1) has a slot");
+        let rebuilds_before = worker.marker_rebuild_count;
+        let old_centroid = centroid_of(&[
+            z0_of(53.9, 27.500), z0_of(53.9, 27.501), z0_of(53.9, 27.499),
+            z0_of(53.9, 27.700), z0_of(53.9, 27.701), z0_of(53.9, 27.699),
+        ]);
+        let a_centroid = centroid_of(&[z0_of(53.9, 27.500), z0_of(53.9, 27.501), z0_of(53.9, 27.499)]);
+        let b_centroid = centroid_of(&[z0_of(53.9, 27.700), z0_of(53.9, 27.701), z0_of(53.9, 27.699)]);
+
+        // Zoom in to 10 → the cluster splits into A {1,2,3} and B {4,5,6}.
+        set_zoom(&mut worker, 10.0);
+        let now = Instant::now();
+        worker.prepare_marker_instances_at(now);
+
+        assert!(worker.transition_active, "a cluster split arms a transition");
+        assert!(
+            worker.marker_rebuild_count > rebuilds_before,
+            "a cluster split rebuilds the split buffer FIRST (new reps gain slots)"
+        );
+        assert_eq!(worker.active_tweens.len(), 2, "exactly the two new reps animate");
+        assert!(
+            active_member_ids(&worker).is_empty(),
+            "no individual member tween — every marker stays clustered"
+        );
+        // New reps addressable in the rebuilt buffer (min ids 1 and 4).
+        let ta = rep_tween(&worker, 1);
+        assert!(z0_close(ta.from_z0, old_centroid), "new rep A emerges from the OLD centroid");
+        assert!(z0_close(ta.to_z0, a_centroid), "new rep A to its own new centroid");
+        let tb = rep_tween(&worker, 4);
+        assert!(z0_close(tb.from_z0, old_centroid), "new rep B emerges from the OLD centroid");
+        assert!(z0_close(tb.to_z0, b_centroid), "new rep B to its own new centroid");
+    }
+
+    // PC (slot-keying): a REP whose min_id numerically equals an animating MEMBER's id
+    // must not collide — with slot keys they occupy distinct entries and both animate.
+    // (A natural single-store collision is impossible — a marker is either in a rep or an
+    // individual, never both — so this pins the KEYING directly: two tweens sharing id 5
+    // but at different slots. Keyed by id this map would hold one; keyed by slot, two.)
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn rep_tween_keyed_by_slot_not_id() {
+        let mut worker = marker_worker();
+        // Simulate a buffer where marker id 5 is an individual at slot 0 and a cluster rep
+        // whose min_id is also 5 sits at slot 1.
+        worker.slot_map.insert(5, 0);
+        worker.rep_slot_map.insert(5, 1);
+        let start = Instant::now();
+        let d = Duration::from_millis(100);
+        let member_slot = worker.slot_map[&5];
+        let rep_slot = worker.rep_slot_map[&5];
+        assert_ne!(member_slot, rep_slot, "member and rep of the shared id own distinct slots");
+        worker.active_tweens.insert(
+            member_slot,
+            MoveTween { from_z0: (0.0, 0.0), to_z0: (10.0, 0.0), start, duration: d, easing: Easing::Linear },
+        );
+        worker.active_tweens.insert(
+            rep_slot,
+            MoveTween { from_z0: (100.0, 0.0), to_z0: (200.0, 0.0), start, duration: d, easing: Easing::Linear },
+        );
+        assert_eq!(
+            worker.active_tweens.len(),
+            2,
+            "member id 5 and rep min_id 5 coexist — slot keys prevent the collision"
+        );
+
+        // Both advance independently to their own eased midpoints.
+        worker.advance_animations(start + d / 2);
+        assert_eq!(worker.active_tweens.len(), 2, "both still active mid-flight");
+        let member = member_tween(&worker, 5);
+        let rep = rep_tween(&worker, 5);
+        assert_ne!(member.from_z0, rep.from_z0, "the shared id resolves to two distinct tweens");
+        assert!(z0_close(eased_z0(&member, start + d / 2), (5.0, 0.0)), "member at its midpoint");
+        assert!(z0_close(eased_z0(&rep, start + d / 2), (150.0, 0.0)), "rep at its midpoint");
+    }
+
+    // ==================================================================
+    // Phase-C live-clustering perf harness (hitch2 debug, gpu = None).
+    //
+    // Drives the REAL per-frame marker gate (`prepare_marker_instances_at` +
+    // `advance_animations`) of a worker with no GPU surface, so every CPU substep
+    // runs (build/cluster/diff/slot-map/tween) while the GPU upload is skipped —
+    // exactly the path the isolated `build_marker_instances`/coalesced-tick
+    // microbenches miss. Reproduces the desktop example's Spread marker layout and
+    // the steady-states the user hits (still hold, continuous zoom, pan). Run with:
+    //
+    //   cargo test -p osm-tile-engine --features desktop \
+    //       live_clustering_hitch2_harness -- --ignored --nocapture
+    //
+    // (debug build, matching the user's `cargo run` scenario). It prints, not
+    // asserts — a diagnostic, not a gate.
+    // ==================================================================
+
+    // Replicate `desktop.rs::build_group_batch` Spread distribution exactly (same
+    // grid + id-seeded jitter), so the group counts and cluster topology match what
+    // the running example produces.
+    #[cfg(feature = "marker-render")]
+    fn harness_spread_markers(count: usize, center_lat: f64, center_lon: f64, zoom: f64) -> Vec<Marker> {
+        use osm_renderer::{DefaultPointStyle, MarkerIcon, MarkerOptions, MarkerShape, RgbaColor};
+        // desktop.rs::jitter — splitmix64 over the marker id, mapped to [-1, 1).
+        fn jitter(seed: u64) -> f64 {
+            let mut z = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            ((z >> 32) as f64 / (u32::MAX as f64 + 1.0)) * 2.0 - 1.0
+        }
+        let viewport_half_deg = (720.0 / 2_f64.powf(zoom)).clamp(0.01, 80.0);
+        let half_deg = viewport_half_deg; // Spread
+        let cols = (count as f64).sqrt().ceil().max(1.0) as usize;
+        let rows = count.div_ceil(cols).max(1);
+        let style = DefaultPointStyle {
+            shape: MarkerShape::Circle,
+            color: RgbaColor([66, 133, 244, 255]),
+            size_px: 16.0,
+            stroke_width_px: 2.0,
+            stroke_color: RgbaColor::WHITE,
+        };
+        let mut markers = Vec::with_capacity(count);
+        for index in 0..count {
+            let id = index as u64;
+            let col = index % cols;
+            let row = index / cols;
+            let base_x = if cols > 1 { col as f64 / (cols - 1) as f64 } else { 0.5 };
+            let base_y = if rows > 1 { row as f64 / (rows - 1) as f64 } else { 0.5 };
+            let jx = jitter(id * 2) / (2.0 * cols as f64);
+            let jy = jitter(id * 2 + 1) / (2.0 * rows as f64);
+            let (fx, fy) = (base_x + jx, base_y + jy);
+            let lon = (center_lon + (fx * 2.0 - 1.0) * half_deg).clamp(-180.0, 180.0);
+            let lat = (center_lat + (fy * 2.0 - 1.0) * half_deg).clamp(-85.05, 85.05);
+            let Ok(point) = osm_renderer::GeoPoint::new(lat, lon) else { continue };
+            let options = MarkerOptions {
+                icon: MarkerIcon::Default(style),
+                min_zoom: 0,
+                max_zoom: 22,
+                ..MarkerOptions::default()
+            };
+            if let Ok(marker) = Marker::new(id, point, options) {
+                markers.push(marker);
+            }
+        }
+        markers
+    }
+
+    // A clustering layer matching the desktop demo: 60px radius, clusters across the
+    // whole demo zoom range (max_zoom 22), default Radial algorithm, min_points 2.
+    #[cfg(feature = "marker-render")]
+    fn harness_clustering_layer() -> MarkerLayer {
+        let mut layer = MarkerLayer::new(LayerId::new("pins").unwrap(), 0);
+        layer.cluster = Some(osm_renderer::ClusterOptions {
+            radius: osm_renderer::ClusterRadius::Pixels(60.0),
+            max_zoom: 22,
+            ..osm_renderer::ClusterOptions::default()
+        });
+        layer
+    }
+
+    // Count multi-member groups the build produces at the current camera (validates
+    // H3: how many clusters G form at a realistic desktop layout).
+    #[cfg(feature = "marker-render")]
+    fn harness_group_count(worker: &RendererWorker) -> usize {
+        let origin = worker.camera_center_z0();
+        let out = crate::marker_render::build_marker_instances(
+            &worker.state,
+            origin,
+            &worker.cluster_anim_config,
+        );
+        out.groupings
+            .as_ref()
+            .map(|g| g.iter().map(|l| l.groups.len()).sum())
+            .unwrap_or(0)
+    }
+
+    // Drive one frame of the REAL gate at an explicit clock `now`, returning
+    // (prepare_ms, advance_ms) measured around the actual calls.
+    #[cfg(feature = "marker-render")]
+    fn harness_frame(worker: &mut RendererWorker, now: Instant) -> (f64, f64) {
+        let p = Instant::now();
+        worker.prepare_marker_instances_at(now);
+        let prepare_ms = dur_ms(p.elapsed());
+        let a = Instant::now();
+        worker.advance_animations(now);
+        let advance_ms = dur_ms(a.elapsed());
+        (prepare_ms, advance_ms)
+    }
+
+    #[cfg(feature = "marker-render")]
+    fn run_hitch2_scenario(n: usize) {
+        let base = Instant::now();
+        let clock = |frame: u64| base + Duration::from_millis(16 * frame);
+
+        let mut worker = marker_worker();
+        worker.marker_trace_enabled = true;
+        worker.apply_set_marker_layer(harness_clustering_layer());
+        // Spread the markers at the initial zoom the user would spawn at (z2).
+        worker.apply_upsert_markers(harness_spread_markers(n, 0.0, 0.0, 2.0));
+
+        // ---- Baseline: one settled rebuild at z6 (inside the cluster band). ----
+        set_zoom(&mut worker, 6.0);
+        let (bp, _) = harness_frame(&mut worker, clock(0));
+        let g = harness_group_count(&worker);
+        eprintln!(
+            "\n===== hitch2 harness  N={n}  (debug build) =====\n\
+             baseline z6 rebuild: prepare={bp:.2}ms  build={build:.2}ms  groups G={g}  \
+             instances(store len)={len}",
+            build = worker.marker_trace.build_ms,
+            len = worker.state.markers().len(),
+        );
+
+        // ---- H1/H2: STILL steady-state hold (camera fixed, in the cluster band). ----
+        // No camera or store change for 120 frames: count how many frames still do a
+        // full O(N) rebuild or seed a transition. A healthy gate does ZERO.
+        let mut still_rebuilds = 0u32;
+        let mut still_seeds = 0u32;
+        let mut still_prepare_max = 0.0f64;
+        for f in 1..=120u64 {
+            let (pms, _ams) = harness_frame(&mut worker, clock(f));
+            if worker.marker_trace.rebuild_happened {
+                still_rebuilds += 1;
+            }
+            if worker.marker_trace.seed_happened {
+                still_seeds += 1;
+            }
+            still_prepare_max = still_prepare_max.max(pms);
+        }
+        eprintln!(
+            "STILL hold (120 frames, camera fixed z6): rebuilds={still_rebuilds}  seeds={still_seeds}  \
+             transition_active={ta}  active_tweens={tw}  max_prepare={still_prepare_max:.2}ms",
+            ta = worker.transition_active,
+            tw = worker.active_tweens.len(),
+        );
+
+        // ---- H1: PAN steady-state (camera translating each frame, zoom fixed). ----
+        let mut pan_rebuilds = 0u32;
+        let mut pan_prepare_max = 0.0f64;
+        for f in 121..=240u64 {
+            // ~0.15 deg/frame, the desktop auto-pan step.
+            let lon = 0.15 * (f - 120) as f64;
+            worker
+                .state
+                .set_camera(MapCamera::new(0.0, lon, 6.0).unwrap())
+                .unwrap();
+            let (pms, _ams) = harness_frame(&mut worker, clock(f));
+            if worker.marker_trace.rebuild_happened {
+                pan_rebuilds += 1;
+            }
+            pan_prepare_max = pan_prepare_max.max(pms);
+        }
+        eprintln!(
+            "PAN hold (120 frames, 0.15deg/frame z6): rebuilds={pan_rebuilds}  \
+             max_prepare={pan_prepare_max:.2}ms"
+        );
+
+        // ---- H1/H3/H4: continuous ZOOM sweep (the crossing-heavy path). ----
+        // Step the zoom in 0.25 increments z2→z14 and back, one frame each, so many
+        // snapped-integer crossings fire. This is the sustained cost while the user
+        // scroll-zooms over a clustered layer. Report the worst frame + its dominant
+        // substep, and how many frames rebuilt / seeded.
+        worker
+            .state
+            .set_camera(MapCamera::new(0.0, 0.0, 2.0).unwrap())
+            .unwrap();
+        let mut frame = 241u64;
+        let mut zoom_rebuilds = 0u32;
+        let mut zoom_seeds = 0u32;
+        let mut worst_prepare = 0.0f64;
+        let mut worst_line = String::new();
+        let mut sum_prepare = 0.0f64;
+        let mut sum_advance = 0.0f64;
+        let mut count = 0u32;
+        let mut zooms: Vec<f64> = Vec::new();
+        let mut z = 2.0;
+        while z <= 14.0 { zooms.push(z); z += 0.25; }
+        z = 14.0;
+        while z >= 2.0 { zooms.push(z); z -= 0.25; }
+        for &zoom in &zooms {
+            worker
+                .state
+                .set_camera(MapCamera::new(0.0, 0.0, zoom).unwrap())
+                .unwrap();
+            let (pms, ams) = harness_frame(&mut worker, clock(frame));
+            frame += 1;
+            count += 1;
+            sum_prepare += pms;
+            sum_advance += ams;
+            if worker.marker_trace.rebuild_happened {
+                zoom_rebuilds += 1;
+            }
+            if worker.marker_trace.seed_happened {
+                zoom_seeds += 1;
+            }
+            if pms + ams > worst_prepare {
+                worst_prepare = pms + ams;
+                let t = &worker.marker_trace;
+                worst_line = format!(
+                    "zoom={zoom:.2} snapped={snapped} prepare={pms:.2} advance={ams:.2} \
+                     build={build:.2} seed_diff={seed:.2}(topeq={topeq:.2} involved={involved:.2} \
+                     diff={diff:.2}) slot_map={slot:.2} tweens={tw} rebuild={rb} seeded={sd}",
+                    snapped = worker.state.camera().lower_tile_zoom(),
+                    build = t.build_ms,
+                    seed = t.seed_ms,
+                    topeq = t.topeq_ms,
+                    involved = t.involved_ms,
+                    diff = t.diff_ms,
+                    slot = t.slotmap_ms,
+                    tw = worker.active_tweens.len(),
+                    rb = t.rebuild_happened,
+                    sd = t.seed_happened,
+                );
+            }
+        }
+        eprintln!(
+            "ZOOM sweep ({count} frames z2↔z14 @0.25): rebuilds={zoom_rebuilds}  seeds={zoom_seeds}  \
+             avg_prepare={avgp:.2}ms  avg_advance={avga:.2}ms",
+            avgp = sum_prepare / count as f64,
+            avga = sum_advance / count as f64,
+        );
+        eprintln!("ZOOM worst frame ({worst_prepare:.2}ms total marker CPU): {worst_line}");
+
+        // ---- Isolated single build cost at this N (what the microbench measures). ----
+        set_zoom(&mut worker, 6.0);
+        worker.mark_markers_dirty();
+        worker.transition_active = false;
+        worker.active_tweens.clear();
+        let b = Instant::now();
+        let _ = crate::marker_render::build_marker_instances(
+            &worker.state,
+            worker.camera_center_z0(),
+            &worker.cluster_anim_config,
+        );
+        eprintln!("isolated build_marker_instances at N={n} z6: {:.2}ms", dur_ms(b.elapsed()));
+    }
+
+    #[cfg(feature = "marker-render")]
+    #[test]
+    #[ignore = "perf diagnostic harness; run explicitly with --ignored --nocapture"]
+    fn live_clustering_hitch2_harness() {
+        run_hitch2_scenario(1700);
+        run_hitch2_scenario(10_000);
     }
 }
 

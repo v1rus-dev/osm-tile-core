@@ -427,35 +427,79 @@ impl MarkerFilter {
     }
 }
 
+/// How a cluster radius is expressed (AC-4). `Pixels` is screen-space and
+/// reproduces the original pixel-radius behavior exactly; `Meters` is
+/// geographic and is converted to a pixel radius **at the caller** (the GPU
+/// clustering path), at one focal reference latitude, just before building
+/// `ClusterParams` — the pure `clustering` module never sees meters (AC-7).
+///
+/// Exhaustive closed set: adding a mode is a deliberate breaking change.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ClusterRadius {
+    /// Screen-space grid radius in pixels.
+    Pixels(f32),
+    /// Geographic radius in meters, converted to pixels at the focal latitude
+    /// and snapped zoom by the caller (zoom-invariant grouping, AC-5).
+    Meters(f32),
+}
+
+impl Default for ClusterRadius {
+    /// The historical default radius (60 px), so existing configs are unchanged.
+    fn default() -> Self {
+        Self::Pixels(60.0)
+    }
+}
+
+impl ClusterRadius {
+    /// The raw magnitude of either variant (px or m), for validation.
+    fn magnitude(self) -> f32 {
+        match self {
+            Self::Pixels(px) => px,
+            Self::Meters(m) => m,
+        }
+    }
+
+    /// Both variants must be finite & strictly positive (AC-6); an invalid value
+    /// takes the existing radius-validation error path, never a panic/clamp.
+    pub fn validate(self) -> Result<Self, RenderError> {
+        let value = self.magnitude();
+        if !value.is_finite() || value <= 0.0 {
+            return Err(RenderError::InvalidClusterRadius {
+                radius: value as f64,
+            });
+        }
+        Ok(self)
+    }
+}
+
 /// Per-layer clustering configuration (AC-14). Behavior is Phase 2; the type is
 /// defined now.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClusterOptions {
-    /// Grid cell radius in pixels; must be positive & finite.
-    pub radius_px: f64,
+    /// Grid cell radius, in pixels or meters (AC-4); must be positive & finite.
+    pub radius: ClusterRadius,
     /// Zoom at/above which clustering stops (individual markers are shown).
     pub max_zoom: u32,
     /// Minimum members for a cluster to form; must be at least 2.
     pub min_points: usize,
+    /// Grouping algorithm to use (AC-15). A closed enum — always valid.
+    pub algorithm: ClusterAlgorithm,
 }
 
 impl Default for ClusterOptions {
     fn default() -> Self {
         Self {
-            radius_px: 60.0,
+            radius: ClusterRadius::default(),
             max_zoom: 16,
             min_points: 2,
+            algorithm: ClusterAlgorithm::default(),
         }
     }
 }
 
 impl ClusterOptions {
     pub fn validate(self) -> Result<Self, RenderError> {
-        if !self.radius_px.is_finite() || self.radius_px <= 0.0 {
-            return Err(RenderError::InvalidClusterRadius {
-                radius: self.radius_px,
-            });
-        }
+        self.radius.validate()?;
         validate_zoom_level(self.max_zoom).map_err(RenderError::from)?;
         if self.min_points < 2 {
             return Err(RenderError::InvalidClusterMinPoints {
@@ -466,15 +510,16 @@ impl ClusterOptions {
     }
 }
 
-/// Clustering algorithm selector (AC-15). Only `Grid` is implemented and exposed
-/// in Phase 0 — no dead public variant.
+/// Clustering algorithm selector (AC-15). `Radial` is the default; `Grid` stays
+/// selectable (mobile parity).
 ///
-/// `#[non_exhaustive]`: a smart/tree-based algorithm may be added in Phase 2
-/// without breaking downstream `match`.
+/// `#[non_exhaustive]`: a smart/tree-based algorithm may be added later without
+/// breaking downstream `match`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum ClusterAlgorithm {
     #[default]
+    Radial,
     Grid,
 }
 
@@ -499,8 +544,29 @@ pub struct ClusterStyle {
 impl Default for ClusterStyle {
     fn default() -> Self {
         Self {
-            point: DefaultPointStyle::default(),
-            size_buckets: Vec::new(),
+            // Backing base well above `DefaultPointStyle::size_px` (16 px) so a
+            // cluster rep is unambiguously larger than a regular marker (AC-1).
+            point: DefaultPointStyle {
+                size_px: 32.0,
+                ..DefaultPointStyle::default()
+            },
+            // Default count-driven tiers (small/medium/large by member count):
+            // denser clusters render larger, monotonically (AC-1). Every tier is
+            // > 16 px, so any cluster is larger than a regular marker.
+            size_buckets: vec![
+                ClusterSizeBucket {
+                    min_count: 2,
+                    size_px: 32.0,
+                },
+                ClusterSizeBucket {
+                    min_count: 10,
+                    size_px: 44.0,
+                },
+                ClusterSizeBucket {
+                    min_count: 50,
+                    size_px: 56.0,
+                },
+            ],
             count_text: TextStyle {
                 color: RgbaColor::WHITE,
                 ..TextStyle::default()
@@ -817,7 +883,16 @@ mod tests {
 
         assert!(matches!(
             ClusterOptions {
-                radius_px: 0.0,
+                radius: ClusterRadius::Pixels(0.0),
+                ..ClusterOptions::default()
+            }
+            .validate(),
+            Err(RenderError::InvalidClusterRadius { .. })
+        ));
+        // AC-6: an invalid Meters radius takes the same radius-validation path.
+        assert!(matches!(
+            ClusterOptions {
+                radius: ClusterRadius::Meters(-1.0),
                 ..ClusterOptions::default()
             }
             .validate(),
@@ -842,8 +917,76 @@ mod tests {
     }
 
     #[test]
-    fn cluster_algorithm_default_is_grid() {
-        assert_eq!(ClusterAlgorithm::default(), ClusterAlgorithm::Grid);
+    fn cluster_radius_default_is_pixels_60() {
+        // AC-4: Pixels is the default and equals today's default radius (60), so
+        // existing configs are behavior-preserving.
+        assert_eq!(ClusterRadius::default(), ClusterRadius::Pixels(60.0));
+        assert_eq!(ClusterOptions::default().radius, ClusterRadius::Pixels(60.0));
+    }
+
+    #[test]
+    fn cluster_radius_validate_rejects_non_finite_and_non_positive() {
+        // AC-6: both variants validated finite & strictly positive.
+        assert!(ClusterRadius::Pixels(60.0).validate().is_ok());
+        assert!(ClusterRadius::Meters(250.0).validate().is_ok());
+
+        for bad in [0.0, -5.0, f32::NAN, f32::INFINITY] {
+            assert!(matches!(
+                ClusterRadius::Pixels(bad).validate(),
+                Err(RenderError::InvalidClusterRadius { .. })
+            ));
+            assert!(matches!(
+                ClusterRadius::Meters(bad).validate(),
+                Err(RenderError::InvalidClusterRadius { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn default_cluster_style_is_larger_than_regular_marker() {
+        // AC-1: the default backing cluster size is unambiguously larger than a
+        // regular marker (DefaultPointStyle::size_px = 16), and default tiers exist.
+        let style = ClusterStyle::default();
+        assert!(
+            style.point.size_px > DefaultPointStyle::default().size_px,
+            "default cluster base ({}) must exceed the regular marker size ({})",
+            style.point.size_px,
+            DefaultPointStyle::default().size_px,
+        );
+        assert!(
+            !style.size_buckets.is_empty(),
+            "default cluster style ships count-driven size tiers"
+        );
+        // Every tier is strictly larger than a regular marker and the thresholds
+        // are strictly ascending with non-decreasing sizes (denser ⇒ larger).
+        let mut prev_count = 0usize;
+        let mut prev_size = 0.0_f32;
+        for bucket in &style.size_buckets {
+            assert!(bucket.min_count >= 2, "tiers apply to real clusters (≥2)");
+            assert!(
+                bucket.size_px > DefaultPointStyle::default().size_px,
+                "tier {} px must exceed the regular marker size",
+                bucket.size_px
+            );
+            assert!(bucket.min_count > prev_count, "ascending count thresholds");
+            assert!(bucket.size_px >= prev_size, "non-decreasing tier sizes");
+            prev_count = bucket.min_count;
+            prev_size = bucket.size_px;
+        }
+        assert!(style.validate().is_ok());
+    }
+
+    #[test]
+    fn cluster_algorithm_default_is_radial() {
+        assert_eq!(ClusterAlgorithm::default(), ClusterAlgorithm::Radial);
+    }
+
+    #[test]
+    fn cluster_options_default_algorithm_is_radial() {
+        assert_eq!(
+            ClusterOptions::default().algorithm,
+            ClusterAlgorithm::Radial
+        );
     }
 
     #[test]
