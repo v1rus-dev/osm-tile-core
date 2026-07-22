@@ -1022,6 +1022,19 @@ impl AndroidMapRenderer {
         self.send(RenderCommand::ClearMarkers);
     }
 
+    /// Remove specific markers by id (bulk). Complements `clear_markers` (which drops
+    /// everything) — the caller keeps the rest of the set. Unknown ids are silently
+    /// skipped on the worker. Fire-and-forget over the same channel as
+    /// `upsert_markers`; the store bump arms exactly one rebuild.
+    pub fn remove_markers(&self, ids: Vec<MarkerId>) {
+        self.send(RenderCommand::RemoveMarkers(ids));
+    }
+
+    /// Remove a single marker by id — convenience over [`Self::remove_markers`].
+    pub fn remove_marker(&self, id: MarkerId) {
+        self.send(RenderCommand::RemoveMarkers(vec![id]));
+    }
+
     /// Set the central cluster break-apart / merge animation config at runtime — one
     /// toggle for ALL clusters (Phase C). Fire-and-forget over the same
     /// `RenderCommand` channel as the other setters (mirroring `set_camera`); the
@@ -1137,6 +1150,10 @@ enum RenderCommand {
     },
     #[cfg(feature = "marker-render")]
     SetMarkerPositions(Vec<(MarkerId, f64, f64)>),
+    // Remove specific markers by id (single or bulk). Complements `ClearMarkers`
+    // (which drops everything) — the store's `remove` was previously unexposed.
+    #[cfg(feature = "marker-render")]
+    RemoveMarkers(Vec<MarkerId>),
     #[cfg(feature = "marker-render")]
     ClearMarkers,
     // Central cluster-animation control (Phase C, T-5). Mirrors `SetCamera`: a typed
@@ -1267,6 +1284,10 @@ impl std::fmt::Debug for RenderCommand {
                 .debug_tuple("SetMarkerPositions")
                 .field(positions)
                 .finish(),
+            #[cfg(feature = "marker-render")]
+            RenderCommand::RemoveMarkers(ids) => {
+                f.debug_tuple("RemoveMarkers").field(ids).finish()
+            }
             #[cfg(feature = "marker-render")]
             RenderCommand::ClearMarkers => f.write_str("ClearMarkers"),
             #[cfg(feature = "marker-render")]
@@ -2212,6 +2233,10 @@ impl RendererWorker {
                         self.apply_set_marker_positions(positions);
                     }
                     #[cfg(feature = "marker-render")]
+                    RenderCommand::RemoveMarkers(ids) => {
+                        self.apply_remove_markers(ids);
+                    }
+                    #[cfg(feature = "marker-render")]
                     RenderCommand::ClearMarkers => {
                         self.apply_clear_markers();
                     }
@@ -2314,6 +2339,22 @@ impl RendererWorker {
     #[cfg(feature = "marker-render")]
     fn apply_clear_markers(&mut self) {
         self.state.markers_mut().clear();
+        self.cancel_active_transition();
+        self.mark_markers_dirty();
+        self.mark_needs_render();
+    }
+
+    /// Remove specific markers by id, arming a rebuild so the shrunk set is re-uploaded.
+    /// `MarkerStore::remove` bumps the generation per real removal; the direct
+    /// `mark_markers_dirty` also covers an all-unknown-ids no-op. Removing markers is
+    /// structural (it changes the set the tweens were seeded against), so — like
+    /// `apply_clear_markers` — it cancels any in-flight transition, else the AC-25 zoom
+    /// gate could early-return and live tweens would keep animating deleted markers.
+    #[cfg(feature = "marker-render")]
+    fn apply_remove_markers(&mut self, ids: Vec<MarkerId>) {
+        for id in ids {
+            self.state.markers_mut().remove(id);
+        }
         self.cancel_active_transition();
         self.mark_markers_dirty();
         self.mark_needs_render();
@@ -6207,6 +6248,30 @@ mod tests {
             "second toggle deselects"
         );
         assert!(worker.markers_dirty);
+    }
+
+    #[cfg(feature = "marker-render")]
+    #[test]
+    fn remove_markers_drops_from_store_and_arms_dirty() {
+        // `apply_remove_markers` removes the named ids, leaves the rest, and bumps the
+        // store generation (arming exactly one rebuild). Unknown ids are skipped.
+        // (The command→worker channel is exercised manually in the desktop example.)
+        let mut worker = marker_worker();
+        worker.apply_upsert_markers(vec![test_marker(1), test_marker(2), test_marker(3)]);
+        assert!(worker.take_markers_dirty());
+        let gen_before = worker.state.markers().generation();
+
+        worker.apply_remove_markers(vec![2, 99]); // 99 is unknown → skipped
+
+        assert!(worker.state.markers().get(2).is_none(), "id 2 removed");
+        assert!(worker.state.markers().get(1).is_some(), "id 1 kept");
+        assert!(worker.state.markers().get(3).is_some(), "id 3 kept");
+        assert_eq!(worker.state.markers().len(), 2);
+        assert!(
+            worker.state.markers().generation() > gen_before,
+            "a real removal bumps the store generation"
+        );
+        assert!(worker.markers_dirty, "removal arms the rebuild gate");
     }
 
     #[cfg(feature = "marker-render")]

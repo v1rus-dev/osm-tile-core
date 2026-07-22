@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use osm_renderer::{
     ClusterOptions, ClusterRadius, DefaultPointStyle, GeoPoint, LayerId, Marker, MarkerFilter,
-    MarkerIcon, MarkerLayer, MarkerOptions, MarkerShape, RgbaColor,
+    MarkerIcon, MarkerId, MarkerLayer, MarkerOptions, MarkerShape, RgbaColor,
 };
 use osm_renderer::{CameraAnimation, RenderViewport, screen_to_geo};
 use osm_tile_engine::HitTarget;
@@ -904,6 +904,14 @@ const MARKER_STROKE_RANGE: std::ops::RangeInclusive<f32> = 0.0..=8.0;
 // up to TileId::MAX_ZOOM = 30, but 22 covers every zoom the demo reaches).
 const MARKER_ZOOM_MAX: u32 = 22;
 
+// User-pins layer (long-press drop/remove). A dedicated layer + kind kept separate
+// from the demo groups: its `ByKind(["pin"])` filter renders exactly the pins, never
+// clusters them, and draws them above the group layers.
+const PIN_LAYER_ID: &str = "user-pins";
+const PIN_KIND: &str = "pin";
+// z-index above every group layer (groups use z = ordinal, 1-based) so pins draw on top.
+const PIN_LAYER_Z: i32 = 1_000;
+
 /// How demo markers are scattered relative to the camera center.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum MarkerDistribution {
@@ -1070,6 +1078,10 @@ struct DesktopMap {
     next_marker_id: u64,
     // Monotonic ordinal for auto-naming new groups ("group-N").
     next_group_ordinal: usize,
+    // User-dropped pins (long-press on empty map), separate from the group sets.
+    // Included in `rebuild_all_markers` so a rebuild (zoom/cluster change, group
+    // respawn) preserves them; keyed lookups scan this small collection.
+    user_pins: Vec<Marker>,
 }
 
 impl DesktopMap {
@@ -1111,6 +1123,7 @@ impl DesktopMap {
             next_marker_id: 0,
             // "group-1" consumed ordinal 1, so the next added group is "group-2".
             next_group_ordinal: 2,
+            user_pins: Vec::new(),
         }
     }
 
@@ -1380,22 +1393,78 @@ impl DesktopMap {
     }
 
     // Client seam: a long-press delivers a MAP COORDINATE (`geo`) plus what is under it
-    // (`hit`); the client decides what to do — drop a marker, open a context menu, etc.
-    // This demo only reports it in the HUD.
-    //
-    // A client would ACT on the point here — e.g. an empty-map long-press could drop a
-    // marker at `geo`. This demo does NOT: its markers live in per-group `spawned` sets
-    // rendered via `ByKind([group.name])` layer filters and rebuilt from those sets by
-    // `rebuild_all_markers`, so a single ad-hoc pin has no kind-matching layer to render
-    // under and would be erased on the next rebuild. Adding one cleanly needs group /
-    // marker-CRUD management (no single-marker add seam yet) — out of scope here.
+    // (`hit`); the client decides what to do. This demo's client behavior:
+    //   - empty map        → drop a user pin at `geo`;
+    //   - on a user pin    → remove that pin;
+    //   - on a group marker→ report only (no destructive default);
+    //   - on a cluster     → report only.
+    // Every case is surfaced in the HUD so the delivered coordinate is visible.
     fn on_long_press(&mut self, geo: GeoPoint, hit: Option<HitTarget>) {
-        let under = match hit {
-            None => "empty".to_string(),
-            Some(HitTarget::Marker(id)) => format!("marker {id}"),
-            Some(HitTarget::Cluster { members }) => format!("cluster({})", members.len()),
+        self.last_long_press = Some(match hit {
+            None => match self.drop_pin(geo) {
+                Some(id) => format!("dropped pin {id} at {:.5}, {:.5}", geo.lat, geo.lon),
+                None => format!("{:.5}, {:.5} [empty]", geo.lat, geo.lon),
+            },
+            Some(HitTarget::Marker(id)) if self.is_user_pin(id) => {
+                self.remove_pin(id);
+                format!("removed pin {id}")
+            }
+            Some(HitTarget::Marker(id)) => {
+                format!("{:.5}, {:.5} [marker {id}]", geo.lat, geo.lon)
+            }
+            Some(HitTarget::Cluster { members }) => {
+                format!("{:.5}, {:.5} [cluster({})]", geo.lat, geo.lon, members.len())
+            }
+        });
+    }
+
+    // Whether `id` is one of the user-dropped pins (vs a group marker).
+    fn is_user_pin(&self, id: MarkerId) -> bool {
+        self.user_pins.iter().any(|marker| marker.id == id)
+    }
+
+    // Drop a user pin at `geo`: build a distinct-styled `kind = "pin"` marker with a
+    // fresh id, upsert it (renders immediately under the pins layer) and track it in
+    // `user_pins` (so `rebuild_all_markers` preserves it). Returns the new id, or
+    // `None` if the marker fails to build (logged, never panics).
+    fn drop_pin(&mut self, geo: GeoPoint) -> Option<MarkerId> {
+        let id = self.next_marker_id;
+        self.next_marker_id += 1;
+        // Distinct look vs the demo groups: a magenta pin with a white stroke.
+        let style = DefaultPointStyle {
+            shape: MarkerShape::Pin,
+            color: RgbaColor([230, 30, 120, 255]),
+            size_px: 24.0,
+            stroke_width_px: 2.0,
+            stroke_color: RgbaColor::WHITE,
         };
-        self.last_long_press = Some(format!("{:.5}, {:.5} [{under}]", geo.lat, geo.lon));
+        let options = MarkerOptions {
+            kind: PIN_KIND.to_owned(),
+            icon: MarkerIcon::Default(style),
+            min_zoom: 0,
+            max_zoom: MARKER_ZOOM_MAX,
+            ..MarkerOptions::default()
+        };
+        let marker = match Marker::new(id, geo, options) {
+            Ok(marker) => marker,
+            Err(error) => {
+                log::warn!("failed to build pin {id}: {error}");
+                return None;
+            }
+        };
+        if let Some(renderer) = self.renderer.as_ref() {
+            renderer.upsert_markers(vec![marker.clone()]);
+        }
+        self.user_pins.push(marker);
+        Some(id)
+    }
+
+    // Remove a user pin by id from both the tracking collection and the store.
+    fn remove_pin(&mut self, id: MarkerId) {
+        self.user_pins.retain(|marker| marker.id != id);
+        if let Some(renderer) = self.renderer.as_ref() {
+            renderer.remove_marker(id);
+        }
     }
 
     // Run one egui frame on the main thread: collect input, build the UI (which
@@ -1865,16 +1934,21 @@ impl DesktopMap {
             return;
         };
         renderer.clear_markers();
+        // Groups + user pins go through the SAME store, so both must be re-upserted
+        // here — otherwise a rebuild (zoom/cluster change, group respawn) would erase
+        // the pins. This is the anti-clobber fix for long-press-dropped pins.
         let all: Vec<Marker> = self
             .marker_groups
             .iter()
             .flat_map(|group| group.spawned.iter().cloned())
+            .chain(self.user_pins.iter().cloned())
             .collect();
         renderer.upsert_markers(all);
     }
 
-    // Push every group's marker layer to the renderer. `set_marker_layer` is
-    // add-or-replace (matched by LayerId), so re-sending is idempotent.
+    // Push every group's marker layer plus the user-pins layer to the renderer.
+    // `set_marker_layer` is add-or-replace (matched by LayerId), so re-sending is
+    // idempotent.
     fn sync_marker_layers(&self) {
         let Some(renderer) = self.renderer.as_ref() else {
             return;
@@ -1884,6 +1958,26 @@ impl DesktopMap {
                 renderer.set_marker_layer(layer);
             }
         }
+        if let Some(layer) = Self::pins_layer() {
+            renderer.set_marker_layer(layer);
+        }
+    }
+
+    // The dedicated user-pins layer: `ByKind(["pin"])` so it renders exactly the
+    // long-press pins, no clustering (pins stay individual), z above the groups. Pins
+    // carry their own distinct point style on each Marker (built in `drop_pin`).
+    fn pins_layer() -> Option<MarkerLayer> {
+        let layer_id = match LayerId::new(PIN_LAYER_ID) {
+            Ok(id) => id,
+            Err(error) => {
+                log::warn!("invalid pins layer id: {error}");
+                return None;
+            }
+        };
+        let mut layer = MarkerLayer::new(layer_id, PIN_LAYER_Z);
+        layer.filter = MarkerFilter::ByKind(BTreeSet::from([PIN_KIND.to_owned()]));
+        // No `layer.cluster` set → pins are never clustered.
+        Some(layer)
     }
 
     // Spawn / respawn one group: a fresh batch at the current camera replaces its
@@ -1944,14 +2038,13 @@ impl DesktopMap {
         self.rebuild_all_markers();
     }
 
-    // Clear every group's markers (keeps the group rows and their layers).
+    // Clear every group's markers (keeps the group rows and their layers). User pins
+    // are NOT a group, so they survive — rebuild from the (now empty) groups + pins.
     fn clear_all_groups(&mut self) {
         for group in &mut self.marker_groups {
             group.spawned.clear();
         }
-        if let Some(renderer) = self.renderer.as_ref() {
-            renderer.clear_markers();
-        }
+        self.rebuild_all_markers();
     }
 
     // Add a new group with an auto name from `next_group_ordinal` and register
