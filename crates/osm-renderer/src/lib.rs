@@ -12,7 +12,7 @@ pub mod marker_style;
 pub mod render_state;
 pub mod tile_plan;
 
-pub use anim::{ClusterAnimationConfig, ease, lerp_z0};
+pub use anim::{ClusterAnimationConfig, MarkerInterpolationConfig, ease, lerp_z0};
 pub use camera::{
     CameraAnimation, MapCamera, RenderViewport, VisibleTile, position_tile, project_geo_to_screen,
     screen_to_geo, visible_tiles,
