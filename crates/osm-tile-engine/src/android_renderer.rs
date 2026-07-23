@@ -224,7 +224,11 @@ const DEFAULT_MAX_ZOOM_DISTANCE_TO_KEEP: u8 = 2;
 const TARGET_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const CAMERA_IDLE_PREFETCH_DELAY: Duration = Duration::from_millis(250);
 const TELEMETRY_LOG_INTERVAL: Duration = Duration::from_secs(1);
-const MOVING_UPLOADS_PER_FRAME: usize = 1;
+// 4/frame during motion matches the rate the urgent path (URGENT_UPLOADS_PER_FRAME)
+// already sustains for priority <= Fallback tiles, so the pipeline is known to
+// handle it: at avg_upload ~0.9ms that is ~3.6ms/frame (~22% of the 16ms budget).
+// Raised from 1 to cut the tile-arrival tail after motion.
+const MOVING_UPLOADS_PER_FRAME: usize = 4;
 const IDLE_UPLOADS_PER_FRAME: usize = 2;
 const URGENT_UPLOADS_PER_FRAME: usize = 4;
 const RECENT_TILE_HISTORY_LIMIT: usize = 32;
@@ -1598,6 +1602,12 @@ struct RendererWorker {
     telemetry: TileTelemetry,
     cache_limits: TileCacheLimits,
     last_visible_zoom: Option<u32>,
+    // Integer visible-tile set from the previous planned frame. The request
+    // generation is bumped only when this set changes (in `render_frame`), not on
+    // every camera delta — a continuous pinch/pan within one integer zoom level
+    // keeps the set fixed, so still-pending tiles are not re-emitted every frame
+    // (avoids the scheduler request-storm). See the bump site in `render_frame`.
+    last_plan_visible_ids: HashSet<TileId>,
     // Plan size / cap from the most recent `build_tile_request_plan`, published
     // into each telemetry snapshot for the HUD.
     last_plan_size: usize,
@@ -2070,6 +2080,7 @@ impl RendererWorker {
             telemetry: TileTelemetry::default(),
             cache_limits: TileCacheLimits::default(),
             last_visible_zoom: None,
+            last_plan_visible_ids: HashSet::new(),
             last_plan_size: 0,
             last_plan_cap: 0,
             protected_tile_ids: HashSet::new(),
@@ -3452,7 +3463,13 @@ impl RendererWorker {
         self.update_camera_velocity_hint(camera);
         match self.state.set_camera(camera) {
             Ok(()) => {
-                self.request_generation = self.request_generation.saturating_add(1);
+                // The request generation is intentionally NOT bumped here. A
+                // pinch/pan sends a new camera every frame while staying within one
+                // integer zoom level (same integer visible-tile SET); bumping per
+                // camera delta re-emitted every still-pending tile each frame (see
+                // should_refresh_pending_tile) and thrashed the scheduler. The bump
+                // now happens in render_frame only when the integer visible set
+                // actually changes.
                 self.update_camera_motion(camera);
                 self.telemetry.camera_updates_applied += 1;
                 // Refresh the published hit transform: a camera-only move performs no
@@ -3572,6 +3589,18 @@ impl RendererWorker {
             .as_ref()
             .map(|tiles| tiles.iter().map(|tile| tile.id).collect::<HashSet<_>>())
             .unwrap_or_default();
+        // Bump the request generation only when the INTEGER visible-tile set
+        // changes — the single trigger that requires still-pending in-plan tiles to
+        // re-emit with a fresh generation (see should_refresh_pending_tile). Using
+        // the integer set (not the plan set, which carries velocity look-ahead that
+        // jitters every frame) keeps the generation stable within a zoom level, so a
+        // continuous pinch/pan no longer restarts every pending request each frame.
+        // Must run before build_tile_request_plan/ensure_planned_tiles below read
+        // self.request_generation.
+        if visible_tile_ids != self.last_plan_visible_ids {
+            self.request_generation = self.request_generation.saturating_add(1);
+            self.last_plan_visible_ids = visible_tile_ids.clone();
+        }
         if let Some(visible_tiles) = visible_tiles.as_ref() {
             let request_plan = self.build_tile_request_plan(visible_tiles);
             self.protected_tile_ids = request_plan.tiles().iter().map(|tile| tile.id).collect();
@@ -6539,6 +6568,77 @@ mod tests {
 
         assert!(worker.should_keep_late_tile(tile(3, 4, 4)));
         assert!(!worker.should_keep_late_tile(tile(8, 0, 0)));
+    }
+
+    // Fix 1 regression: the request generation must bump only when the integer
+    // visible-tile SET changes, not on every camera delta. Pre-fix,
+    // apply_pending_camera bumped the generation on every camera change, which
+    // re-emitted every still-pending tile each frame during a continuous
+    // pinch/pan (scheduler request-storm). Here several distinct sub-tile pans
+    // that keep the integer visible set fixed must produce NO extra bump, while a
+    // camera move that changes the visible set must bump exactly once.
+    #[test]
+    fn generation_bumps_only_when_integer_visible_set_changes() {
+        // Keep the tile-request receiver alive so ensure_planned_tiles' sends
+        // during render_frame don't fail on a closed channel.
+        let (tx, _rx) = mpsc::channel();
+        let mut state = RenderState::new();
+        state
+            .layers_mut()
+            .add_or_replace(MapLayer::Tile(TileLayer::new(
+                LayerId::new(DEFAULT_TILE_LAYER_ID).unwrap(),
+                "http://example.invalid/{z}/{x}/{y}.png",
+                0,
+            )))
+            .unwrap();
+        state
+            .set_viewport(RenderViewport::new(512, 512, 1.0).unwrap())
+            .unwrap();
+        // Center well inside a single z4 tile in both axes (equator/prime-meridian
+        // sit on tile boundaries, where a sub-tile pan could legitimately flip the
+        // edge set); the tiny pans below stay inside this tile.
+        state
+            .set_camera(MapCamera::new(40.0, 5.0, 4.0).unwrap())
+            .unwrap();
+        let mut worker = RendererWorker::new(
+            state,
+            tx,
+            TileFormat::Raster,
+            Arc::new(Mutex::new(TelemetrySnapshot::default())),
+            PipelineTelemetry::new(),
+            None,
+        );
+
+        // First planned frame establishes the baseline visible set → one bump.
+        worker.render_frame();
+        let gen_after_first = worker.request_generation;
+        assert!(
+            gen_after_first > 0,
+            "first frame with a visible set must bump the generation once"
+        );
+
+        // Distinct sub-tile pans at the same integer zoom: the integer visible set
+        // is unchanged, so the generation must not move. Pre-fix each of these
+        // bumped the generation in apply_pending_camera.
+        for (dlat, dlon) in [(0.001, 0.001), (-0.001, 0.002), (0.002, -0.001)] {
+            worker.pending_camera = Some(MapCamera::new(40.0 + dlat, 5.0 + dlon, 4.0).unwrap());
+            worker.apply_pending_camera();
+            worker.render_frame();
+        }
+        assert_eq!(
+            worker.request_generation, gen_after_first,
+            "sub-tile pans keep the integer visible set fixed → no extra generation bumps"
+        );
+
+        // A camera move to a far region changes the visible set → exactly one bump.
+        worker.pending_camera = Some(MapCamera::new(-30.0, 150.0, 4.0).unwrap());
+        worker.apply_pending_camera();
+        worker.render_frame();
+        assert_eq!(
+            worker.request_generation,
+            gen_after_first + 1,
+            "a real visible-set change must bump the generation exactly once"
+        );
     }
 
     // --- Marker commands + `markers_dirty` gate (AC-25) --------------------
