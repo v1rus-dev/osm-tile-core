@@ -4911,7 +4911,46 @@ impl GpuSurface {
                 apply_limit_buckets: false,
             }))
             .map_err(|error| error.to_string())?;
-        let required_limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+        let adapter_limits = adapter.limits();
+        let mut required_limits =
+            wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits.clone());
+        // The engine uses no compute pipelines and no storage buffers/textures, but
+        // downlevel_defaults() still requests compute limits (e.g.
+        // max_compute_workgroups_per_dimension = 65535) and storage limits (e.g.
+        // max_storage_buffer_binding_size = 128 MiB) that the Android emulator's GLES
+        // adapter does not grant (it reports these as low as 0), which fails request_device
+        // and leaves the map black. Clamp these (unused) limits down to what the adapter
+        // actually reports; real devices already meet or exceed what the renderer needs.
+        required_limits.max_compute_workgroups_per_dimension = required_limits
+            .max_compute_workgroups_per_dimension
+            .min(adapter_limits.max_compute_workgroups_per_dimension);
+        required_limits.max_compute_invocations_per_workgroup = required_limits
+            .max_compute_invocations_per_workgroup
+            .min(adapter_limits.max_compute_invocations_per_workgroup);
+        required_limits.max_compute_workgroup_size_x = required_limits
+            .max_compute_workgroup_size_x
+            .min(adapter_limits.max_compute_workgroup_size_x);
+        required_limits.max_compute_workgroup_size_y = required_limits
+            .max_compute_workgroup_size_y
+            .min(adapter_limits.max_compute_workgroup_size_y);
+        required_limits.max_compute_workgroup_size_z = required_limits
+            .max_compute_workgroup_size_z
+            .min(adapter_limits.max_compute_workgroup_size_z);
+        required_limits.max_compute_workgroup_storage_size = required_limits
+            .max_compute_workgroup_storage_size
+            .min(adapter_limits.max_compute_workgroup_storage_size);
+        required_limits.max_storage_buffer_binding_size = required_limits
+            .max_storage_buffer_binding_size
+            .min(adapter_limits.max_storage_buffer_binding_size);
+        required_limits.max_storage_buffers_per_shader_stage = required_limits
+            .max_storage_buffers_per_shader_stage
+            .min(adapter_limits.max_storage_buffers_per_shader_stage);
+        required_limits.max_storage_textures_per_shader_stage = required_limits
+            .max_storage_textures_per_shader_stage
+            .min(adapter_limits.max_storage_textures_per_shader_stage);
+        required_limits.max_dynamic_storage_buffers_per_pipeline_layout = required_limits
+            .max_dynamic_storage_buffers_per_pipeline_layout
+            .min(adapter_limits.max_dynamic_storage_buffers_per_pipeline_layout);
         let (device, queue) = runtime
             .block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("osm-map-renderer-device"),
