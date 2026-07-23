@@ -836,7 +836,9 @@ impl MarkerPipeline {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("osm-marker-shader"),
-            source: wgpu::ShaderSource::Wgsl(MARKER_SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{}{}", srgb_encode_prelude(format.is_srgb()), MARKER_SHADER).into(),
+            ),
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("osm-marker-pipeline"),
@@ -1125,6 +1127,36 @@ impl MarkerPipeline {
 /// Marker WGSL. Vertex: camera transform from raw scalars (reusing the NDC
 /// `ViewRotation` terms) → billboard quad in screen space after rotation → NDC;
 /// per-instance `[min_zoom, max_zoom]` gating collapses out-of-range instances to a
+// sRGB-encode prelude injected ahead of the marker fragment shader. Colors are in
+// LINEAR space; a desktop sRGB render target hardware-encodes linear->sRGB on store
+// (identity variant here), while the Android GL backend has only NON-sRGB swapchain
+// formats and no SURFACE_VIEW_FORMATS support, so the OETF variant reproduces the
+// missing encode in-shader. Alpha passes through (hardware sRGB targets encode RGB
+// only). Kept local to this module so a `marker-render`-only build (without the
+// `android_renderer` module) still compiles; mirrors the copy in `android_renderer`.
+const SRGB_ENCODE_OETF: &str = r#"
+fn encode_srgb(color: vec4<f32>) -> vec4<f32> {
+    let rgb = max(color.rgb, vec3<f32>(0.0));
+    let lo = rgb * 12.92;
+    let hi = 1.055 * pow(rgb, vec3<f32>(1.0 / 2.4)) - 0.055;
+    let cutoff = rgb <= vec3<f32>(0.0031308);
+    return vec4<f32>(select(hi, lo, cutoff), color.a);
+}
+"#;
+const SRGB_ENCODE_IDENTITY: &str = r#"
+fn encode_srgb(color: vec4<f32>) -> vec4<f32> { return color; }
+"#;
+
+/// The `encode_srgb` WGSL prelude for the marker pipeline's target format: identity
+/// when the target is sRGB (hardware encodes), the sRGB OETF when it is not.
+fn srgb_encode_prelude(target_is_srgb: bool) -> &'static str {
+    if target_is_srgb {
+        SRGB_ENCODE_IDENTITY
+    } else {
+        SRGB_ENCODE_OETF
+    }
+}
+
 /// degenerate offscreen quad (AC-5). Fragment: procedural SDF (circle/square/
 /// triangle/pin) with fill + stroke + antialiased edge, output premultiplied.
 const MARKER_SHADER: &str = r#"
@@ -1278,7 +1310,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let a = mix(in.color.a, in.stroke_color.a, stroke_mix);
 
     let out_a = coverage * a * alpha;
-    return vec4<f32>(rgb * out_a, out_a); // premultiplied
+    // encode_srgb (injected prelude) is the identity on an sRGB target (desktop, the
+    // hardware encodes) and the sRGB OETF on a non-sRGB target (Android GL). It
+    // encodes the premultiplied RGB — the same value a hardware sRGB target would
+    // encode on store — so the two paths match.
+    return encode_srgb(vec4<f32>(rgb * out_a, out_a)); // premultiplied
 }
 "#;
 

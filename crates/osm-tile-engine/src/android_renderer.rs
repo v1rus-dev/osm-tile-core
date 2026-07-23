@@ -101,7 +101,9 @@ fn vs_main(
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    return textureSample(tile_texture, tile_sampler, in.uv);
+    // encode_srgb (injected prelude) is the identity on an sRGB target (desktop, the
+    // hardware encodes) and the sRGB OETF on a non-sRGB target (Android GL).
+    return encode_srgb(textureSample(tile_texture, tile_sampler, in.uv));
 }
 "#;
 const TEXTURED_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
@@ -146,7 +148,8 @@ fn vs_main(
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    return in.color;
+    // See TILE_SHADER: identity on an sRGB target, sRGB OETF on a non-sRGB target.
+    return encode_srgb(in.color);
 }
 "#;
 #[cfg(feature = "vector")]
@@ -157,6 +160,62 @@ const VECTOR_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
 // Verified against naga's uniform layout for the shader's `TileTransform`.
 #[cfg(feature = "vector")]
 const TILE_TRANSFORM_SIZE: u64 = 32;
+
+// sRGB-encode prelude injected ahead of every fragment shader. All shader colors are
+// authored/sampled in LINEAR space, so the render target must re-encode linear->sRGB
+// on store to look correct. A desktop sRGB surface format does this in hardware — the
+// reference path — so there `encode_srgb` is the identity to avoid a double encode.
+// The Android GL backend exposes only NON-sRGB swapchain formats and does not support
+// the SURFACE_VIEW_FORMATS downlevel flag, so neither an sRGB surface nor an sRGB view
+// of the swapchain is available; the OETF variant reproduces the missing hardware
+// encode. Alpha is passed through (hardware sRGB targets encode RGB only). Which
+// variant is prepended is chosen per pipeline from its target format's `is_srgb()`.
+// (Blending on the non-sRGB path happens in sRGB space rather than the desktop's
+// linear space; for opaque raster tiles this is a no-op, and only marker AA edges
+// differ sub-perceptibly.)
+const SRGB_ENCODE_OETF: &str = r#"
+fn encode_srgb(color: vec4<f32>) -> vec4<f32> {
+    let rgb = max(color.rgb, vec3<f32>(0.0));
+    let lo = rgb * 12.92;
+    let hi = 1.055 * pow(rgb, vec3<f32>(1.0 / 2.4)) - 0.055;
+    let cutoff = rgb <= vec3<f32>(0.0031308);
+    return vec4<f32>(select(hi, lo, cutoff), color.a);
+}
+"#;
+const SRGB_ENCODE_IDENTITY: &str = r#"
+fn encode_srgb(color: vec4<f32>) -> vec4<f32> { return color; }
+"#;
+
+/// The `encode_srgb` WGSL prelude for a pipeline whose target `is_srgb` state is
+/// given: identity when the target is sRGB (hardware encodes), the sRGB OETF when it
+/// is not (Android GL). Prepended to each fragment shader's source.
+pub(crate) fn srgb_encode_prelude(target_is_srgb: bool) -> &'static str {
+    if target_is_srgb {
+        SRGB_ENCODE_IDENTITY
+    } else {
+        SRGB_ENCODE_OETF
+    }
+}
+
+/// Apply the sRGB OETF to a clear color's RGB (alpha untouched), matching the
+/// in-shader `encode_srgb` for the clear pass, which bypasses the fragment shader.
+/// Used only on the non-sRGB (Android GL) path.
+fn srgb_encode_color(color: wgpu::Color) -> wgpu::Color {
+    fn encode(c: f64) -> f64 {
+        let c = c.max(0.0);
+        if c <= 0.003_130_8 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        }
+    }
+    wgpu::Color {
+        r: encode(color.r),
+        g: encode(color.g),
+        b: encode(color.b),
+        a: color.a,
+    }
+}
 
 const MB: usize = 1024 * 1024;
 const DEFAULT_RAM_TILE_CACHE_LIMIT_BYTES: usize = 96 * MB;
@@ -1813,6 +1872,15 @@ struct GpuSurface {
     #[cfg(feature = "marker-render")]
     marker_origin_z0: (f64, f64),
     config: Option<wgpu::SurfaceConfiguration>,
+    // The surface format the pipelines were built against (sRGB-preferring; see
+    // `new`). `configure` forces the swapchain `config.format` to this SAME value so
+    // the swapchain texture format and every pipeline's `ColorTargetState.format`
+    // can never diverge (`get_default_config` would otherwise pick `formats[0]`).
+    surface_format: wgpu::TextureFormat,
+    // Whether the swapchain surface format is sRGB (desktop). When false (Android
+    // GL), the shaders apply the sRGB OETF and the clear color is pre-encoded, since
+    // the hardware performs no linear->sRGB encode on a non-sRGB target.
+    surface_is_srgb: bool,
     // Optional per-frame overlay composited into the map frame (desktop HUD).
     #[cfg(not(target_os = "android"))]
     overlay: Option<Box<dyn FrameOverlay>>,
@@ -4961,12 +5029,27 @@ impl GpuSurface {
                 trace: wgpu::Trace::Off,
             }))
             .map_err(|error| error.to_string())?;
-        let surface_format = surface
-            .get_capabilities(&adapter)
+        // The swapchain surface config format. Prefer an sRGB format when the backend
+        // exposes one: desktop (Vulkan/Metal) does (e.g. Bgra8UnormSrgb), which makes
+        // the render target hardware-encode linear->sRGB — the correct reference path.
+        // The Android GL backend exposes ONLY non-sRGB swapchain formats (empirically
+        // [Rgba8Unorm, Bgra8Unorm, Rgba16Float]) and does not support
+        // SURFACE_VIEW_FORMATS, so neither an sRGB surface nor an sRGB view of it is
+        // possible; `find` returns None and we keep `formats.first()`. On that
+        // non-sRGB path the shaders apply the sRGB OETF themselves (see `encode_srgb`).
+        let caps = surface.get_capabilities(&adapter);
+        let surface_format = caps
             .formats
-            .first()
+            .iter()
             .copied()
+            .find(|format| format.is_srgb())
+            .or_else(|| caps.formats.first().copied())
             .ok_or_else(|| "surface reported no supported formats".to_owned())?;
+        // When the render target is NOT an sRGB format the hardware does no linear->
+        // sRGB encode on store, so the fragment shaders must apply it manually to
+        // match the desktop sRGB-target reference. On an sRGB target this is `false`
+        // and the injected `encode_srgb` is the identity (no double encode).
+        let surface_is_srgb = surface_format.is_srgb();
         let tile_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("osm-map-renderer-tile-bind-group-layout"),
@@ -4996,7 +5079,9 @@ impl GpuSurface {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("osm-map-renderer-tile-shader"),
-            source: wgpu::ShaderSource::Wgsl(TILE_SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{}{}", srgb_encode_prelude(surface_is_srgb), TILE_SHADER).into(),
+            ),
         });
         let tile_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("osm-map-renderer-tile-sampler"),
@@ -5071,7 +5156,9 @@ impl GpuSurface {
                 });
             let vector_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("osm-map-renderer-vector-shader"),
-                source: wgpu::ShaderSource::Wgsl(VECTOR_SHADER.into()),
+                source: wgpu::ShaderSource::Wgsl(
+                    format!("{}{}", srgb_encode_prelude(surface_is_srgb), VECTOR_SHADER).into(),
+                ),
             });
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("osm-map-renderer-vector-pipeline"),
@@ -5127,7 +5214,8 @@ impl GpuSurface {
         );
 
         // The instanced marker pipeline shares the swapchain format so its pass
-        // composites over the tile/vector passes with `LoadOp::Load`.
+        // composites over the tile/vector passes with `LoadOp::Load`. It derives the
+        // same in-shader sRGB-encode decision from that format (see `encode_srgb`).
         #[cfg(feature = "marker-render")]
         let markers = crate::marker_render::MarkerPipeline::new(&device, surface_format);
 
@@ -5163,6 +5251,8 @@ impl GpuSurface {
             #[cfg(feature = "marker-render")]
             marker_origin_z0: (0.0, 0.0),
             config: None,
+            surface_format,
+            surface_is_srgb,
             #[cfg(not(target_os = "android"))]
             overlay: None,
             _surface_source: source,
@@ -5182,11 +5272,25 @@ impl GpuSurface {
             return;
         };
 
+        // `get_default_config` picks `caps.formats[0]`, which has NO sRGB preference,
+        // whereas the pipelines were built for the sRGB-preferring `surface_format`
+        // resolved in `new` (see there). Force the swapchain to that SAME format so
+        // the swapchain texture format and the pipelines' `ColorTargetState.format`
+        // cannot diverge on any backend/driver that orders formats differently — a
+        // mismatch is a wgpu validation error at render. `surface_format` was chosen
+        // from `caps.formats`, so it is always a valid surface format.
+        config.format = self.surface_format;
+
         // The desktop egui overlay renders into a non-sRGB view of the swapchain
         // to avoid double gamma correction (see `render`); the map path keeps
         // rendering into the sRGB `config.format` view unchanged. Whitelist the
         // stripped format so that non-sRGB view is allowed. Harmless on Android
         // (no overlay), but gated to keep the Android surface config untouched.
+        //
+        // Android note: the GL backend does NOT support the SURFACE_VIEW_FORMATS
+        // downlevel flag, so a `view_formats` whitelist here would fail
+        // `Surface::configure` outright. The Android sRGB correction is therefore
+        // done in-shader (see `encode_srgb`), not via a swapchain view.
         #[cfg(not(target_os = "android"))]
         if config.format.is_srgb() {
             config.view_formats = vec![config.format.remove_srgb_suffix()];
@@ -5392,9 +5496,24 @@ impl GpuSurface {
             }
         };
 
+        // The map renders straight into the swapchain's own format. On desktop that
+        // format is sRGB, so the hardware performs the linear->sRGB encode. On Android
+        // (GL) it is non-sRGB and the fragment shaders do the encode themselves (see
+        // `encode_srgb`) — the swapchain format could not be an sRGB one nor viewed as
+        // sRGB (no SURFACE_VIEW_FORMATS on the GL backend).
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        // The clear color is authored in linear space (like every color the shaders
+        // emit). A desktop sRGB render target hardware-encodes it linear->sRGB; a
+        // non-sRGB target (Android GL) stores it raw, which would show a too-dark
+        // background. Match desktop by pre-encoding the clear color on the non-sRGB
+        // path (mirrors the in-shader `encode_srgb`, which the clear pass bypasses).
+        let clear_color = if self.surface_is_srgb {
+            CLEAR_COLOR
+        } else {
+            srgb_encode_color(CLEAR_COLOR)
+        };
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -5407,7 +5526,7 @@ impl GpuSurface {
                     view: &view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                        load: wgpu::LoadOp::Clear(clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
@@ -6228,6 +6347,56 @@ mod tests {
         assert!(!cache.contains_key(&old));
         assert!(cache.contains_key(&protected));
         assert!(cache.contains_key(&recent));
+    }
+
+    #[test]
+    fn srgb_encode_color_matches_oetf() {
+        let eps = 1e-9;
+        // Endpoints: 0 -> 0, 1 -> 1 (OETF fixes both).
+        let black = srgb_encode_color(wgpu::Color::BLACK);
+        assert!((black.r - 0.0).abs() < eps);
+        let white = srgb_encode_color(wgpu::Color {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        });
+        assert!((white.r - 1.0).abs() < eps);
+
+        // Mid value: exact expected from 1.055 * 0.5^(1/2.4) - 0.055.
+        let mid = srgb_encode_color(wgpu::Color {
+            r: 0.5,
+            g: 0.5,
+            b: 0.5,
+            a: 1.0,
+        });
+        assert!((mid.r - 0.735_356_983_052_449_5).abs() < eps);
+
+        // Continuity across the piecewise cutoff (0.0031308): the linear branch just
+        // below and the power branch just above meet to well within 1e-6.
+        let cutoff = 0.003_130_8;
+        let below = srgb_encode_color(wgpu::Color {
+            r: cutoff - 1e-9,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        });
+        let above = srgb_encode_color(wgpu::Color {
+            r: cutoff + 1e-9,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        });
+        assert!((below.r - above.r).abs() < 1e-6);
+
+        // Alpha passes through unchanged (hardware sRGB targets encode RGB only).
+        let alpha = srgb_encode_color(wgpu::Color {
+            r: 0.25,
+            g: 0.5,
+            b: 0.75,
+            a: 0.37,
+        });
+        assert_eq!(alpha.a, 0.37);
     }
 
     #[test]
