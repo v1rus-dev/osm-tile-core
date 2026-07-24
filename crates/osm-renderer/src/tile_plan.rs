@@ -27,6 +27,13 @@ pub struct TilePlanOptions {
     /// tiles after the priority sort, so the plan can be kept within the RAM tile
     /// cache's capacity — see the truncation site in `plan_tile_loads`.
     pub max_plan_tiles: Option<usize>,
+    /// Max zoom of the tile source being planned for. Prefetch tiers
+    /// (child/periphery/look-ahead) are skipped for any tile whose `z` exceeds
+    /// this — requesting past the source's `max_zoom` yields permanent 404s.
+    /// Visible/fallback (parent) tiles are never capped. Defaults to
+    /// [`MAX_ZOOM`] so callers that don't set it keep the prior unbounded
+    /// behavior.
+    pub source_max_zoom: u32,
 }
 
 impl Default for TilePlanOptions {
@@ -43,6 +50,7 @@ impl Default for TilePlanOptions {
             look_ahead_max_depth_tiles: 3,
             look_ahead_half_width_tiles: 1,
             max_plan_tiles: None,
+            source_max_zoom: MAX_ZOOM,
         }
     }
 }
@@ -95,16 +103,28 @@ pub fn plan_tile_loads(visible_tiles: &[VisibleTile], options: TilePlanOptions) 
     }
 
     add_parent_fallbacks(&mut planned, visible_tiles, options.parent_fallback_levels);
-    add_periphery(&mut planned, bounds, options.offscreen_buffer_multiplier);
-    add_look_ahead(&mut planned, bounds, options);
+    // Periphery and look-ahead sit at the visible zoom (`bounds.zoom`); skip both
+    // entirely when that already exceeds the source's max zoom — every generated
+    // tile would 404.
+    if bounds.zoom <= options.source_max_zoom {
+        add_periphery(&mut planned, bounds, options.offscreen_buffer_multiplier);
+        add_look_ahead(&mut planned, bounds, options);
+    }
     if !options.moving {
         add_idle_children(
             &mut planned,
             visible_tiles,
             options.idle_child_prefetch_levels,
+            options.source_max_zoom,
         );
     } else if options.zoom_fraction >= options.moving_child_prefetch_threshold {
-        add_children(&mut planned, visible_tiles, 1, TilePlanPriority::LookAhead);
+        add_children(
+            &mut planned,
+            visible_tiles,
+            1,
+            TilePlanPriority::LookAhead,
+            options.source_max_zoom,
+        );
     }
 
     let mut tiles = planned
@@ -308,8 +328,15 @@ fn add_idle_children(
     planned: &mut HashMap<TileId, TilePlanPriority>,
     visible_tiles: &[VisibleTile],
     levels: u32,
+    source_max_zoom: u32,
 ) {
-    add_children(planned, visible_tiles, levels, TilePlanPriority::Child);
+    add_children(
+        planned,
+        visible_tiles,
+        levels,
+        TilePlanPriority::Child,
+        source_max_zoom,
+    );
 }
 
 fn add_children(
@@ -317,17 +344,21 @@ fn add_children(
     visible_tiles: &[VisibleTile],
     levels: u32,
     priority: TilePlanPriority,
+    source_max_zoom: u32,
 ) {
     if levels == 0 {
         return;
     }
 
+    // Clamp against both the absolute ceiling and the source's own max zoom:
+    // requesting children past the source's `max_zoom` yields permanent 404s.
+    let ceiling = source_max_zoom.min(MAX_ZOOM);
     for tile in visible_tiles {
         for level in 1..=levels {
             let Some(child_zoom) = tile.id.z.checked_add(level) else {
                 continue;
             };
-            if child_zoom > MAX_ZOOM {
+            if child_zoom > ceiling {
                 continue;
             }
             let scale = 1_u32 << level;
@@ -609,6 +640,51 @@ mod tests {
             planned.priority,
             TilePlanPriority::Visible | TilePlanPriority::Fallback
         )));
+    }
+
+    #[test]
+    fn planner_caps_prefetch_at_source_max_zoom() {
+        let cap = 5;
+        let visible_tile = tile(cap, 16, 16);
+
+        // Idle path: children would be z=cap+1 and must be dropped.
+        let idle = plan_tile_loads(
+            &[visible(visible_tile)],
+            TilePlanOptions {
+                source_max_zoom: cap,
+                ..TilePlanOptions::default()
+            },
+        );
+        // The visible tile at the cap is still planned (visible/direct tiles are
+        // never capped).
+        assert_eq!(
+            idle.priority_for(visible_tile),
+            Some(TilePlanPriority::Visible)
+        );
+        // No planned tile exceeds the source's max zoom.
+        assert!(idle.tiles().iter().all(|planned| planned.id.z <= cap));
+        // The child one zoom past the cap is absent, while periphery at the
+        // visible zoom (<= cap) still populates the plan.
+        assert_eq!(idle.priority_for(tile(cap + 1, 32, 32)), None);
+        assert!(
+            idle.tiles()
+                .iter()
+                .any(|planned| planned.priority == TilePlanPriority::Periphery)
+        );
+
+        // Moving zoom-transition path: the look-ahead children (z=cap+1) are also
+        // capped.
+        let moving = plan_tile_loads(
+            &[visible(visible_tile)],
+            TilePlanOptions {
+                moving: true,
+                zoom_fraction: 0.9,
+                source_max_zoom: cap,
+                ..TilePlanOptions::default()
+            },
+        );
+        assert!(moving.tiles().iter().all(|planned| planned.id.z <= cap));
+        assert_eq!(moving.priority_for(tile(cap + 1, 32, 32)), None);
     }
 
     #[test]

@@ -17,7 +17,7 @@ use crate::tile_request_queue::{
     TileLoadRequest, TileRequestLane, TileRequestMetadata, TileRequestScheduler,
     pending_metadata_matches,
 };
-use crate::tile_retention::should_evict_for_zoom;
+use crate::tile_retention::{ancestors_down_to_root, should_evict_for_zoom};
 // JNI bindings are Android-only; the GPU core compiles without them off-Android.
 #[cfg(target_os = "android")]
 use jni::JNIEnv;
@@ -308,6 +308,26 @@ struct TileTelemetry {
     render_visible_tiles: u64,
     render_drawn_tiles: u64,
     render_missing_tiles: u64,
+    // Cumulative count of failed `TileLoaded` commands (network/decode errors).
+    // Aggregated into the ~1s telemetry line instead of a per-failure log to keep
+    // failure bursts off the render-worker hot path. Cumulative to match its
+    // neighbors (render_count, render_missing_tiles), which are never reset.
+    tile_load_failures: u64,
+    // Worst single-command processing duration (ms) and its variant label within
+    // the current telemetry interval. Reset each interval in
+    // `log_telemetry_if_due` (alongside `frame_ms_max`). Diagnostic: reveals a
+    // command handler dominating the inter-frame gap in `run`.
+    worst_cmd_ms: f32,
+    worst_cmd_kind: &'static str,
+    // Input→render latency (ms): time from a SetCamera command being received to
+    // the render frame that applies it. This is the real gesture-follow lag
+    // metric — distinct from frame_ms_max, which deliberately excludes gesture
+    // frames. Both the worst and the running-avg accumulators are per-interval:
+    // reset each interval in `log_telemetry_if_due` (alongside frame_ms_max /
+    // worst_cmd_ms) so the values track the current ~1s window, not the session.
+    cam_latency_ms_max: f32,
+    cam_latency_total_ms: f64,
+    cam_latency_count: u64,
     camera_updates_received: u64,
     camera_updates_applied: u64,
     camera_updates_coalesced: u64,
@@ -360,6 +380,20 @@ impl TileTelemetry {
 
     fn avg_render_ms(&self) -> f64 {
         avg_ms(self.render_time_total_ns, self.render_count)
+    }
+
+    fn record_cam_latency(&mut self, latency_ms: f32) {
+        self.cam_latency_ms_max = self.cam_latency_ms_max.max(latency_ms);
+        self.cam_latency_total_ms += latency_ms as f64;
+        self.cam_latency_count += 1;
+    }
+
+    fn avg_cam_latency_ms(&self) -> f64 {
+        if self.cam_latency_count == 0 {
+            0.0
+        } else {
+            self.cam_latency_total_ms / self.cam_latency_count as f64
+        }
     }
 }
 
@@ -795,10 +829,11 @@ impl AndroidMapRenderer {
         tile_url_template: String,
         cache_dir: String,
         format: TileFormat,
+        max_zoom: u32,
     ) -> Result<Self, String> {
         log_info(format!(
-            "creating Android renderer url_template={} cache_dir={} format={:?}",
-            tile_url_template, cache_dir, format
+            "creating Android renderer url_template={} cache_dir={} format={:?} max_zoom={}",
+            tile_url_template, cache_dir, format, max_zoom
         ));
         let http_source =
             HttpTileSource::with_format(tile_url_template.clone(), format).map_err(|error| {
@@ -808,23 +843,29 @@ impl AndroidMapRenderer {
             })?;
         let cache = FileTileCache::new(PathBuf::from(cache_dir));
         let source = CachedTileSource::new(http_source, cache);
-        Self::with_source(source, tile_url_template, format)
+        Self::with_source(source, tile_url_template, format, max_zoom)
     }
 
     fn with_source(
         source: CachedTileSource<HttpTileSource>,
         tile_url_template: String,
         format: TileFormat,
+        max_zoom: u32,
     ) -> Result<Self, String> {
         let decoder = build_decoder(format)?;
         let mut state = RenderState::new();
+        let mut primary_layer = TileLayer::new(
+            LayerId::new(DEFAULT_TILE_LAYER_ID).map_err(|error| error.to_string())?,
+            tile_url_template,
+            0,
+        );
+        // Deepest zoom the primary source actually serves. Drives the prefetch cap
+        // (visible_source_max_zoom) and, via the Kotlin bridge, the interactive-zoom
+        // clamp. Clamp to the engine ceiling so a bad value can't fail layer validation.
+        primary_layer.max_zoom = max_zoom.min(osm_core::MAX_ZOOM);
         state
             .layers_mut()
-            .add_or_replace(MapLayer::Tile(TileLayer::new(
-                LayerId::new(DEFAULT_TILE_LAYER_ID).map_err(|error| error.to_string())?,
-                tile_url_template,
-                0,
-            )))
+            .add_or_replace(MapLayer::Tile(primary_layer))
             .map_err(|error| error.to_string())?;
 
         let (commands, receiver) = mpsc::channel();
@@ -900,13 +941,14 @@ impl AndroidMapRenderer {
     }
 
     #[cfg(feature = "mobile")]
-    fn from_engine(engine: Arc<OsmTileEngine>) -> Result<Self, String> {
+    fn from_engine(engine: Arc<OsmTileEngine>, max_zoom: u32) -> Result<Self, String> {
         // The mobile OsmTileEngine is raster-only (raw-bytes tile source), so the
         // renderer built from it runs the raster path.
         Self::with_source(
             engine.shared_source(),
             engine.tile_url_template(),
             TileFormat::Raster,
+            max_zoom,
         )
     }
 
@@ -1195,6 +1237,7 @@ enum RenderCommand {
         url_template: String,
         z_index: i32,
         opacity: f32,
+        max_zoom: u32,
     },
     RemoveLayer(String),
     SetLayerVisible {
@@ -1306,12 +1349,14 @@ impl std::fmt::Debug for RenderCommand {
                 url_template,
                 z_index,
                 opacity,
+                max_zoom,
             } => f
                 .debug_struct("AddTileLayer")
                 .field("id", id)
                 .field("url_template", url_template)
                 .field("z_index", z_index)
                 .field("opacity", opacity)
+                .field("max_zoom", max_zoom)
                 .finish(),
             RenderCommand::RemoveLayer(id) => f.debug_tuple("RemoveLayer").field(id).finish(),
             RenderCommand::SetLayerVisible { id, visible } => f
@@ -1835,8 +1880,19 @@ struct RendererWorker {
     last_plan_size: usize,
     last_plan_cap: usize,
     protected_tile_ids: HashSet<TileId>,
+    // Ancestor chain of the current visible tiles, kept resident so
+    // `resolve_tile_draw` always has an upscaled fallback on zoom-in; protected
+    // from both zoom- and capacity-eviction. Dedicated set — kept out of
+    // `protected_tile_ids` so ancestors never leak into the request/prune pipeline.
+    fallback_keep_ids: HashSet<TileId>,
     last_stable_tile_ids: Vec<TileId>,
     pending_camera: Option<MapCamera>,
+    // Receipt instant of the un-applied camera in `pending_camera`, used to
+    // measure input→render latency (see TileTelemetry cam_latency). When a newer
+    // SetCamera coalesces over an un-applied one, the EARLIEST receipt is kept so
+    // the metric reflects worst-case staleness. Cleared when the camera is taken
+    // in `apply_pending_camera`.
+    pending_camera_received_at: Option<Instant>,
     needs_render: bool,
     render_in_flight: bool,
     // Tracks whether the worker idle-blocked in recv() since the last rendered frame, so the
@@ -2340,8 +2396,10 @@ impl RendererWorker {
             last_plan_size: 0,
             last_plan_cap: 0,
             protected_tile_ids: HashSet::new(),
+            fallback_keep_ids: HashSet::new(),
             last_stable_tile_ids: Vec::new(),
             pending_camera: None,
+            pending_camera_received_at: None,
             needs_render: false,
             render_in_flight: false,
             idle_wait_since_last_frame: false,
@@ -2394,6 +2452,26 @@ impl RendererWorker {
         }
     }
 
+    /// Short static label for a command variant, for the per-command trace in
+    /// `run`. Cfg-gated variants (desktop overlay, marker commands) collapse to
+    /// "Other" via the catch-all — the primary suspect for a gap is TileLoaded.
+    fn render_command_label(command: &RenderCommand) -> &'static str {
+        match command {
+            RenderCommand::SurfaceCreated { .. } => "SurfaceCreated",
+            RenderCommand::SurfaceDestroyed => "SurfaceDestroyed",
+            RenderCommand::Resize { .. } => "Resize",
+            RenderCommand::SetCamera(_) => "SetCamera",
+            RenderCommand::AddTileLayer { .. } => "AddTileLayer",
+            RenderCommand::RemoveLayer(_) => "RemoveLayer",
+            RenderCommand::SetLayerVisible { .. } => "SetLayerVisible",
+            RenderCommand::SetLayerOpacity { .. } => "SetLayerOpacity",
+            RenderCommand::TileLoaded { .. } => "TileLoaded",
+            RenderCommand::TileQueueStats { .. } => "TileQueueStats",
+            RenderCommand::Shutdown => "Shutdown",
+            _ => "Other",
+        }
+    }
+
     fn run(mut self, receiver: Receiver<RenderCommand>) {
         let runtime = match tokio::runtime::Runtime::new() {
             Ok(runtime) => runtime,
@@ -2417,7 +2495,14 @@ impl RendererWorker {
             };
 
             match recv_result {
-                Ok(command) => match command {
+                Ok(command) => {
+                    // Time the processing of this single command to catch a handler
+                    // that dominates the inter-frame gap (e.g. a TileLoaded burst).
+                    // Only taken when a command is actually processed, not per-vsync;
+                    // render_if_due() below is excluded (covered by avg_render).
+                    let cmd_started = Instant::now();
+                    let cmd_kind = Self::render_command_label(&command);
+                    match command {
                     RenderCommand::SurfaceCreated { window } => {
                         log_info("surface created");
                         self.create_gpu_surface(window, &runtime);
@@ -2458,6 +2543,10 @@ impl RendererWorker {
                         self.telemetry.camera_updates_received += 1;
                         if self.pending_camera.replace(camera).is_some() {
                             self.telemetry.camera_updates_coalesced += 1;
+                            // Coalescing over an un-applied camera: keep the earliest
+                            // receipt so cam_latency reflects worst-case staleness.
+                        } else {
+                            self.pending_camera_received_at = Some(Instant::now());
                         }
                         self.mark_needs_render();
                     }
@@ -2466,10 +2555,14 @@ impl RendererWorker {
                         url_template,
                         z_index,
                         opacity,
+                        max_zoom,
                     } => {
                         if let Ok(id) = LayerId::new(id) {
                             let mut layer = TileLayer::new(id, url_template, z_index);
                             layer.common.opacity = opacity;
+                            // Clamp to the engine ceiling so an out-of-range value can't
+                            // fail layer validation; feeds the prefetch cap + zoom clamp.
+                            layer.max_zoom = max_zoom.min(osm_core::MAX_ZOOM);
                             match self
                                 .state
                                 .layers_mut()
@@ -2530,11 +2623,12 @@ impl RendererWorker {
                         if still_relevant {
                             self.telemetry.record_fetch(fetch_elapsed);
                             self.telemetry.record_decode(decode_elapsed);
-                            if let Some(error) = error {
-                                log_warn(format!(
-                                    "tile z={} x={} y={} failed: {}",
-                                    id.z, id.x, id.y, error
-                                ));
+                            if error.is_some() {
+                                // Count failures instead of logging per tile: a
+                                // burst of format!+CString+FFI log calls drained
+                                // inline here inflates the inter-frame gap. The
+                                // count surfaces in the ~1s telemetry line.
+                                self.telemetry.tile_load_failures += 1;
                             }
                             if let Some(tile) = tile {
                                 let size_bytes = tile.size_bytes();
@@ -2640,7 +2734,13 @@ impl RendererWorker {
                         log_info("renderer worker shutting down");
                         break;
                     }
-                },
+                    }
+                    let cmd_ms = cmd_started.elapsed().as_secs_f32() * 1_000.0;
+                    if cmd_ms > self.telemetry.worst_cmd_ms {
+                        self.telemetry.worst_cmd_ms = cmd_ms;
+                        self.telemetry.worst_cmd_kind = cmd_kind;
+                    }
+                }
                 Err(RecvTimeoutError::Timeout) => {
                     self.render_if_due();
                 }
@@ -3690,7 +3790,19 @@ impl RendererWorker {
             return;
         }
 
-        if let Some(last_frame) = self.frame_timing.last_frame {
+        // A camera-driven frame (a SetCamera is pending) bypasses the self-pacing
+        // interval gate and renders immediately: deferring a freshly-arrived camera
+        // up to ~16ms beats against the Choreographer's 16.667ms camera cadence and
+        // adds a visible frame of input lag. The gate is kept for non-camera renders
+        // (e.g. TileLoaded bursts — commit 1b4f51b added it to avoid a render-storm
+        // on tile-arrival bursts). Safe: pending_camera is coalesced to at most one,
+        // and GPU present is vsync-locked (default Fifo present mode), so render
+        // frequency stays bounded by the SetCamera arrival rate and the swapchain
+        // present — bypassing the CPU gate does not cause a render-storm.
+        let camera_driven = self.pending_camera.is_some();
+        if !camera_driven
+            && let Some(last_frame) = self.frame_timing.last_frame
+        {
             let elapsed = last_frame.elapsed();
             if elapsed < self.frame_timing.frame_interval {
                 return;
@@ -3708,6 +3820,9 @@ impl RendererWorker {
         let Some(camera) = self.pending_camera.take() else {
             return;
         };
+        // Take (and clear) the receipt stamp regardless of the redundancy guard
+        // below, so a skipped redundant camera can't leave a stale stamp behind.
+        let received_at = self.pending_camera_received_at.take();
 
         // The HUD re-sends the camera every frame (~60Hz) even when the view is
         // stationary. A redundant, unchanged camera must not force a new request
@@ -3721,6 +3836,13 @@ impl RendererWorker {
         // only past this guard so a redundant send never registers as movement.
         if camera == self.state.camera() {
             return;
+        }
+
+        // Input→render latency: receipt of the SetCamera command → the frame that
+        // actually applies it. Recorded only for a real (non-redundant) apply.
+        if let Some(received_at) = received_at {
+            let latency_ms = received_at.elapsed().as_secs_f32() * 1_000.0;
+            self.telemetry.record_cam_latency(latency_ms);
         }
 
         self.update_camera_velocity_hint(camera);
@@ -3872,11 +3994,13 @@ impl RendererWorker {
         if let Some(visible_tiles) = visible_tiles.as_ref() {
             let request_plan = self.build_tile_request_plan(visible_tiles);
             self.protected_tile_ids = request_plan.tiles().iter().map(|tile| tile.id).collect();
+            self.fallback_keep_ids = ancestors_down_to_root(visible_tiles);
             self.evict_far_zoom_layers(visible_tiles);
             self.ensure_planned_tiles(visible_tiles, &request_plan);
             self.enforce_cache_limits(visible_tiles);
         } else {
             self.protected_tile_ids.clear();
+            self.fallback_keep_ids.clear();
         }
         let stale_tiles = self.stale_tiles_for_current_camera(&visible_tile_ids);
 
@@ -4324,6 +4448,7 @@ impl RendererWorker {
                 velocity_tiles_per_sec: self.camera_motion.velocity_tiles_per_sec,
                 zoom_fraction: osm_core::zoom_fraction(self.state.camera().zoom).unwrap_or(0.0),
                 max_plan_tiles,
+                source_max_zoom: self.visible_source_max_zoom(),
                 ..TilePlanOptions::default()
             },
         );
@@ -4393,7 +4518,7 @@ impl RendererWorker {
         self.telemetry.last_log = Some(now);
 
         log_debug(format!(
-            "renderer telemetry frames={} avg_render={:.1}ms avg_fetch={:.1}ms avg_decode={:.1}ms avg_upload={:.1}ms visible={} drawn={} missing={} uploads={} deferred={} tile_requests={} started={} pruned={} stale_skipped={} active_deferred={} camera_recv={} applied={} coalesced={}",
+            "renderer telemetry frames={} avg_render={:.1}ms avg_fetch={:.1}ms avg_decode={:.1}ms avg_upload={:.1}ms visible={} drawn={} missing={} uploads={} deferred={} tile_requests={} started={} pruned={} stale_skipped={} active_deferred={} camera_recv={} applied={} coalesced={} load_failures={} worst_cmd_ms={:.1} worst_cmd={} cam_latency_ms={:.1} cam_latency_avg_ms={:.1}",
             self.telemetry.render_count,
             self.telemetry.avg_render_ms(),
             self.telemetry.avg_fetch_ms(),
@@ -4412,11 +4537,24 @@ impl RendererWorker {
             self.telemetry.camera_updates_received,
             self.telemetry.camera_updates_applied,
             self.telemetry.camera_updates_coalesced,
+            self.telemetry.tile_load_failures,
+            self.telemetry.worst_cmd_ms,
+            self.telemetry.worst_cmd_kind,
+            self.telemetry.cam_latency_ms_max,
+            self.telemetry.avg_cam_latency_ms(),
         ));
 
         // Reset the per-interval worst-frame accumulator so `max_frame_ms` tracks
         // the current interval only (matches the ~1s log cadence).
         self.telemetry.frame_ms_max = 0.0;
+        // Same per-interval cadence for the worst-command tracker; clear the label
+        // too so a stale variant name can't outlive its measurement.
+        self.telemetry.worst_cmd_ms = 0.0;
+        self.telemetry.worst_cmd_kind = "";
+        // Per-interval input→render latency accumulators (worst + running avg).
+        self.telemetry.cam_latency_ms_max = 0.0;
+        self.telemetry.cam_latency_total_ms = 0.0;
+        self.telemetry.cam_latency_count = 0;
     }
 
     fn tile_request_lane(
@@ -4469,6 +4607,23 @@ impl RendererWorker {
         })
     }
 
+    /// Max zoom across the currently-visible tile layers, used to cap prefetch in
+    /// the tile plan (never request past the source's `max_zoom` → permanent
+    /// 404s). Falls back to `osm_core::MAX_ZOOM` when no visible tile layer is
+    /// present (leaves prefetch effectively uncapped).
+    fn visible_source_max_zoom(&self) -> u32 {
+        self.state
+            .layers()
+            .layers()
+            .iter()
+            .filter_map(|layer| match layer {
+                MapLayer::Tile(tile) if tile.common.visible => Some(tile.max_zoom),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(osm_core::MAX_ZOOM)
+    }
+
     fn update_camera_velocity_hint(&mut self, camera: MapCamera) {
         let current = (camera.center_lat, camera.center_lon);
         if let Some(previous) = self.last_camera_center {
@@ -4501,6 +4656,9 @@ impl RendererWorker {
     fn enforce_cache_limits(&mut self, visible_tiles: &[osm_renderer::VisibleTile]) {
         let mut visible_ids: HashSet<TileId> = visible_tiles.iter().map(|tile| tile.id).collect();
         visible_ids.extend(self.protected_tile_ids.iter().copied());
+        // Spare the ancestor fallback chain from capacity/LRU eviction too, so the
+        // coarse upscaled fallback source stays resident on zoom-in (bounded set).
+        visible_ids.extend(self.fallback_keep_ids.iter().copied());
         while self.loaded_tiles.current_size_bytes > self.loaded_tiles.size_limit_bytes {
             let Some(evicted) = self.loaded_tiles.evict_one(&visible_ids) else {
                 break;
@@ -4547,6 +4705,15 @@ impl RendererWorker {
         }
         self.last_stable_tile_ids.clear();
         let max_distance = u32::from(self.cache_limits.max_zoom_distance_to_keep);
+        // Also spare the ancestor fallback chain from zoom-eviction so a coarse
+        // upscaled tile survives a fast zoom-in until the target loads. Built
+        // before the mutable cache borrows below.
+        let keep: HashSet<TileId> = self
+            .protected_tile_ids
+            .iter()
+            .copied()
+            .chain(self.fallback_keep_ids.iter().copied())
+            .collect();
         let stale_loaded: Vec<TileId> = self
             .loaded_tiles
             .entries
@@ -4557,7 +4724,7 @@ impl RendererWorker {
                     *tile_id,
                     current_zoom,
                     max_distance,
-                    &self.protected_tile_ids,
+                    &keep,
                 )
             })
             .collect();
@@ -4577,7 +4744,7 @@ impl RendererWorker {
                         *tile_id,
                         current_zoom,
                         max_distance,
-                        &self.protected_tile_ids,
+                        &keep,
                     )
                 })
                 .collect();
@@ -4598,7 +4765,7 @@ impl RendererWorker {
                             *tile_id,
                             current_zoom,
                             max_distance,
-                            &self.protected_tile_ids,
+                            &keep,
                         )
                     })
                     .collect();
@@ -4796,10 +4963,14 @@ fn apply_loader_request(
             }
             let pruned = scheduler.retain_plan(generation, current_zoom, tile_ids);
             *queued_pruned += pruned as u64;
-            log_debug(format!(
-                "tile loader pruned queued requests generation={} current_zoom={} pruned={}",
-                generation, current_zoom, pruned
-            ));
+            // Runs every render_frame (~60Hz); only log when something was actually
+            // pruned. The count is aggregated into `queued_pruned` telemetry above.
+            if pruned > 0 {
+                log_debug(format!(
+                    "tile loader pruned queued requests generation={} current_zoom={} pruned={}",
+                    generation, current_zoom, pruned
+                ));
+            }
         }
         #[cfg(not(target_os = "android"))]
         TileLoaderRequest::ClearDiskCache => {

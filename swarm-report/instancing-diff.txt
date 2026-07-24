@@ -1,0 +1,878 @@
+diff --git a/crates/osm-tile-engine/src/android_renderer.rs b/crates/osm-tile-engine/src/android_renderer.rs
+index 185e1e7..2986e61 100644
+--- a/crates/osm-tile-engine/src/android_renderer.rs
++++ b/crates/osm-tile-engine/src/android_renderer.rs
+@@ -76,26 +76,43 @@ const CLEAR_COLOR: wgpu::Color = wgpu::Color {
+     b: 0.12,
+     a: 1.0,
+ };
++// Raster tile pass: ONE instanced draw over a texture-2d-array. The per-vertex
++// buffer is a static unit quad (`quad_uv` in [0,1]^2); every drawn tile — direct,
++// ancestor sub-UV, child, or stale base — is ONE instance carrying its rotated NDC
++// placement (`origin` + `edge_u`/`edge_v` basis vectors), a `uv_rect`
++// (offset.xy + scale.zw) for ancestor sub-UV sampling, and the array `layer`. The
++// map rotation is baked into the instance basis CPU-side (see `tile_instance`), so
++// the shader stays a single mad; no per-frame uniform is needed.
+ const TILE_SHADER: &str = r#"
+ struct VertexOutput {
+     @builtin(position) position: vec4<f32>,
+     @location(0) uv: vec2<f32>,
++    // Integer layer cannot be interpolated — flat-qualify it.
++    @location(1) @interpolate(flat) layer: u32,
+ }
+ 
+ @group(0) @binding(0)
+-var tile_texture: texture_2d<f32>;
++var tile_texture: texture_2d_array<f32>;
+ 
+ @group(0) @binding(1)
+ var tile_sampler: sampler;
+ 
+ @vertex
+ fn vs_main(
+-    @location(0) position: vec2<f32>,
+-    @location(1) uv: vec2<f32>,
++    @location(0) quad_uv: vec2<f32>,
++    @location(1) origin: vec2<f32>,
++    @location(2) edge_u: vec2<f32>,
++    @location(3) edge_v: vec2<f32>,
++    @location(4) uv_rect: vec4<f32>,
++    @location(5) layer: u32,
+ ) -> VertexOutput {
+     var out: VertexOutput;
+-    out.position = vec4<f32>(position, 0.0, 1.0);
+-    out.uv = uv;
++    // NDC placement: origin + u*edge_u + v*edge_v maps the unit quad onto the
++    // (already rotation-baked) tile rect. See `tile_instance` for the CPU math.
++    out.position = vec4<f32>(origin + quad_uv.x * edge_u + quad_uv.y * edge_v, 0.0, 1.0);
++    // uv_rect.xy = uv offset, uv_rect.zw = uv scale (sub-UV for ancestor fallback).
++    out.uv = uv_rect.xy + quad_uv * uv_rect.zw;
++    out.layer = layer;
+     return out;
+ }
+ 
+@@ -103,11 +120,21 @@ fn vs_main(
+ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+     // encode_srgb (injected prelude) is the identity on an sRGB target (desktop, the
+     // hardware encodes) and the sRGB OETF on a non-sRGB target (Android GL).
+-    return encode_srgb(textureSample(tile_texture, tile_sampler, in.uv));
++    return encode_srgb(textureSample(tile_texture, tile_sampler, in.uv, in.layer));
+ }
+ "#;
+-const TEXTURED_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
+-    wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2];
++// The static unit-quad vertex layout: one `vec2<f32>` (`quad_uv`) at location 0.
++const TILE_QUAD_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 1] =
++    wgpu::vertex_attr_array![0 => Float32x2];
++// Per-instance layout (step_mode Instance): origin, edge_u, edge_v (rotated NDC
++// basis), uv_rect (sub-UV), and the array layer as a `u32`.
++const TILE_INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
++    1 => Float32x2,
++    2 => Float32x2,
++    3 => Float32x2,
++    4 => Float32x4,
++    5 => Uint32,
++];
+ 
+ // Vector render path: draws tessellated geometry with a per-tile transform
+ // (normalized tile-local -> clip space) supplied as a dynamic-offset uniform.
+@@ -531,6 +558,10 @@ impl<T> SizedLruCache<T> {
+         self.current_size_bytes = self.current_size_bytes.saturating_add(size_bytes);
+     }
+ 
++    // Used by the vector tile pass (`uploaded_vector_tiles`) and the cache tests;
++    // the raster pass now uses `TileArrayCache`, so a raster-only build without the
++    // `vector` feature has no non-test caller.
++    #[cfg_attr(not(feature = "vector"), allow(dead_code))]
+     fn get_ref_touch(&mut self, key: &TileId) -> Option<&T> {
+         let tick = self.next_access_tick();
+         self.entries.get_mut(key).map(|entry| {
+@@ -1412,11 +1443,39 @@ struct DecodedTileResult {
+     decode_elapsed: Duration,
+ }
+ 
++/// One vertex of the static unit quad (`quad_uv` in [0,1]^2). Six of these form
++/// the two triangles every raster tile instance is drawn over.
++#[derive(Clone, Copy)]
++#[repr(C)]
++struct TileQuadVertex {
++    quad_uv: [f32; 2],
++}
++
++/// The six unit-quad vertices (two triangles), ordered bl, br, tr, bl, tr, tl so
++/// `quad_uv.x` runs left→right and `quad_uv.y` runs bottom→top — matching the UV
++/// convention the instance's `uv_rect` and NDC basis are built against.
++const TILE_UNIT_QUAD: [TileQuadVertex; 6] = [
++    TileQuadVertex { quad_uv: [0.0, 0.0] },
++    TileQuadVertex { quad_uv: [1.0, 0.0] },
++    TileQuadVertex { quad_uv: [1.0, 1.0] },
++    TileQuadVertex { quad_uv: [0.0, 0.0] },
++    TileQuadVertex { quad_uv: [1.0, 1.0] },
++    TileQuadVertex { quad_uv: [0.0, 1.0] },
++];
++
++/// Per-instance raster-tile data. `origin`/`edge_u`/`edge_v` place the unit quad in
++/// NDC (`origin + u*edge_u + v*edge_v`) with the map rotation already baked in;
++/// `uv_rect` is (uv offset.xy, uv scale.zw) for ancestor sub-UV sampling; `layer`
++/// is the texture-array layer. All fields are `f32`/`u32`; size is 44 B (a multiple
++/// of 4, every offset 4-aligned), so `bytes_of` is sound with no padding.
+ #[derive(Clone, Copy)]
+ #[repr(C)]
+-struct TexturedVertex {
+-    position: [f32; 2],
+-    uv: [f32; 2],
++struct TileInstanceRaw {
++    origin: [f32; 2],
++    edge_u: [f32; 2],
++    edge_v: [f32; 2],
++    uv_rect: [f32; 4],
++    layer: u32,
+ }
+ 
+ /// Upload-ready CPU tile artifact, one variant per tile format. Raster keeps the
+@@ -1485,9 +1544,148 @@ fn build_decoder(format: TileFormat) -> Result<Arc<dyn TileDecoder>, String> {
+     }
+ }
+ 
+-struct UploadedTile {
+-    _texture: wgpu::Texture,
+-    bind_group: wgpu::BindGroup,
++/// LRU cache mapping a raster `TileId` to a layer of the shared texture-2d-array
++/// (see `GpuSurface::tile_array_texture`). Replaces the per-tile texture+bind-group
++/// cache: instead of one GPU texture per tile it hands out a layer index into ONE
++/// array, so the whole raster pass binds a single texture and draws in one
++/// instanced call.
++///
++/// Eviction is layer-count LRU (each layer is a fixed 256×256×4 slot, so counting
++/// layers and counting bytes are equivalent — `size_bytes`/`size_limit_bytes` keep
++/// the existing byte-accounting shape for the `enforce_cache_limits` call sites,
++/// while `free_layers` is the authority on which array slots are reusable). Every
++/// removal path (`remove`, `evict_one`, `clear`) returns the freed layer to
++/// `free_layers`, keeping allocation coherent.
++struct TileArrayCache {
++    entries: HashMap<TileId, TileLayerEntry>,
++    // Free array-layer indices available for the next allocation (a stack).
++    free_layers: Vec<u32>,
++    // Fixed number of layers in the backing texture array. Read only by `clear`,
++    // which is reachable solely via the desktop-only `ClearCache` command, so the
++    // field is dead on Android (matches `SizedLruCache::clear`).
++    #[cfg_attr(target_os = "android", allow(dead_code))]
++    capacity: u32,
++    current_size_bytes: usize,
++    size_limit_bytes: usize,
++    access_tick: u64,
++}
++
++struct TileLayerEntry {
++    layer: u32,
++    size_bytes: usize,
++    last_used_tick: u64,
++}
++
++impl TileArrayCache {
++    fn new(capacity: u32, size_limit_bytes: usize) -> Self {
++        // Seed the free list with every layer (reverse so allocation hands out
++        // 0, 1, 2, … first, which keeps early frames using low layer indices).
++        let free_layers = (0..capacity).rev().collect();
++        Self {
++            entries: HashMap::new(),
++            free_layers,
++            capacity,
++            current_size_bytes: 0,
++            size_limit_bytes,
++            access_tick: 0,
++        }
++    }
++
++    fn contains_key(&self, key: &TileId) -> bool {
++        self.entries.contains_key(key)
++    }
++
++    /// Returns the tile's array layer, marking it most-recently-used.
++    fn layer_touch(&mut self, key: &TileId) -> Option<u32> {
++        let tick = self.next_access_tick();
++        self.entries.get_mut(key).map(|entry| {
++            entry.last_used_tick = tick;
++            entry.layer
++        })
++    }
++
++    /// Allocates (or reuses) the array layer a tile will be written into and
++    /// records it as most-recently-used. If the tile is already resident its
++    /// existing layer is overwritten in place; otherwise a free layer is taken,
++    /// evicting the LRU entry to reclaim one when the array is full.
++    fn allocate(&mut self, key: TileId, size_bytes: usize) -> u32 {
++        let tick = self.next_access_tick();
++        if let Some(entry) = self.entries.get_mut(&key) {
++            entry.last_used_tick = tick;
++            self.current_size_bytes = self
++                .current_size_bytes
++                .saturating_sub(entry.size_bytes)
++                .saturating_add(size_bytes);
++            entry.size_bytes = size_bytes;
++            return entry.layer;
++        }
++        let layer = self.free_layers.pop().unwrap_or_else(|| {
++            // Array full: evict the globally-least-recently-used tile to reclaim a
++            // layer. Uploads run before the draw list is built, so the reclaimed
++            // layer can never belong to a tile drawn this frame.
++            let victim = self
++                .entries
++                .iter()
++                .min_by_key(|(_, entry)| entry.last_used_tick)
++                .map(|(id, _)| *id);
++            if let Some(victim) = victim {
++                self.remove(&victim);
++            }
++            // After a removal a layer is free; fall back to 0 only if the cache was
++            // somehow empty (capacity 0), which the PLAN_TILE_FLOOR guard prevents.
++            self.free_layers.pop().unwrap_or(0)
++        });
++        self.entries.insert(
++            key,
++            TileLayerEntry {
++                layer,
++                size_bytes,
++                last_used_tick: tick,
++            },
++        );
++        self.current_size_bytes = self.current_size_bytes.saturating_add(size_bytes);
++        layer
++    }
++
++    fn remove(&mut self, key: &TileId) -> Option<u32> {
++        let entry = self.entries.remove(key)?;
++        self.current_size_bytes = self.current_size_bytes.saturating_sub(entry.size_bytes);
++        self.free_layers.push(entry.layer);
++        Some(entry.layer)
++    }
++
++    // Reachable only via the desktop-only `ClearCache` command; dead on Android
++    // (mirrors `SizedLruCache::clear`).
++    #[cfg_attr(target_os = "android", allow(dead_code))]
++    fn clear(&mut self) {
++        self.entries.clear();
++        self.current_size_bytes = 0;
++        self.free_layers = (0..self.capacity).rev().collect();
++    }
++
++    /// Evicts one entry (preferring a non-`visible_tiles` one, else the global LRU),
++    /// reclaiming its layer. Mirrors `SizedLruCache::evict_one`.
++    fn evict_one(&mut self, visible_tiles: &HashSet<TileId>) -> Option<TileId> {
++        let candidate = self
++            .entries
++            .iter()
++            .filter(|(tile_id, _)| !visible_tiles.contains(tile_id))
++            .min_by_key(|(_, entry)| entry.last_used_tick)
++            .map(|(tile_id, _)| *tile_id)
++            .or_else(|| {
++                self.entries
++                    .iter()
++                    .min_by_key(|(_, entry)| entry.last_used_tick)
++                    .map(|(tile_id, _)| *tile_id)
++            })?;
++        self.remove(&candidate)?;
++        Some(candidate)
++    }
++
++    fn next_access_tick(&mut self) -> u64 {
++        self.access_tick = self.access_tick.saturating_add(1);
++        self.access_tick
++    }
+ }
+ 
+ /// GPU buffers for one tessellated mesh chunk (triangle-list, u16 indices).
+@@ -1550,7 +1748,8 @@ fn create_vector_transform_bind_group(
+ }
+ 
+ struct TileDraw {
+-    bind_group: wgpu::BindGroup,
++    // Texture-array layer holding this tile's pixels.
++    layer: u32,
+     uv_left: f32,
+     uv_right: f32,
+     uv_top: f32,
+@@ -1850,12 +2049,18 @@ struct GpuSurface {
+     adapter: wgpu::Adapter,
+     device: wgpu::Device,
+     queue: wgpu::Queue,
+-    tile_bind_group_layout: wgpu::BindGroupLayout,
+-    tile_sampler: wgpu::Sampler,
+     quad_pipeline: wgpu::RenderPipeline,
+-    tile_vertex_buffer: wgpu::Buffer,
+-    tile_vertex_buffer_capacity_bytes: u64,
+-    uploaded_tiles: SizedLruCache<UploadedTile>,
++    // The static unit-quad vertex buffer (6 verts), shared by every tile instance.
++    tile_unit_quad_buffer: wgpu::Buffer,
++    // Per-frame instance buffer (one `TileInstanceRaw` per drawn quad), grown on
++    // demand — mirrors the old per-tile vertex buffer's grow-on-demand pattern.
++    tile_instance_buffer: wgpu::Buffer,
++    tile_instance_buffer_capacity_bytes: u64,
++    // The shared texture-2d-array backing all raster tiles, its bound view, and the
++    // single (view + sampler) bind group. Created once; tiles occupy layers.
++    tile_array_texture: wgpu::Texture,
++    tile_array_bind_group: wgpu::BindGroup,
++    uploaded_tiles: TileArrayCache,
+     #[cfg(feature = "vector")]
+     vector_pipeline: wgpu::RenderPipeline,
+     #[cfg(feature = "vector")]
+@@ -1903,6 +2108,19 @@ struct GpuSurface {
+ // Used as the per-tile estimate for RAM-cache capacity before the cache is warm.
+ const RASTER_TILE_APPROX_BYTES: usize = 256 * 256 * 4;
+ 
++// Edge length (px) of one raster tile and hence one texture-array layer. Every
++// layer is exactly this square; the whole engine's tile geometry is built on
++// `osm_core::TILE_SIZE_PX` (256), so a tile that decodes to another size cannot be
++// placed correctly and is rejected at upload (see `upload_tile`).
++const TILE_ARRAY_TILE_SIZE_PX: u32 = 256;
++
++// Desired texture-array layer count (== the number of raster tiles the GPU cache
++// can hold). Clamped at init to the adapter's `max_texture_array_layers` and
++// floored at `PLAN_TILE_FLOOR`. 256 is the GLES3-guaranteed minimum for array
++// layers and comfortably exceeds the working set (~72 visible + ancestors +
++// children), while a fixed 256×256×4 array is 64 MiB of VRAM allocated upfront.
++const TILE_ARRAY_LAYER_CAP: u32 = 256;
++
+ // Minimum plan cap: guarantees room for visible tiles + parent fallbacks even if
+ // the estimated cache capacity is tiny (e.g. a very small cache or cold start).
+ const PLAN_TILE_FLOOR: usize = 64;
+@@ -5048,6 +5266,24 @@ impl GpuSurface {
+         required_limits.max_dynamic_storage_buffers_per_pipeline_layout = required_limits
+             .max_dynamic_storage_buffers_per_pipeline_layout
+             .min(adapter_limits.max_dynamic_storage_buffers_per_pipeline_layout);
++        // Raster-tile texture-array capacity: the desired layer count clamped to what
++        // the adapter grants (GLES3 guarantees ≥256) and floored so the array always
++        // fits the visible working set. `downlevel_defaults()` already requests 256
++        // array layers, so this only raises the requested limit if we ever pick a CAP
++        // above 256 — never below the adapter's max, keeping request_device valid.
++        let tile_array_capacity = TILE_ARRAY_LAYER_CAP
++            .min(adapter_limits.max_texture_array_layers)
++            .max(PLAN_TILE_FLOOR as u32);
++        required_limits.max_texture_array_layers = required_limits
++            .max_texture_array_layers
++            .max(tile_array_capacity);
++        // One-time GPU-capability log: the adapter's array-layer limit and the CAP
++        // the raster tile array is created with (useful when diagnosing per-device
++        // texture-array limits on real hardware).
++        log_info(format!(
++            "tile texture array: adapter max_texture_array_layers={}, using CAP={}",
++            adapter_limits.max_texture_array_layers, tile_array_capacity
++        ));
+         let (device, queue) = runtime
+             .block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                 label: Some("osm-map-renderer-device"),
+@@ -5088,7 +5324,9 @@ impl GpuSurface {
+                         visibility: wgpu::ShaderStages::FRAGMENT,
+                         ty: wgpu::BindingType::Texture {
+                             sample_type: wgpu::TextureSampleType::Float { filterable: true },
+-                            view_dimension: wgpu::TextureViewDimension::D2,
++                            // The raster pass samples ONE texture-2d-array (all tiles
++                            // as layers) so the whole pass binds a single texture.
++                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                             multisampled: false,
+                         },
+                         count: None,
+@@ -5129,11 +5367,20 @@ impl GpuSurface {
+                 module: &shader,
+                 entry_point: Some("vs_main"),
+                 compilation_options: Default::default(),
+-                buffers: &[Some(wgpu::VertexBufferLayout {
+-                    array_stride: std::mem::size_of::<TexturedVertex>() as wgpu::BufferAddress,
+-                    step_mode: wgpu::VertexStepMode::Vertex,
+-                    attributes: &TEXTURED_VERTEX_ATTRIBUTES,
+-                })],
++                buffers: &[
++                    // Slot 0: the static unit quad (per-vertex).
++                    Some(wgpu::VertexBufferLayout {
++                        array_stride: std::mem::size_of::<TileQuadVertex>() as wgpu::BufferAddress,
++                        step_mode: wgpu::VertexStepMode::Vertex,
++                        attributes: &TILE_QUAD_VERTEX_ATTRIBUTES,
++                    }),
++                    // Slot 1: per-instance tile placement + uv_rect + layer.
++                    Some(wgpu::VertexBufferLayout {
++                        array_stride: std::mem::size_of::<TileInstanceRaw>() as wgpu::BufferAddress,
++                        step_mode: wgpu::VertexStepMode::Instance,
++                        attributes: &TILE_INSTANCE_ATTRIBUTES,
++                    }),
++                ],
+             },
+             primitive: wgpu::PrimitiveState::default(),
+             depth_stencil: None,
+@@ -5151,12 +5398,57 @@ impl GpuSurface {
+             multiview_mask: None,
+             cache: None,
+         });
+-        let tile_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+-            label: Some("osm-map-renderer-tile-vertex-buffer"),
++        // Static unit-quad vertex buffer, uploaded once (shared by every instance).
++        let tile_unit_quad_buffer = device.create_buffer(&wgpu::BufferDescriptor {
++            label: Some("osm-map-renderer-tile-unit-quad-buffer"),
++            size: std::mem::size_of_val(&TILE_UNIT_QUAD) as u64,
++            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
++            mapped_at_creation: false,
++        });
++        queue.write_buffer(&tile_unit_quad_buffer, 0, bytes_of(&TILE_UNIT_QUAD));
++        // Per-frame instance buffer, grown on demand in the raster pass.
++        let tile_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
++            label: Some("osm-map-renderer-tile-instance-buffer"),
+             size: 1,
+             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+             mapped_at_creation: false,
+         });
++        // The shared raster texture array: TILE×TILE×CAP, `Rgba8UnormSrgb` (same
++        // format as the old per-tile textures), one bind group over its full-array
++        // view + the sampler. Created once; `upload_tile` writes tiles into layers.
++        let tile_array_texture = device.create_texture(&wgpu::TextureDescriptor {
++            label: Some("osm-map-renderer-tile-array-texture"),
++            size: wgpu::Extent3d {
++                width: TILE_ARRAY_TILE_SIZE_PX,
++                height: TILE_ARRAY_TILE_SIZE_PX,
++                depth_or_array_layers: tile_array_capacity,
++            },
++            mip_level_count: 1,
++            sample_count: 1,
++            dimension: wgpu::TextureDimension::D2,
++            format: wgpu::TextureFormat::Rgba8UnormSrgb,
++            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
++            view_formats: &[],
++        });
++        let tile_array_view = tile_array_texture.create_view(&wgpu::TextureViewDescriptor {
++            label: Some("osm-map-renderer-tile-array-view"),
++            dimension: Some(wgpu::TextureViewDimension::D2Array),
++            ..Default::default()
++        });
++        let tile_array_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
++            label: Some("osm-map-renderer-tile-array-bind-group"),
++            layout: &tile_bind_group_layout,
++            entries: &[
++                wgpu::BindGroupEntry {
++                    binding: 0,
++                    resource: wgpu::BindingResource::TextureView(&tile_array_view),
++                },
++                wgpu::BindGroupEntry {
++                    binding: 1,
++                    resource: wgpu::BindingResource::Sampler(&tile_sampler),
++                },
++            ],
++        });
+ 
+         // Vector render path: a position+color pipeline whose per-tile transform
+         // (normalized tile-local -> clip space) is a dynamic-offset uniform.
+@@ -5254,15 +5546,24 @@ impl GpuSurface {
+             adapter,
+             device,
+             queue,
+-            tile_bind_group_layout,
+-            tile_sampler,
+             quad_pipeline,
+-            tile_vertex_buffer,
+-            tile_vertex_buffer_capacity_bytes: 1,
+-            // Both GPU tile caches take the full gpu_bytes budget, but only one is
+-            // ever populated per instance (single-format mode: raster OR vector),
+-            // so the effective GPU cap stays gpu_bytes, not double.
+-            uploaded_tiles: SizedLruCache::new(TileCacheLimits::default().gpu_bytes),
++            tile_unit_quad_buffer,
++            tile_instance_buffer,
++            tile_instance_buffer_capacity_bytes: 1,
++            tile_array_texture,
++            tile_array_bind_group,
++            // The raster GPU cache holds up to CAP tiles, one per array layer. Its
++            // byte limit is the smaller of the configured GPU budget and what the
++            // array can physically hold (CAP × one-tile-bytes), so the byte-based
++            // eviction in `enforce_cache_limits` keeps the resident count within the
++            // array's layer capacity (each layer is a fixed 256×256×4 slot). With the
++            // 256-layer CAP this is 64 MiB (256 tiles) — below the 128 MiB budget but
++            // still ~3.5× the visible working set.
++            uploaded_tiles: TileArrayCache::new(
++                tile_array_capacity,
++                (tile_array_capacity as usize * RASTER_TILE_APPROX_BYTES)
++                    .min(TileCacheLimits::default().gpu_bytes),
++            ),
+             #[cfg(feature = "vector")]
+             vector_pipeline,
+             #[cfg(feature = "vector")]
+@@ -5364,23 +5665,36 @@ impl GpuSurface {
+ 
+     fn upload_tile(&mut self, tile_id: TileId, tile: &RasterTile, telemetry: &mut TileTelemetry) {
+         let upload_started = std::time::Instant::now();
++        // The texture array has fixed 256×256 layers and all engine tile geometry
++        // assumes `osm_core::TILE_SIZE_PX` (256); a tile that decoded to any other
++        // size cannot be placed correctly, so reject it rather than corrupt a layer.
++        if tile.width != TILE_ARRAY_TILE_SIZE_PX || tile.height != TILE_ARRAY_TILE_SIZE_PX {
++            log_warn(format!(
++                "skipping raster tile {:?}: size {}x{} != required {}px",
++                tile_id, tile.width, tile.height, TILE_ARRAY_TILE_SIZE_PX
++            ));
++            return;
++        }
++        // Allocate (or reuse) the array layer for this tile, then write the pixels
++        // into that layer via `origin.z = layer`.
++        let texture_size_bytes = tile.width as usize * tile.height as usize * 4;
++        let layer = self.uploaded_tiles.allocate(tile_id, texture_size_bytes);
+         let size = wgpu::Extent3d {
+             width: tile.width,
+             height: tile.height,
+             depth_or_array_layers: 1,
+         };
+-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+-            label: Some("osm-map-renderer-tile-texture"),
+-            size,
+-            mip_level_count: 1,
+-            sample_count: 1,
+-            dimension: wgpu::TextureDimension::D2,
+-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+-            view_formats: &[],
+-        });
+         self.queue.write_texture(
+-            texture.as_image_copy(),
++            wgpu::TexelCopyTextureInfo {
++                texture: &self.tile_array_texture,
++                mip_level: 0,
++                origin: wgpu::Origin3d {
++                    x: 0,
++                    y: 0,
++                    z: layer,
++                },
++                aspect: wgpu::TextureAspect::All,
++            },
+             &tile.rgba,
+             wgpu::TexelCopyBufferLayout {
+                 offset: 0,
+@@ -5389,32 +5703,6 @@ impl GpuSurface {
+             },
+             size,
+         );
+-
+-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+-            label: Some("osm-map-renderer-tile-bind-group"),
+-            layout: &self.tile_bind_group_layout,
+-            entries: &[
+-                wgpu::BindGroupEntry {
+-                    binding: 0,
+-                    resource: wgpu::BindingResource::TextureView(&view),
+-                },
+-                wgpu::BindGroupEntry {
+-                    binding: 1,
+-                    resource: wgpu::BindingResource::Sampler(&self.tile_sampler),
+-                },
+-            ],
+-        });
+-
+-        let texture_size_bytes = tile.width as usize * tile.height as usize * 4;
+-        self.uploaded_tiles.insert(
+-            tile_id,
+-            UploadedTile {
+-                _texture: texture,
+-                bind_group,
+-            },
+-            texture_size_bytes,
+-        );
+         telemetry.record_upload(upload_started.elapsed());
+     }
+ 
+@@ -5575,23 +5863,24 @@ impl GpuSurface {
+             .unwrap_or_default();
+ 
+         match mode {
+-            // Raster path — unchanged textured-quad batching and pass.
++            // Raster path — one texture-2d-array bind + a single instanced draw over
++            // all quads. Every quad (stale base, direct, ancestor sub-UV, child) is
++            // one `TileInstanceRaw`; instance order IS paint order (no depth buffer,
++            // opaque tiles, ALPHA_BLENDING), so stale/ancestor are pushed first and
++            // current tiles later paint over them — matching the old per-tile loop.
+             TileFormat::Raster => {
+-                let mut batch_vertices = Vec::new();
+-                let mut batch_draws = Vec::new();
+-                let required_tile_count =
+-                    visible_tiles.map(|tiles| tiles.len() * 4).unwrap_or(0) + stale_tiles.len();
+-                self.ensure_tile_vertex_buffer_capacity(
+-                    (required_tile_count * 6 * std::mem::size_of::<TexturedVertex>()) as u64,
+-                );
++                let config = self
++                    .config
++                    .as_ref()
++                    .expect("surface configuration should exist")
++                    .clone();
++                let mut instances: Vec<TileInstanceRaw> = Vec::new();
+ 
+                 for stale_tile in stale_tiles {
+                     let Some(tile_draw) = self.resolve_tile_draw(stale_tile.id) else {
+                         continue;
+                     };
+-                    let vertex_start =
+-                        batch_vertices.len() as u64 * std::mem::size_of::<TexturedVertex>() as u64;
+-                    let vertices = tile_vertices(
++                    instances.push(tile_instance(
+                         TileQuad {
+                             screen_x_px: stale_tile.screen_x_px,
+                             screen_y_px: stale_tile.screen_y_px,
+@@ -5601,13 +5890,10 @@ impl GpuSurface {
+                             uv_top: tile_draw.uv_top,
+                             uv_bottom: tile_draw.uv_bottom,
+                         },
+-                        self.config
+-                            .as_ref()
+-                            .expect("surface configuration should exist"),
++                        &config,
+                         rotation,
+-                    );
+-                    batch_vertices.extend_from_slice(&vertices);
+-                    batch_draws.push((vertex_start, tile_draw.bind_group));
++                        tile_draw.layer,
++                    ));
+                 }
+ 
+                 if let Some(visible_tiles) = visible_tiles {
+@@ -5616,9 +5902,7 @@ impl GpuSurface {
+                     for visible_tile in visible_tiles {
+                         let has_direct_tile = self.uploaded_tiles.contains_key(&visible_tile.id);
+                         if let Some(tile_draw) = self.resolve_tile_draw(visible_tile.id) {
+-                            let vertex_start = batch_vertices.len() as u64
+-                                * std::mem::size_of::<TexturedVertex>() as u64;
+-                            let vertices = tile_vertices(
++                            instances.push(tile_instance(
+                                 TileQuad {
+                                     screen_x_px: visible_tile.screen_x_px,
+                                     screen_y_px: visible_tile.screen_y_px,
+@@ -5628,13 +5912,10 @@ impl GpuSurface {
+                                     uv_top: tile_draw.uv_top,
+                                     uv_bottom: tile_draw.uv_bottom,
+                                 },
+-                                self.config
+-                                    .as_ref()
+-                                    .expect("surface configuration should exist"),
++                                &config,
+                                 rotation,
+-                            );
+-                            batch_vertices.extend_from_slice(&vertices);
+-                            batch_draws.push((vertex_start, tile_draw.bind_group));
++                                tile_draw.layer,
++                            ));
+                             if has_direct_tile {
+                                 stats.drawn_visible_tile_ids.push(visible_tile.id);
+                             }
+@@ -5649,9 +5930,7 @@ impl GpuSurface {
+ 
+                         let child_size_px = visible_tile.size_px * 0.5;
+                         for (quadrant_x, quadrant_y, tile_draw) in child_draws {
+-                            let vertex_start = batch_vertices.len() as u64
+-                                * std::mem::size_of::<TexturedVertex>() as u64;
+-                            let vertices = tile_vertices(
++                            instances.push(tile_instance(
+                                 TileQuad {
+                                     screen_x_px: visible_tile.screen_x_px
+                                         + quadrant_x as f32 * child_size_px,
+@@ -5663,22 +5942,22 @@ impl GpuSurface {
+                                     uv_top: tile_draw.uv_top,
+                                     uv_bottom: tile_draw.uv_bottom,
+                                 },
+-                                self.config
+-                                    .as_ref()
+-                                    .expect("surface configuration should exist"),
++                                &config,
+                                 rotation,
+-                            );
+-                            batch_vertices.extend_from_slice(&vertices);
+-                            batch_draws.push((vertex_start, tile_draw.bind_group));
++                                tile_draw.layer,
++                            ));
+                         }
+                     }
+ 
+                     stats.missing_tiles = missing_tiles;
+                 }
+ 
+-                if !batch_vertices.is_empty() {
+-                    stats.drawn_tiles = batch_draws.len();
+-                    self.write_tile_vertices(&batch_vertices);
++                if !instances.is_empty() {
++                    stats.drawn_tiles = instances.len();
++                    self.ensure_tile_instance_buffer_capacity(
++                        (instances.len() * std::mem::size_of::<TileInstanceRaw>()) as u64,
++                    );
++                    self.write_tile_instances(&instances);
+                     let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                         label: Some("osm-map-renderer-tile-pass"),
+                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+@@ -5696,17 +5975,16 @@ impl GpuSurface {
+                         multiview_mask: None,
+                     });
+                     render_pass.set_pipeline(&self.quad_pipeline);
+-
+-                    for (vertex_start, bind_group) in batch_draws {
+-                        let vertex_end =
+-                            vertex_start + (6 * std::mem::size_of::<TexturedVertex>()) as u64;
+-                        render_pass.set_bind_group(0, &bind_group, &[]);
+-                        render_pass.set_vertex_buffer(
+-                            0,
+-                            self.tile_vertex_buffer.slice(vertex_start..vertex_end),
+-                        );
+-                        render_pass.draw(0..6, 0..1);
+-                    }
++                    // One bind group (the whole texture array + sampler), the static
++                    // unit quad, the per-frame instance buffer — then a SINGLE draw of
++                    // all instances (was ~72+ draws, one per tile).
++                    render_pass.set_bind_group(0, &self.tile_array_bind_group, &[]);
++                    render_pass.set_vertex_buffer(0, self.tile_unit_quad_buffer.slice(..));
++                    let instance_bytes =
++                        (instances.len() * std::mem::size_of::<TileInstanceRaw>()) as u64;
++                    render_pass
++                        .set_vertex_buffer(1, self.tile_instance_buffer.slice(0..instance_bytes));
++                    render_pass.draw(0..6, 0..instances.len() as u32);
+                 }
+             }
+             // Vector path — tessellated geometry with per-tile transform uniforms.
+@@ -6032,29 +6310,29 @@ impl GpuSurface {
+         stats.drawn_tiles = drawn;
+     }
+ 
+-    fn ensure_tile_vertex_buffer_capacity(&mut self, required_bytes: u64) {
+-        if required_bytes > self.tile_vertex_buffer_capacity_bytes {
++    fn ensure_tile_instance_buffer_capacity(&mut self, required_bytes: u64) {
++        if required_bytes > self.tile_instance_buffer_capacity_bytes {
+             let capacity = required_bytes.next_power_of_two();
+-            self.tile_vertex_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+-                label: Some("osm-map-renderer-tile-vertex-buffer"),
++            self.tile_instance_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
++                label: Some("osm-map-renderer-tile-instance-buffer"),
+                 size: capacity,
+                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                 mapped_at_creation: false,
+             });
+-            self.tile_vertex_buffer_capacity_bytes = capacity;
++            self.tile_instance_buffer_capacity_bytes = capacity;
+         }
+     }
+ 
+-    fn write_tile_vertices(&self, vertices: &[TexturedVertex]) {
+-        let vertex_bytes = bytes_of(vertices);
++    fn write_tile_instances(&self, instances: &[TileInstanceRaw]) {
++        let instance_bytes = bytes_of(instances);
+         self.queue
+-            .write_buffer(&self.tile_vertex_buffer, 0, vertex_bytes);
++            .write_buffer(&self.tile_instance_buffer, 0, instance_bytes);
+     }
+ 
+     fn resolve_tile_draw(&mut self, tile_id: TileId) -> Option<TileDraw> {
+-        if let Some(uploaded_tile) = self.uploaded_tiles.get_ref_touch(&tile_id) {
++        if let Some(layer) = self.uploaded_tiles.layer_touch(&tile_id) {
+             return Some(TileDraw {
+-                bind_group: uploaded_tile.bind_group.clone(),
++                layer,
+                 uv_left: 0.0,
+                 uv_right: 1.0,
+                 uv_top: 0.0,
+@@ -6077,14 +6355,14 @@ impl GpuSurface {
+                 y: ancestor.y / 2,
+             };
+ 
+-            if let Some(uploaded_tile) = self.uploaded_tiles.get_ref_touch(&ancestor) {
++            if let Some(layer) = self.uploaded_tiles.layer_touch(&ancestor) {
+                 let factor = scale_divisor as f32;
+                 let uv_left = child_offset_x as f32 / factor;
+                 let uv_right = (child_offset_x + 1) as f32 / factor;
+                 let uv_top = child_offset_y as f32 / factor;
+                 let uv_bottom = (child_offset_y + 1) as f32 / factor;
+                 return Some(TileDraw {
+-                    bind_group: uploaded_tile.bind_group.clone(),
++                    layer,
+                     uv_left,
+                     uv_right,
+                     uv_top,
+@@ -6114,12 +6392,12 @@ impl GpuSurface {
+                 ) else {
+                     continue;
+                 };
+-                if let Some(uploaded_tile) = self.uploaded_tiles.get_ref_touch(&child) {
++                if let Some(layer) = self.uploaded_tiles.layer_touch(&child) {
+                     draws.push((
+                         quadrant_x,
+                         quadrant_y,
+                         TileDraw {
+-                            bind_group: uploaded_tile.bind_group.clone(),
++                            layer,
+                             uv_left: 0.0,
+                             uv_right: 1.0,
+                             uv_top: 0.0,
+@@ -6277,11 +6555,20 @@ fn tile_intersects_viewport(
+     max_x > 0.0 && min_x < width && max_y > 0.0 && min_y < height
+ }
+ 
+-fn tile_vertices(
++/// Builds one raster-tile instance from a screen-space quad, baking the per-frame
++/// map rotation into the NDC basis. The unit quad `(u, v)` maps to NDC as
++/// `origin + u*edge_u + v*edge_v`, which is identical to rotating the four
++/// axis-aligned NDC corners (the previous `tile_vertices` path): `origin` is the
++/// bottom-left corner via the affine `apply` (rotation about the focal pivot), and
++/// `edge_u`/`edge_v` are the rect's width/height vectors through the linear part
++/// only (`apply_linear`), so the translation is carried once by `origin`. Identity
++/// at bearing 0. `uv_rect` packs (uv offset.xy, uv scale.zw) for ancestor sub-UV.
++fn tile_instance(
+     quad: TileQuad,
+     config: &wgpu::SurfaceConfiguration,
+     rotation: ViewRotation,
+-) -> [TexturedVertex; 6] {
++    layer: u32,
++) -> TileInstanceRaw {
+     let width = config.width as f32;
+     let height = config.height as f32;
+     let left = quad.screen_x_px / width * 2.0 - 1.0;
+@@ -6289,40 +6576,22 @@ fn tile_vertices(
+     let top = 1.0 - quad.screen_y_px / height * 2.0;
+     let bottom = 1.0 - (quad.screen_y_px + quad.size_px) / height * 2.0;
+ 
+-    // Rotate the axis-aligned NDC corners about the screen center (the NDC
+-    // origin) with the aspect-corrected per-frame rotation. Identity at
+-    // bearing 0, so the corners stay put.
+-    let (bl_x, bl_y) = rotation.apply(left, bottom);
+-    let (br_x, br_y) = rotation.apply(right, bottom);
+-    let (tr_x, tr_y) = rotation.apply(right, top);
+-    let (tl_x, tl_y) = rotation.apply(left, top);
+-
+-    [
+-        TexturedVertex {
+-            position: [bl_x, bl_y],
+-            uv: [quad.uv_left, quad.uv_bottom],
+-        },
+-        TexturedVertex {
+-            position: [br_x, br_y],
+-            uv: [quad.uv_right, quad.uv_bottom],
+-        },
+-        TexturedVertex {
+-            position: [tr_x, tr_y],
+-            uv: [quad.uv_right, quad.uv_top],
+-        },
+-        TexturedVertex {
+-            position: [bl_x, bl_y],
+-            uv: [quad.uv_left, quad.uv_bottom],
+-        },
+-        TexturedVertex {
+-            position: [tr_x, tr_y],
+-            uv: [quad.uv_right, quad.uv_top],
+-        },
+-        TexturedVertex {
+-            position: [tl_x, tl_y],
+-            uv: [quad.uv_left, quad.uv_top],
+-        },
+-    ]
++    let origin = rotation.apply(left, bottom);
++    let edge_u = rotation.apply_linear(right - left, 0.0);
++    let edge_v = rotation.apply_linear(0.0, top - bottom);
++
++    TileInstanceRaw {
++        origin: [origin.0, origin.1],
++        edge_u: [edge_u.0, edge_u.1],
++        edge_v: [edge_v.0, edge_v.1],
++        uv_rect: [
++            quad.uv_left,
++            quad.uv_bottom,
++            quad.uv_right - quad.uv_left,
++            quad.uv_top - quad.uv_bottom,
++        ],
++        layer,
++    }
+ }
+ 
+ fn bytes_of<T>(slice: &[T]) -> &[u8] {

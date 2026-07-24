@@ -2406,6 +2406,8 @@ impl ApplicationHandler for DesktopMap {
             tile_url,
             cache_dir.to_string_lossy().into_owned(),
             format,
+            // Desktop harness keeps the historical uncapped default (engine ceiling).
+            osm_core::MAX_ZOOM,
         ) {
             Ok(renderer) => renderer,
             Err(error) => {

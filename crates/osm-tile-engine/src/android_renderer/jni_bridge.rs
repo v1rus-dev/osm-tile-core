@@ -30,10 +30,17 @@ fn renderer_from_engine_handle(engine_handle: jlong) -> Option<Arc<OsmTileEngine
     Some(unsafe { handle.into_arc::<OsmTileEngine>() })
 }
 
+// Java `int` (jint) → engine `u32` max-zoom. A negative value (never sent by the
+// Kotlin API, which validates) folds to 0; the renderer then clamps to the ceiling.
+fn max_zoom_from_jint(max_zoom: jint) -> u32 {
+    max_zoom.max(0) as u32
+}
+
 fn native_create_renderer(
     mut env: JNIEnv<'_>,
     tile_url_template: JString<'_>,
     cache_dir: JString<'_>,
+    max_zoom: jint,
 ) -> jlong {
     let Some(tile_url_template) = java_string(&mut env, &tile_url_template) else {
         return 0;
@@ -44,19 +51,24 @@ fn native_create_renderer(
 
     // The current Android entry point serves raster tiles; vector mode is
     // selected in-process (desktop harness) until a dedicated JNI entry exists.
-    match AndroidMapRenderer::new(tile_url_template, cache_dir, TileFormat::Raster) {
+    match AndroidMapRenderer::new(
+        tile_url_template,
+        cache_dir,
+        TileFormat::Raster,
+        max_zoom_from_jint(max_zoom),
+    ) {
         Ok(renderer) => Box::into_raw(Box::new(renderer)) as jlong,
         Err(_) => 0,
     }
 }
 
 #[cfg(feature = "mobile")]
-fn native_create_renderer_from_engine(engine_handle: jlong) -> jlong {
+fn native_create_renderer_from_engine(engine_handle: jlong, max_zoom: jint) -> jlong {
     let Some(engine) = renderer_from_engine_handle(engine_handle) else {
         return 0;
     };
 
-    match AndroidMapRenderer::from_engine(engine) {
+    match AndroidMapRenderer::from_engine(engine, max_zoom_from_jint(max_zoom)) {
         Ok(renderer) => Box::into_raw(Box::new(renderer)) as jlong,
         Err(_) => 0,
     }
@@ -126,6 +138,7 @@ fn native_add_tile_layer(
     url_template: JString<'_>,
     z_index: jint,
     opacity: jfloat,
+    max_zoom: jint,
 ) {
     let Some(layer_id) = java_string(&mut env, &layer_id) else {
         return;
@@ -140,6 +153,7 @@ fn native_add_tile_layer(
             url_template,
             z_index,
             opacity,
+            max_zoom: max_zoom_from_jint(max_zoom),
         });
     }
 }
@@ -233,8 +247,9 @@ pub extern "system" fn Java_yegor_cheprasov_osmtileengine_OsmMapView_nativeCreat
     _class: JClass<'_>,
     tile_url_template: JString<'_>,
     cache_dir: JString<'_>,
+    max_zoom: jint,
 ) -> jlong {
-    native_create_renderer(env, tile_url_template, cache_dir)
+    native_create_renderer(env, tile_url_template, cache_dir, max_zoom)
 }
 
 #[unsafe(no_mangle)]
@@ -300,8 +315,9 @@ pub extern "system" fn Java_yegor_cheprasov_osmtileengine_OsmMapView_nativeAddTi
     url_template: JString<'_>,
     z_index: jint,
     opacity: jfloat,
+    max_zoom: jint,
 ) {
-    native_add_tile_layer(env, ptr, layer_id, url_template, z_index, opacity);
+    native_add_tile_layer(env, ptr, layer_id, url_template, z_index, opacity, max_zoom);
 }
 
 #[unsafe(no_mangle)]
@@ -351,8 +367,9 @@ pub extern "system" fn Java_yegor_cheprasov_osmtileengine_OsmMapController_nativ
     _class: JClass<'_>,
     tile_url_template: JString<'_>,
     cache_dir: JString<'_>,
+    max_zoom: jint,
 ) -> jlong {
-    native_create_renderer(env, tile_url_template, cache_dir)
+    native_create_renderer(env, tile_url_template, cache_dir, max_zoom)
 }
 
 #[cfg(feature = "mobile")]
@@ -361,8 +378,9 @@ pub extern "system" fn Java_yegor_cheprasov_osmtileengine_OsmMapController_nativ
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
     engine_handle: jlong,
+    max_zoom: jint,
 ) -> jlong {
-    native_create_renderer_from_engine(engine_handle)
+    native_create_renderer_from_engine(engine_handle, max_zoom)
 }
 
 #[unsafe(no_mangle)]
@@ -428,8 +446,9 @@ pub extern "system" fn Java_yegor_cheprasov_osmtileengine_OsmMapController_nativ
     url_template: JString<'_>,
     z_index: jint,
     opacity: jfloat,
+    max_zoom: jint,
 ) {
-    native_add_tile_layer(env, ptr, layer_id, url_template, z_index, opacity);
+    native_add_tile_layer(env, ptr, layer_id, url_template, z_index, opacity, max_zoom);
 }
 
 #[unsafe(no_mangle)]

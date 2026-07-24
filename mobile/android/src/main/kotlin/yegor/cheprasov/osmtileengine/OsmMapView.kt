@@ -49,7 +49,11 @@ class OsmMapView @JvmOverloads constructor(
     )
 
     data class ZoomSnapConfig(
-        val enabled: Boolean = true,
+        // Disabled by default: continuous fractional zoom (Google/Mapbox-style). When enabled, the
+        // post-gesture snap to the nearest integer level visibly rolls the zoom backward whenever
+        // the fractional part is < 0.5, which reads as the map "zooming back out a little". Opt in
+        // only when pixel-crisp integer-zoom raster tiles matter more than smooth zoom.
+        val enabled: Boolean = false,
         val durationMs: Long = 180L,
     )
 
@@ -77,6 +81,7 @@ class OsmMapView @JvmOverloads constructor(
     private var zoomLimitConfigOverride: ZoomLimitConfig? = null
 
     private var tileUrlTemplate: String = ""
+    private var tileMaxZoom: Int = DEFAULT_TILE_MAX_ZOOM
     private var cacheDir: String = context.filesDir.resolve(DEFAULT_CACHE_DIR).absolutePath
     private var defaultCamera = OsmCamera()
     private var zoomOverlayEnabled = false
@@ -198,16 +203,20 @@ class OsmMapView @JvmOverloads constructor(
         updateFpsOverlayVisibility()
     }
 
-    fun setTileUrlTemplate(template: String) {
-        if (tileUrlTemplate == template) return
+    fun setTileUrlTemplate(template: String, maxZoom: Int = DEFAULT_TILE_MAX_ZOOM) {
+        require(maxZoom in MIN_ZOOM.toInt()..MAX_ZOOM.toInt()) {
+            "Tile layer maxZoom must be in ${MIN_ZOOM.toInt()}..${MAX_ZOOM.toInt()}"
+        }
+        if (tileUrlTemplate == template && tileMaxZoom == maxZoom) return
         tileUrlTemplate = template
-        internalController?.updateRendererConfig(tileUrlTemplate, cacheDir)
+        tileMaxZoom = maxZoom
+        internalController?.updateRendererConfig(tileUrlTemplate, cacheDir, tileMaxZoom)
     }
 
     fun setCacheDir(path: String) {
         if (cacheDir == path) return
         cacheDir = path
-        internalController?.updateRendererConfig(tileUrlTemplate, cacheDir)
+        internalController?.updateRendererConfig(tileUrlTemplate, cacheDir, tileMaxZoom)
     }
 
     fun setEngine(engine: OsmTileEngine?) {
@@ -398,8 +407,9 @@ class OsmMapView @JvmOverloads constructor(
         urlTemplate: String? = null,
         zIndex: Int = 0,
         opacity: Float = 1f,
+        maxZoom: Int = DEFAULT_TILE_MAX_ZOOM,
     ) {
-        ensureActiveController().addTileLayer(layerId, urlTemplate, zIndex, opacity)
+        ensureActiveController().addTileLayer(layerId, urlTemplate, zIndex, opacity, maxZoom)
     }
 
     fun removeLayer(layerId: String) {
@@ -811,7 +821,7 @@ class OsmMapView @JvmOverloads constructor(
             return existing
         }
 
-        return OsmMapController(tileUrlTemplate, cacheDir).also { controller ->
+        return OsmMapController(tileUrlTemplate, cacheDir, tileMaxZoom).also { controller ->
             internalController = controller
             controller.setCamera(defaultCamera, CameraChangeReason.RESTORE)
         }

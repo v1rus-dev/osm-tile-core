@@ -5,7 +5,6 @@ import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.os.Handler
 import android.os.Looper
-import android.view.Choreographer
 import android.view.Surface
 import android.view.animation.DecelerateInterpolator
 import androidx.annotation.Keep
@@ -26,6 +25,14 @@ internal const val MIN_ZOOM = 0.0
 internal const val MAX_ZOOM = 30.0
 internal const val MAX_TRANSIENT_ZOOM_OVERSHOOT = 1.0
 internal const val MAX_PITCH = 85.0
+
+/**
+ * Default per-tile-layer max zoom. Equal to the engine ceiling ([MAX_ZOOM]), so a layer that
+ * does not set its own value keeps the historical behavior (interactive zoom capped at 30, no
+ * prefetch cap). Set a lower value per source (e.g. 19 for OSM.org) to stop the user zooming
+ * past the deepest tiles the source serves.
+ */
+const val DEFAULT_TILE_MAX_ZOOM: Int = 30
 
 @Keep
 data class OsmCoordinate(
@@ -116,6 +123,7 @@ private data class TileLayerState(
     val zIndex: Int,
     val opacity: Float,
     val visible: Boolean,
+    val maxZoom: Int,
 )
 
 private data class PendingFitBoundsRequest(
@@ -222,6 +230,9 @@ class OsmMapController private constructor(
     private val ownsEngine: Boolean,
     private var defaultTileUrlTemplate: String?,
     private var cacheDir: String?,
+    // Max zoom of the primary ("base") tile layer created at native-renderer construction.
+    // Feeds the native prefetch cap and participates in effectiveMaxZoom() for the interactive clamp.
+    private var defaultTileMaxZoom: Int,
 ) : AutoCloseable {
     private var cameraAnimator: ValueAnimator? = null
     private var pendingFitBounds: PendingFitBoundsRequest? = null
@@ -236,8 +247,6 @@ class OsmMapController private constructor(
     private var attachedSurface: Surface? = null
     private var attachedView: WeakReference<OsmMapView>? = null
     private var destroyed = false
-    private var pendingNativeCamera: OsmCamera? = null
-    private var nativeCameraFrameScheduled = false
 
     private val tileLayers = LinkedHashMap<String, TileLayerState>()
     private val internalObservers = LinkedHashMap<Any, (OsmCamera, CameraChangeReason) -> Unit>()
@@ -253,25 +262,25 @@ class OsmMapController private constructor(
     private var telemetryPollScheduled = false
     private val telemetryHandler = Handler(Looper.getMainLooper())
     private val telemetryRunnable = Runnable { stepTelemetry() }
-    private val nativeCameraFrameCallback = Choreographer.FrameCallback {
-        nativeCameraFrameScheduled = false
-        val camera = pendingNativeCamera ?: return@FrameCallback
-        pendingNativeCamera = null
-        pushCameraToNative(camera)
-    }
 
     init {
+        validateTileMaxZoom(defaultTileMaxZoom)
         OsmNativeLibrary.ensureLoaded()
-        nativeHandle = nativeCreateRendererFromEngine(engine.uniffiCloneHandle())
+        nativeHandle = nativeCreateRendererFromEngine(engine.uniffiCloneHandle(), defaultTileMaxZoom)
         check(nativeHandle != 0L) { "Failed to create native renderer for OsmMapController" }
         pushCameraToNative()
     }
 
-    constructor(tileUrlTemplate: String, cacheDir: String) : this(
+    constructor(
+        tileUrlTemplate: String,
+        cacheDir: String,
+        maxZoom: Int = DEFAULT_TILE_MAX_ZOOM,
+    ) : this(
         engine = OsmTileEngine(tileUrlTemplate, cacheDir),
         ownsEngine = true,
         defaultTileUrlTemplate = tileUrlTemplate,
         cacheDir = cacheDir,
+        defaultTileMaxZoom = maxZoom,
     )
 
     constructor(engine: OsmTileEngine) : this(
@@ -279,6 +288,7 @@ class OsmMapController private constructor(
         ownsEngine = false,
         defaultTileUrlTemplate = null,
         cacheDir = null,
+        defaultTileMaxZoom = DEFAULT_TILE_MAX_ZOOM,
     )
 
     fun getCamera(): OsmCamera = camera
@@ -341,10 +351,22 @@ class OsmMapController private constructor(
 
     fun getSettledMinZoom(): Double = settledMinZoom
 
-    fun getSettledMaxZoom(): Double = MAX_ZOOM
+    fun getSettledMaxZoom(): Double = effectiveMaxZoom()
+
+    /**
+     * Deepest zoom the user can settle at: the max `maxZoom` across the primary tile layer and any
+     * added tile layers (the deepest source available), falling back to [MAX_ZOOM] when none set a
+     * lower value. Recomputed on demand so layer add/remove/URL changes take effect immediately.
+     */
+    internal fun effectiveMaxZoom(): Double {
+        val deepest = tileLayers.values.fold(defaultTileMaxZoom) { acc, layer ->
+            maxOf(acc, layer.maxZoom)
+        }
+        return deepest.toDouble()
+    }
 
     internal fun clampSettledZoom(zoom: Double): Double =
-        zoom.coerceIn(settledMinZoom, MAX_ZOOM)
+        zoom.coerceIn(settledMinZoom, effectiveMaxZoom())
 
     internal fun clampGestureZoom(zoom: Double): Double {
         val overshoot = zoomLimitConfig.rubberBandZoom
@@ -352,14 +374,16 @@ class OsmMapController private constructor(
             MinimumZoomMode.COVER_VIEWPORT -> settledMinZoom
             MinimumZoomMode.FIT_WIDTH -> settledMinZoom - overshoot
         }
+        // Keep the rubber-band overshoot ABOVE the source cap so the gesture still feels elastic;
+        // the post-gesture snap settles back down to effectiveMaxZoom().
         return zoom.coerceIn(
             minGestureZoom,
-            MAX_ZOOM + overshoot,
+            effectiveMaxZoom() + overshoot,
         )
     }
 
     internal fun nearestSettledZoomLevel(zoom: Double): Double =
-        nearestZoomLevel(zoom, settledMinZoom, MAX_ZOOM)
+        nearestZoomLevel(zoom, settledMinZoom, effectiveMaxZoom())
 
     fun setCamera(
         camera: OsmCamera,
@@ -534,27 +558,35 @@ class OsmMapController private constructor(
         urlTemplate: String? = null,
         zIndex: Int = 0,
         opacity: Float = 1f,
+        maxZoom: Int = DEFAULT_TILE_MAX_ZOOM,
     ) {
         ensureNotDestroyed()
+        validateTileMaxZoom(maxZoom)
         val layerState = TileLayerState(
             layerId = layerId,
             urlTemplate = urlTemplate,
             zIndex = zIndex,
             opacity = opacity.coerceIn(0f, 1f),
             visible = tileLayers[layerId]?.visible ?: true,
+            maxZoom = maxZoom,
         )
         tileLayers[layerId] = layerState
-        if (nativeHandle == 0L) return
-        nativeAddTileLayer(
-            nativeHandle,
-            layerId,
-            resolveUrlTemplate(layerState),
-            zIndex,
-            layerState.opacity,
-        )
-        if (!layerState.visible) {
-            nativeSetLayerVisible(nativeHandle, layerId, false)
+        if (nativeHandle != 0L) {
+            nativeAddTileLayer(
+                nativeHandle,
+                layerId,
+                resolveUrlTemplate(layerState),
+                zIndex,
+                layerState.opacity,
+                maxZoom,
+            )
+            if (!layerState.visible) {
+                nativeSetLayerVisible(nativeHandle, layerId, false)
+            }
         }
+        // Adding/replacing a layer can change effectiveMaxZoom(); pull the camera back if it now
+        // sits above the deepest available source.
+        reconcileCameraWithSettledBounds(CameraChangeReason.RESTORE)
     }
 
     fun removeLayer(layerId: String) {
@@ -563,6 +595,8 @@ class OsmMapController private constructor(
         if (nativeHandle != 0L) {
             nativeRemoveLayer(nativeHandle, layerId)
         }
+        // Removing a layer can lower effectiveMaxZoom(); reconcile the camera against the new cap.
+        reconcileCameraWithSettledBounds(CameraChangeReason.RESTORE)
     }
 
     fun setLayerVisible(layerId: String, visible: Boolean) {
@@ -595,7 +629,6 @@ class OsmMapController private constructor(
         cameraAnimator?.cancel()
         cameraAnimator = null
         pendingFitBounds = null
-        cancelScheduledNativeCameraPush()
 
         if (surfaceReady && nativeHandle != 0L) {
             nativeSurfaceDestroyed(nativeHandle)
@@ -693,14 +726,25 @@ class OsmMapController private constructor(
         }
     }
 
-    internal fun updateRendererConfig(tileUrlTemplate: String, cacheDir: String) {
+    internal fun updateRendererConfig(
+        tileUrlTemplate: String,
+        cacheDir: String,
+        maxZoom: Int = DEFAULT_TILE_MAX_ZOOM,
+    ) {
         ensureNotDestroyed()
         check(ownsEngine) {
             "updateRendererConfig is only supported for controllers that own their OsmTileEngine"
         }
-        if (defaultTileUrlTemplate == tileUrlTemplate && this.cacheDir == cacheDir) return
+        validateTileMaxZoom(maxZoom)
+        if (defaultTileUrlTemplate == tileUrlTemplate &&
+            this.cacheDir == cacheDir &&
+            defaultTileMaxZoom == maxZoom
+        ) {
+            return
+        }
         defaultTileUrlTemplate = tileUrlTemplate
         this.cacheDir = cacheDir
+        defaultTileMaxZoom = maxZoom
         recreateNativeRenderer()
     }
 
@@ -721,9 +765,12 @@ class OsmMapController private constructor(
                 requireNotNull(cacheDir),
             )
         }
-        nativeHandle = nativeCreateRendererFromEngine(engine.uniffiCloneHandle())
+        nativeHandle = nativeCreateRendererFromEngine(engine.uniffiCloneHandle(), defaultTileMaxZoom)
         check(nativeHandle != 0L) { "Failed to recreate native renderer for OsmMapController" }
         replayLayerState()
+        // The new primary max zoom may be lower than before; clamp the retained camera against the
+        // updated effectiveMaxZoom() before pushing it to the freshly-created native renderer.
+        this.camera = normalizeCameraForReason(this.camera, CameraChangeReason.RESTORE)
 
         val surface = attachedSurface
         if (surfaceReady && surface != null && surface.isValid && nativeHandle != 0L) {
@@ -745,6 +792,7 @@ class OsmMapController private constructor(
                 resolveUrlTemplate(layerState),
                 layerState.zIndex,
                 layerState.opacity,
+                layerState.maxZoom,
             )
             if (!layerState.visible) {
                 nativeSetLayerVisible(nativeHandle, layerState.layerId, false)
@@ -776,22 +824,6 @@ class OsmMapController private constructor(
         )
     }
 
-    private fun scheduleCameraToNative(camera: OsmCamera) {
-        pendingNativeCamera = camera
-        if (nativeCameraFrameScheduled) return
-
-        nativeCameraFrameScheduled = true
-        Choreographer.getInstance().postFrameCallback(nativeCameraFrameCallback)
-    }
-
-    private fun cancelScheduledNativeCameraPush() {
-        pendingNativeCamera = null
-        if (!nativeCameraFrameScheduled) return
-
-        nativeCameraFrameScheduled = false
-        Choreographer.getInstance().removeFrameCallback(nativeCameraFrameCallback)
-    }
-
     private fun applyCamera(
         camera: OsmCamera,
         reason: CameraChangeReason,
@@ -804,12 +836,14 @@ class OsmMapController private constructor(
         pendingFitBounds = null
         val normalized = normalizeCameraForReason(camera, reason)
         this.camera = normalized
-        if (reason == CameraChangeReason.GESTURE) {
-            scheduleCameraToNative(normalized)
-        } else {
-            cancelScheduledNativeCameraPush()
-            pushCameraToNative(normalized)
-        }
+        // All camera updates — gesture, programmatic, and restore — push to native
+        // synchronously. Gesture updates previously deferred to the next
+        // Choreographer frame, which added up to one vsync (~16.67ms) of input lag.
+        // The defer is removed: pan and zoom are mutually exclusive per touch event
+        // and Android batches touch history into one MotionEvent per vsync, so at
+        // most one gesture camera arrives per input event — a synchronous JNI push
+        // per event is cheap (µs) and bounded by the touch event rate.
+        pushCameraToNative(normalized)
         dispatchCameraChanged(normalized, reason)
     }
 
@@ -834,7 +868,7 @@ class OsmMapController private constructor(
 
         val zoomX = zoomToFitSpan(spanX, usableWidthPx)
         val zoomY = zoomToFitSpan(spanY, usableHeightPx)
-        val targetZoom = minOf(zoomX, zoomY).coerceIn(settledMinZoom, MAX_ZOOM)
+        val targetZoom = minOf(zoomX, zoomY).coerceIn(settledMinZoom, effectiveMaxZoom())
 
         return OsmCamera(
             centerLat = normalizedYToLatitude(centerY),
@@ -935,6 +969,12 @@ class OsmMapController private constructor(
             kotlin.math.abs(left.zoom - right.zoom) < 0.000_001 &&
             kotlin.math.abs(left.bearing - right.bearing) < 0.000_001 &&
             kotlin.math.abs(left.pitch - right.pitch) < 0.000_001
+
+    private fun validateTileMaxZoom(maxZoom: Int) {
+        require(maxZoom in MIN_ZOOM.toInt()..MAX_ZOOM.toInt()) {
+            "Tile layer maxZoom must be in ${MIN_ZOOM.toInt()}..${MAX_ZOOM.toInt()}"
+        }
+    }
 
     private fun validateZoomLimitConfig(config: ZoomLimitConfig) {
         require(config.rubberBandZoom.isFinite()) { "Rubber-band zoom must be finite" }
@@ -1106,7 +1146,10 @@ class OsmMapController private constructor(
         private const val TELEMETRY_POLL_INTERVAL_MS = 250L
 
         @JvmStatic
-        private external fun nativeCreateRendererFromEngine(engineHandle: Long): Long
+        private external fun nativeCreateRendererFromEngine(
+            engineHandle: Long,
+            maxZoom: Int,
+        ): Long
 
         @JvmStatic
         private external fun nativeSurfaceCreated(ptr: Long, surface: Surface)
@@ -1142,6 +1185,7 @@ class OsmMapController private constructor(
             urlTemplate: String,
             zIndex: Int,
             opacity: Float,
+            maxZoom: Int,
         )
 
         @JvmStatic

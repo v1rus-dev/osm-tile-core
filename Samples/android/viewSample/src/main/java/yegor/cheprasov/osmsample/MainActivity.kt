@@ -17,7 +17,9 @@ class MainActivity : AppCompatActivity() {
 
         val mapView = findViewById<OsmMapView>(R.id.osmMapView)
         mapView.setCacheDir(cacheDir.absolutePath)
-        mapView.setTileUrlTemplate(DEV_TILE_URL_TEMPLATE)
+        // OSM.org serves tiles only up to z19; cap interactive zoom there to avoid blurry
+        // over-zoom (the local Docker dev server below serves up to z20 — use maxZoom = 20 for it).
+        mapView.setTileUrlTemplate(OSM_TILE_URL_TEMPLATE, maxZoom = 19)
         mapView.setZoomOverlayEnabled(enabled = true)
         mapView.setCenterCoordinatesOverlayEnabled(enabled = true)
         mapView.setFpsOverlayEnabled(enabled = true)
@@ -29,11 +31,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private companion object {
-        // Emulator-only loopback alias for the host machine; matches the desktop harness's
-        // local Docker tile server (see local-tile-servers dev setup).
+        // Public OSM tile server (HTTPS, no API key), reachable from a real device — unlike the
+        // local Docker server below (emulator-only via the 10.0.2.2 loopback alias). Global
+        // coverage, so any camera works. The engine sends a valid User-Agent (osm-tile-engine/0.1),
+        // which tile.openstreetmap.org requires. NOTE: caps at z19 (z20+ → 404) and is subject to
+        // the OSM tile usage policy — fine for interactive device testing, not bulk use.
+        const val OSM_TILE_URL_TEMPLATE = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+        // Local Docker tile server (Belarus OSM extract, osm-belarus container) — emulator-only via
+        // the 10.0.2.2 host-loopback alias. Swap the setTileUrlTemplate arg above to use it.
         const val DEV_TILE_URL_TEMPLATE = "http://10.0.2.2:8080/tile/{z}/{x}/{y}.png"
-        // Minsk — the dev tile server serves a Belarus OSM extract (osm-belarus container),
-        // so the default camera must sit over Belarus to render non-empty tiles.
+        // Minsk default camera (works on either source; the Belarus dev extract only has data here).
         const val MINSK_LAT = 53.9006
         const val MINSK_LON = 27.5590
         const val DEFAULT_ZOOM = 12.0
