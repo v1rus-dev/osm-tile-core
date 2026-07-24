@@ -81,6 +81,7 @@ class OsmMapView @JvmOverloads constructor(
     private var defaultCamera = OsmCamera()
     private var zoomOverlayEnabled = false
     private var centerCoordinatesOverlayEnabled = false
+    private var fpsOverlayEnabled = false
     private var externalEngine: OsmTileEngine? = null
     private var externalController: OsmMapController? = null
     private var externalControllerManaged = false
@@ -91,6 +92,11 @@ class OsmMapView @JvmOverloads constructor(
     private val overlayContainer = LinearLayout(context)
     private val zoomOverlayView = buildOverlayTextView()
     private val centerCoordinatesOverlayView = buildOverlayTextView()
+    // FPS/frame-time debug HUD lives in the opposite (top-end) corner so it never overlaps the
+    // top-start zoom/center overlays. Fed by the controller's OnTelemetryListener subscription
+    // (not the camera listener), because frame telemetry keeps moving while the camera is stationary.
+    private val fpsOverlayContainer = LinearLayout(context)
+    private val fpsOverlayView = buildOverlayTextView()
     private val viewConfiguration = ViewConfiguration.get(context)
     private val touchSlopSquared = viewConfiguration.scaledTouchSlop
         .toFloat()
@@ -163,10 +169,33 @@ class OsmMapView @JvmOverloads constructor(
         overlayContainer.addView(centerCoordinatesOverlayView)
         addView(overlayContainer)
 
+        fpsOverlayContainer.orientation = LinearLayout.VERTICAL
+        fpsOverlayContainer.layoutParams = LayoutParams(
+            LayoutParams.WRAP_CONTENT,
+            LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.END,
+        ).apply {
+            val margin = dpToPx(12)
+            setMargins(margin, margin, margin, margin)
+        }
+        fpsOverlayContainer.isClickable = false
+        fpsOverlayContainer.isFocusable = false
+        fpsOverlayContainer.addView(fpsOverlayView)
+        addView(fpsOverlayContainer)
+
+        // Long-press the FPS pill to reset the session-min fps (drop the accumulated worst frame).
+        // Listener is on the small pill view only, so it never interferes with map gestures.
+        fpsOverlayView.isLongClickable = true
+        fpsOverlayView.setOnLongClickListener {
+            getController()?.resetMinFps()
+            true
+        }
+
         isFocusable = true
         isClickable = true
         updateOverlayContent()
         updateOverlayVisibility()
+        updateFpsOverlayVisibility()
     }
 
     fun setTileUrlTemplate(template: String) {
@@ -397,6 +426,17 @@ class OsmMapView @JvmOverloads constructor(
         updateOverlayVisibility()
     }
 
+    fun setFpsOverlayEnabled(enabled: Boolean) {
+        if (fpsOverlayEnabled == enabled) return
+        fpsOverlayEnabled = enabled
+        updateFpsOverlayVisibility()
+        if (enabled) {
+            // Show a placeholder until the first telemetry tick arrives via the subscription.
+            fpsOverlayView.text = formatTelemetry(telemetry = null, sessionMinFps = 0.0)
+        }
+        syncTelemetrySubscription()
+    }
+
     override fun surfaceCreated(holder: SurfaceHolder) {
         surfaceReady = true
         ensureActiveController().onSurfaceCreated(holder.surface)
@@ -423,6 +463,7 @@ class OsmMapView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         boundController?.let { controller ->
+            controller.removeInternalTelemetryObserver(this)
             controller.removeInternalCameraObserver(this)
             if (surfaceReady) {
                 controller.onSurfaceDestroyed()
@@ -790,6 +831,7 @@ class OsmMapView @JvmOverloads constructor(
         }
         boundController = controller
         updateOverlayContent(controller.getCamera())
+        syncTelemetrySubscription()
 
         if (surfaceReady && mapSurfaceView.holder.surface.isValid) {
             controller.onSurfaceCreated(mapSurfaceView.holder.surface)
@@ -804,6 +846,7 @@ class OsmMapView @JvmOverloads constructor(
     }
 
     private fun unbindController(controller: OsmMapController, destroy: Boolean) {
+        controller.removeInternalTelemetryObserver(this)
         controller.removeInternalCameraObserver(this)
         if (surfaceReady) {
             controller.onSurfaceDestroyed()
@@ -867,11 +910,48 @@ class OsmMapView @JvmOverloads constructor(
 
     private fun formatCoordinate(value: Double): String = String.format(Locale.US, "%.5f", value)
 
+    private fun updateFpsOverlayVisibility() {
+        fpsOverlayContainer.visibility = if (fpsOverlayEnabled) VISIBLE else GONE
+    }
+
+    // Registers/unregisters this view as the controller's telemetry subscriber based on whether the
+    // overlay is enabled. The controller drives the polling cadence and pushes ticks to this view.
+    private fun syncTelemetrySubscription() {
+        val controller = boundController ?: return
+        if (fpsOverlayEnabled) {
+            controller.addInternalTelemetryObserver(this) { telemetry ->
+                updateFpsOverlayContent(telemetry)
+            }
+        } else {
+            controller.removeInternalTelemetryObserver(this)
+        }
+    }
+
+    private fun updateFpsOverlayContent(telemetry: TelemetrySnapshotData) {
+        // Session-minimum fps is controller-tracked; the pushed snapshot is the current interval.
+        fpsOverlayView.text =
+            formatTelemetry(telemetry, getController()?.getSessionMinFps() ?: 0.0)
+    }
+
+    private fun formatTelemetry(telemetry: TelemetrySnapshotData?, sessionMinFps: Double): String {
+        // No renderer yet / no frame produced (idle before first render): show a placeholder
+        // rather than a misleading "FPS 0".
+        if (telemetry == null || telemetry.fps <= 0.0) return "FPS --"
+        // Two lines keep the pill compact so it never runs off-screen; tiles count dropped for space.
+        return String.format(
+            Locale.US,
+            "FPS %.0f (min %.0f)\nframe %.1fms  render %.1fms",
+            telemetry.fps,
+            sessionMinFps,
+            telemetry.frameMs,
+            telemetry.renderMs,
+        )
+    }
+
     private fun dpToPx(value: Int): Int =
         TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_DIP,
             value.toFloat(),
             resources.displayMetrics,
         ).toInt()
-
 }

@@ -20,6 +20,7 @@ class MainActivity : AppCompatActivity() {
         mapView.setTileUrlTemplate(DEV_TILE_URL_TEMPLATE)
         mapView.setZoomOverlayEnabled(enabled = true)
         mapView.setCenterCoordinatesOverlayEnabled(enabled = true)
+        mapView.setFpsOverlayEnabled(enabled = true)
         mapView.setCamera(
             centerLat = MINSK_LAT,
             centerLon = MINSK_LON,

@@ -190,6 +190,43 @@ fn native_set_layer_opacity(
     }
 }
 
+// Debug HUD accessor: packs the current published telemetry snapshot into a
+// fixed-layout double[] for the Kotlin FPS overlay. Layout must stay in sync with
+// `OsmMapController.getTelemetry`: [fps, frame_ms, render_ms, visible_tiles,
+// drawn_tiles, max_frame_ms]. `usize` tile counts widen losslessly into f64 for
+// the HUD's range.
+const TELEMETRY_FIELD_COUNT: usize = 6;
+
+fn native_get_telemetry(env: JNIEnv<'_>, ptr: jlong) -> jdoubleArray {
+    let values: [jdouble; TELEMETRY_FIELD_COUNT] = renderer_from_ptr(ptr)
+        .map(|renderer| {
+            // Same clone-out-of-mutex read as the desktop `latest_stats`, which is gated to the
+            // off-Android facade; a child module may read the parent's private `stats` field.
+            let stats = renderer
+                .stats
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default();
+            [
+                jdouble::from(stats.fps),
+                jdouble::from(stats.avg_frame_ms),
+                jdouble::from(stats.avg_render_ms),
+                stats.visible_tiles as jdouble,
+                stats.drawn_tiles as jdouble,
+                jdouble::from(stats.max_frame_ms),
+            ]
+        })
+        .unwrap_or([0.0; TELEMETRY_FIELD_COUNT]);
+
+    let Ok(array) = env.new_double_array(TELEMETRY_FIELD_COUNT as jni::sys::jsize) else {
+        return std::ptr::null_mut();
+    };
+    if env.set_double_array_region(&array, 0, &values).is_err() {
+        return std::ptr::null_mut();
+    }
+    array.into_raw()
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_yegor_cheprasov_osmtileengine_OsmMapView_nativeCreateRenderer(
     env: JNIEnv<'_>,
@@ -297,6 +334,15 @@ pub extern "system" fn Java_yegor_cheprasov_osmtileengine_OsmMapView_nativeSetLa
     opacity: jfloat,
 ) {
     native_set_layer_opacity(env, ptr, layer_id, opacity);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_yegor_cheprasov_osmtileengine_OsmMapController_nativeGetTelemetry(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    ptr: jlong,
+) -> jdoubleArray {
+    native_get_telemetry(env, ptr)
 }
 
 #[unsafe(no_mangle)]

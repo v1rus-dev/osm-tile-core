@@ -24,7 +24,7 @@ use jni::JNIEnv;
 #[cfg(target_os = "android")]
 use jni::objects::{JClass, JObject, JString};
 #[cfg(target_os = "android")]
-use jni::sys::{jboolean, jdouble, jfloat, jint, jlong};
+use jni::sys::{jboolean, jdouble, jdoubleArray, jfloat, jint, jlong};
 // Off-Android the desktop surface is built from any raw-window-handle provider.
 #[cfg(not(target_os = "android"))]
 use wgpu::rwh::{HasDisplayHandle, HasWindowHandle};
@@ -298,6 +298,13 @@ struct TileTelemetry {
     decode_time_total_ns: u128,
     render_count: u64,
     render_time_total_ns: u128,
+    // Worst single frame-to-frame interval (ms) within the current telemetry
+    // interval; reset each interval in `log_telemetry_if_due`. Feeds the HUD's
+    // min-fps (1000 / max) so single-frame stutters are visible. Inter-frame gaps
+    // that spanned an idle recv()-block (a user pause between gestures) are
+    // excluded when recorded in `write_stats_snapshot`, so this reflects real
+    // rendered-frame worst cases rather than idle time.
+    frame_ms_max: f32,
     render_visible_tiles: u64,
     render_drawn_tiles: u64,
     render_missing_tiles: u64,
@@ -471,6 +478,11 @@ pub struct TelemetrySnapshot {
     pub fps: f32,
     /// Last frame-to-frame interval in milliseconds.
     pub avg_frame_ms: f32,
+    /// Worst (maximum) single frame-to-frame interval seen within the current
+    /// ~1s telemetry interval, reset each interval. Reveals single-frame stutters
+    /// that the per-frame `avg_frame_ms` / `fps` hide; the minimum instantaneous
+    /// fps is `1000 / max_frame_ms`.
+    pub max_frame_ms: f32,
     pub avg_render_ms: f32,
     pub avg_fetch_ms: f32,
     pub avg_decode_ms: f32,
@@ -1827,6 +1839,10 @@ struct RendererWorker {
     pending_camera: Option<MapCamera>,
     needs_render: bool,
     render_in_flight: bool,
+    // Tracks whether the worker idle-blocked in recv() since the last rendered frame, so the
+    // resulting inter-frame gap can be excluded from the worst-frame stutter metric (a user
+    // pause, not a slow render).
+    idle_wait_since_last_frame: bool,
     // Marker instance-buffer idle-cost gate (AC-25), distinct from `needs_render`:
     // it decides whether the marker instance buffer must be rebuilt, not whether a
     // frame is drawn. Armed two ways — (1) a marker command arm sets it directly
@@ -2328,6 +2344,7 @@ impl RendererWorker {
             pending_camera: None,
             needs_render: false,
             render_in_flight: false,
+            idle_wait_since_last_frame: false,
             #[cfg(feature = "marker-render")]
             markers_dirty: false,
             #[cfg(feature = "marker-render")]
@@ -2388,6 +2405,12 @@ impl RendererWorker {
 
         loop {
             let timeout = self.time_until_next_frame();
+            if timeout.is_none() {
+                // Nothing to render: the worker is about to block in recv() waiting for the
+                // next command (an idle pause between gestures). Mark it so the next
+                // inter-frame gap is excluded from the worst-frame stutter metric.
+                self.idle_wait_since_last_frame = true;
+            }
             let recv_result = match timeout {
                 Some(timeout) => receiver.recv_timeout(timeout),
                 None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -3811,6 +3834,11 @@ impl RendererWorker {
         let render_started = Instant::now();
         // Previous frame instant (before overwrite) drives the instantaneous fps.
         let previous_frame = self.frame_timing.last_frame;
+        // Capture and reset whether the worker idle-blocked in recv() since the last frame;
+        // if so, the gap to `previous_frame` is a user pause and is excluded from the
+        // worst-frame stutter metric in `write_stats_snapshot`.
+        let spanned_idle_wait = self.idle_wait_since_last_frame;
+        self.idle_wait_since_last_frame = false;
         self.frame_timing.last_frame = Some(render_started);
         let visible_tiles = if self.has_visible_tile_layer() {
             match self.state.visible_tiles() {
@@ -3932,7 +3960,7 @@ impl RendererWorker {
         let render_counts = (stats.visible_tiles, stats.drawn_tiles, stats.missing_tiles);
         self.telemetry
             .record_render(render_started.elapsed(), stats);
-        self.write_stats_snapshot(previous_frame, render_started, render_counts);
+        self.write_stats_snapshot(previous_frame, render_started, render_counts, spanned_idle_wait);
         self.log_telemetry_if_due();
     }
 
@@ -3984,10 +4012,11 @@ impl RendererWorker {
     /// once per frame). `fps` / `avg_frame_ms` come from the real frame-to-frame
     /// delta; the averages reflect the frame just recorded.
     fn write_stats_snapshot(
-        &self,
+        &mut self,
         previous_frame: Option<Instant>,
         frame_at: Instant,
         render_counts: (usize, usize, usize),
+        spanned_idle_wait: bool,
     ) {
         let frame_ms = previous_frame
             .map(|prev| frame_at.saturating_duration_since(prev).as_secs_f32() * 1000.0)
@@ -3997,6 +4026,15 @@ impl RendererWorker {
         } else {
             0.0
         };
+        // Count this frame toward the worst-frame (min-fps) metric UNLESS the worker
+        // idle-blocked in recv() since the previous rendered frame — that gap is a user
+        // pause between gestures (command-driven engine), not a slow render. A frame
+        // rendered while work was continuously pending IS counted even if long, so a real
+        // freeze/stutter still surfaces. Replaces a former absolute-time cutoff that could
+        // silently hide a genuine long render.
+        if !spanned_idle_wait {
+            self.telemetry.frame_ms_max = self.telemetry.frame_ms_max.max(frame_ms);
+        }
         let (visible_tiles, drawn_tiles, missing_tiles) = render_counts;
         let (gpu_cache_bytes, gpu_cache_entries) = self
             .gpu
@@ -4012,6 +4050,7 @@ impl RendererWorker {
         let snapshot = TelemetrySnapshot {
             fps,
             avg_frame_ms: frame_ms,
+            max_frame_ms: self.telemetry.frame_ms_max,
             avg_render_ms: self.telemetry.avg_render_ms() as f32,
             avg_fetch_ms: self.telemetry.avg_fetch_ms() as f32,
             avg_decode_ms: self.telemetry.avg_decode_ms() as f32,
@@ -4374,6 +4413,10 @@ impl RendererWorker {
             self.telemetry.camera_updates_applied,
             self.telemetry.camera_updates_coalesced,
         ));
+
+        // Reset the per-interval worst-frame accumulator so `max_frame_ms` tracks
+        // the current interval only (matches the ~1s log cadence).
+        self.telemetry.frame_ms_max = 0.0;
     }
 
     fn tile_request_lane(

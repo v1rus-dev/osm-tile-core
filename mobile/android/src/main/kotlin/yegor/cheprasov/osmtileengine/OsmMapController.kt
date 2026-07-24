@@ -3,6 +3,8 @@ package yegor.cheprasov.osmtileengine
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
+import android.os.Handler
+import android.os.Looper
 import android.view.Choreographer
 import android.view.Surface
 import android.view.animation.DecelerateInterpolator
@@ -48,6 +50,32 @@ data class OsmCamera(
     val pitch: Double = 0.0,
 )
 
+/**
+ * Snapshot of the engine's live render telemetry, surfaced for a debug FPS/frame-time HUD.
+ * Mirrors the fixed `double[]` layout produced by the native `nativeGetTelemetry` bridge.
+ */
+@Keep
+data class TelemetrySnapshotData(
+    val fps: Double,
+    val frameMs: Double,
+    val renderMs: Double,
+    val visibleTiles: Int,
+    val drawnTiles: Int,
+    /** Worst single frame time (ms) within the current ~1s engine interval. */
+    val maxFrameMs: Double,
+) {
+    /**
+     * Minimum instantaneous fps for the current interval (`1000 / maxFrameMs`), i.e. the fps of
+     * the worst frame. `0.0` when idle (no frame produced yet). Derived, not part of the wire
+     * layout — the session minimum is tracked separately in [OsmMapController.getSessionMinFps].
+     */
+    val minFps: Double get() = if (maxFrameMs > 0.0) 1000.0 / maxFrameMs else 0.0
+
+    companion object {
+        val EMPTY = TelemetrySnapshotData(0.0, 0.0, 0.0, 0, 0, 0.0)
+    }
+}
+
 @Keep
 enum class CameraChangeReason {
     GESTURE,
@@ -70,6 +98,16 @@ data class ZoomLimitConfig(
 @Keep
 fun interface OnCameraChangedListener {
     fun onCameraChanged(camera: OsmCamera, reason: CameraChangeReason)
+}
+
+/**
+ * Subscription for live render telemetry. The controller adapts the engine's polled data into
+ * push-style callbacks (mirrors [OnCameraChangedListener]); a future Compose layer wraps this in
+ * a Flow. Callbacks arrive on the main thread at the controller's telemetry cadence.
+ */
+@Keep
+fun interface OnTelemetryListener {
+    fun onTelemetryChanged(telemetry: TelemetrySnapshotData)
 }
 
 private data class TileLayerState(
@@ -204,6 +242,17 @@ class OsmMapController private constructor(
     private val tileLayers = LinkedHashMap<String, TileLayerState>()
     private val internalObservers = LinkedHashMap<Any, (OsmCamera, CameraChangeReason) -> Unit>()
     private var cameraChangedListener: OnCameraChangedListener? = null
+
+    // Telemetry subscription: the engine is a data source polled on a fixed ~4Hz Handler timer
+    // while any subscriber is registered; each tick is pushed to subscribers (external listener +
+    // the view's internal observer), mirroring the camera-observer split.
+    private val internalTelemetryObservers = LinkedHashMap<Any, (TelemetrySnapshotData) -> Unit>()
+    private var telemetryListener: OnTelemetryListener? = null
+    // Largest worst-frame time (ms) seen across the session; `getSessionMinFps` derives 1000/this.
+    private var sessionWorstFrameMs = 0.0
+    private var telemetryPollScheduled = false
+    private val telemetryHandler = Handler(Looper.getMainLooper())
+    private val telemetryRunnable = Runnable { stepTelemetry() }
     private val nativeCameraFrameCallback = Choreographer.FrameCallback {
         nativeCameraFrameScheduled = false
         val camera = pendingNativeCamera ?: return@FrameCallback
@@ -235,6 +284,48 @@ class OsmMapController private constructor(
     fun getCamera(): OsmCamera = camera
 
     fun getEngine(): OsmTileEngine = engine
+
+    /**
+     * Latest render telemetry from the native engine for a debug HUD. Best-effort: returns
+     * [TelemetrySnapshotData.EMPTY] when the native renderer is gone or the bridge yields no
+     * data, so it is safe to poll (e.g. from the ~4Hz Handler timer) without lifecycle checks.
+     */
+    fun getTelemetry(): TelemetrySnapshotData {
+        if (nativeHandle == 0L) return TelemetrySnapshotData.EMPTY
+        val values = nativeGetTelemetry(nativeHandle) ?: return TelemetrySnapshotData.EMPTY
+        if (values.size < 6) return TelemetrySnapshotData.EMPTY
+        return TelemetrySnapshotData(
+            fps = values[0],
+            frameMs = values[1],
+            renderMs = values[2],
+            visibleTiles = values[3].toInt(),
+            drawnTiles = values[4].toInt(),
+            maxFrameMs = values[5],
+        )
+    }
+
+    /**
+     * Registers the [OnTelemetryListener] subscription for live render telemetry. Passing a
+     * listener starts the polling cadence; `null` stops it (unless an internal observer remains).
+     * Follows the single-external-listener contract of [setOnCameraChangedListener].
+     */
+    fun setOnTelemetryListener(listener: OnTelemetryListener?) {
+        ensureNotDestroyed()
+        telemetryListener = listener
+        syncTelemetryPolling()
+    }
+
+    /**
+     * Session-minimum instantaneous fps: the fps of the worst frame seen since the last
+     * [resetMinFps] (`1000 / largest max_frame_ms`). `0.0` before any frame is produced.
+     */
+    fun getSessionMinFps(): Double =
+        if (sessionWorstFrameMs > 0.0) 1000.0 / sessionWorstFrameMs else 0.0
+
+    /** Clears the tracked session-minimum fps so it re-accumulates from the next telemetry tick. */
+    fun resetMinFps() {
+        sessionWorstFrameMs = 0.0
+    }
 
     fun setZoomLimitConfig(config: ZoomLimitConfig) {
         ensureNotDestroyed()
@@ -519,6 +610,9 @@ class OsmMapController private constructor(
         surfaceReady = false
         cameraChangedListener = null
         internalObservers.clear()
+        stopTelemetryPolling()
+        telemetryListener = null
+        internalTelemetryObservers.clear()
         attachedView?.get()?.onControllerDestroyed(this)
         attachedView = null
         if (ownsEngine) {
@@ -551,6 +645,20 @@ class OsmMapController private constructor(
 
     internal fun removeInternalCameraObserver(owner: Any) {
         internalObservers.remove(owner)
+    }
+
+    internal fun addInternalTelemetryObserver(
+        owner: Any,
+        observer: (TelemetrySnapshotData) -> Unit,
+    ) {
+        ensureNotDestroyed()
+        internalTelemetryObservers[owner] = observer
+        syncTelemetryPolling()
+    }
+
+    internal fun removeInternalTelemetryObserver(owner: Any) {
+        internalTelemetryObservers.remove(owner)
+        syncTelemetryPolling()
     }
 
     internal fun onSurfaceCreated(surface: Surface) {
@@ -943,11 +1051,60 @@ class OsmMapController private constructor(
         }
     }
 
+    private fun hasTelemetrySubscribers(): Boolean =
+        telemetryListener != null || internalTelemetryObservers.isNotEmpty()
+
+    private fun syncTelemetryPolling() {
+        if (!destroyed && hasTelemetrySubscribers()) {
+            startTelemetryPolling()
+        } else {
+            stopTelemetryPolling()
+        }
+    }
+
+    private fun startTelemetryPolling() {
+        if (telemetryPollScheduled) return
+        telemetryPollScheduled = true
+        telemetryHandler.postDelayed(telemetryRunnable, TELEMETRY_POLL_INTERVAL_MS)
+    }
+
+    private fun stopTelemetryPolling() {
+        if (!telemetryPollScheduled) return
+        telemetryPollScheduled = false
+        telemetryHandler.removeCallbacks(telemetryRunnable)
+    }
+
+    private fun stepTelemetry() {
+        if (destroyed || !hasTelemetrySubscribers()) {
+            telemetryPollScheduled = false
+            return
+        }
+        dispatchTelemetry(getTelemetry())
+        telemetryHandler.postDelayed(telemetryRunnable, TELEMETRY_POLL_INTERVAL_MS)
+    }
+
+    private fun dispatchTelemetry(telemetry: TelemetrySnapshotData) {
+        // The engine already excludes idle pauses and the startup warmup from maxFrameMs,
+        // so every tick's worst frame is a real rendered frame — accumulate directly.
+        if (telemetry.maxFrameMs > sessionWorstFrameMs) {
+            sessionWorstFrameMs = telemetry.maxFrameMs
+        }
+        val externalListener = telemetryListener
+        val observers = internalTelemetryObservers.values.toList()
+        externalListener?.onTelemetryChanged(telemetry)
+        for (observer in observers) {
+            observer(telemetry)
+        }
+    }
+
     private fun ensureNotDestroyed() {
         check(!destroyed) { "OsmMapController has already been destroyed" }
     }
 
     private companion object {
+        // ~4 Hz telemetry push — a readable HUD cadence that also bounds the JNI read frequency.
+        private const val TELEMETRY_POLL_INTERVAL_MS = 250L
+
         @JvmStatic
         private external fun nativeCreateRendererFromEngine(engineHandle: Long): Long
 
@@ -995,5 +1152,11 @@ class OsmMapController private constructor(
 
         @JvmStatic
         private external fun nativeSetLayerOpacity(ptr: Long, layerId: String, opacity: Float)
+
+        // Returns the packed telemetry snapshot; null on a failed JNI allocation. Layout must match
+        // the Rust `native_get_telemetry`: [fps, frameMs, renderMs, visibleTiles, drawnTiles,
+        // maxFrameMs].
+        @JvmStatic
+        private external fun nativeGetTelemetry(ptr: Long): DoubleArray?
     }
 }
