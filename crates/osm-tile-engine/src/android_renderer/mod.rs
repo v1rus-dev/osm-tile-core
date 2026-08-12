@@ -7,7 +7,11 @@ use std::collections::{HashMap, HashSet};
 #[cfg(test)]
 use std::sync::mpsc;
 #[cfg(test)]
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
+// `jni_bridge` resolves the engine-handle type through its own `use super::*`, so
+// `Arc` stays live on the Android+mobile graph as well as for the test module.
+#[cfg(any(test, all(feature = "mobile", target_os = "android")))]
+use std::sync::Arc;
 #[cfg(test)]
 use std::time::{Duration, Instant};
 
