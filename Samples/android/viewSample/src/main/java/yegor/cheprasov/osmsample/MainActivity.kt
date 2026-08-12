@@ -19,7 +19,8 @@ class MainActivity : AppCompatActivity() {
         mapView.setCacheDir(cacheDir.absolutePath)
         // OSM.org serves tiles only up to z19; cap interactive zoom there to avoid blurry
         // over-zoom (the local Docker dev server below serves up to z20 — use maxZoom = 20 for it).
-        mapView.setTileUrlTemplate(OSM_TILE_URL_TEMPLATE, maxZoom = 19)
+        // TEMP (perf baseline on USB device): local Docker tile server via `adb reverse tcp:8080 tcp:8080`.
+        mapView.setTileUrlTemplate(DEV_TILE_URL_TEMPLATE, maxZoom = 20)
         mapView.setZoomOverlayEnabled(enabled = true)
         mapView.setCenterCoordinatesOverlayEnabled(enabled = true)
         mapView.setFpsOverlayEnabled(enabled = true)
@@ -39,7 +40,8 @@ class MainActivity : AppCompatActivity() {
         const val OSM_TILE_URL_TEMPLATE = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
         // Local Docker tile server (Belarus OSM extract, osm-belarus container) — emulator-only via
         // the 10.0.2.2 host-loopback alias. Swap the setTileUrlTemplate arg above to use it.
-        const val DEV_TILE_URL_TEMPLATE = "http://10.0.2.2:8080/tile/{z}/{x}/{y}.png"
+        // TEMP: 127.0.0.1 (not 10.0.2.2) — USB device reaches the host via `adb reverse`.
+        const val DEV_TILE_URL_TEMPLATE = "http://127.0.0.1:8080/tile/{z}/{x}/{y}.png"
         // Minsk default camera (works on either source; the Belarus dev extract only has data here).
         const val MINSK_LAT = 53.9006
         const val MINSK_LON = 27.5590
