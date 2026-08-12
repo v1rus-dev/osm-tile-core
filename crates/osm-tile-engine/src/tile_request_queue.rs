@@ -8,6 +8,15 @@ const MAX_NON_FALLBACK_ZOOM_DISTANCE: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TileRequestMetadata {
+    /// Monotonic sequence tag of the plan the request was emitted under. Used ONLY
+    /// as a heap tie-break (prefer the newer of two otherwise-equal requests) and
+    /// to correlate pipeline events / logs.
+    ///
+    /// NOT a validity token: never filter or reject a request or a result by
+    /// comparing it against the current generation. Staleness is membership in the
+    /// retained plan (`retain_plan` here, `pending_tile_loads` in the renderer) —
+    /// generation-based filtering is what caused the fling treadmill, where every
+    /// in-flight result was dropped after a plan bump.
     pub(crate) generation: u64,
 }
 
@@ -74,7 +83,6 @@ pub(crate) struct TileRequestScheduler {
     queued: BinaryHeap<PrioritizedTileRequest>,
     queued_best: HashMap<TileId, TileLoadRequest>,
     retained_tiles: HashSet<TileId>,
-    current_generation: u64,
     current_zoom: Option<u32>,
     stats: TileRequestSchedulerStats,
 }
@@ -85,20 +93,18 @@ impl TileRequestScheduler {
     }
 
     pub(crate) fn queue(&mut self, request: TileLoadRequest) {
-        if request.metadata.generation < self.current_generation {
-            self.stats.queued_stale_skipped += 1;
-            return;
-        }
+        // No generation gate here: staleness is membership in the retained plan
+        // (`retain_plan` / `is_request_retained`), not a generation comparison.
+        // The old gate was also dead in practice — Load and RetainPlan for a
+        // frame travel the same FIFO channel, so a Load with a generation older
+        // than the latest applied plan cannot arrive.
         queue_tile_request(&mut self.queued, &mut self.queued_best, request);
     }
 
-    pub(crate) fn retain_plan(
-        &mut self,
-        generation: u64,
-        current_zoom: u32,
-        tile_ids: HashSet<TileId>,
-    ) -> usize {
-        self.current_generation = generation;
+    // No generation parameter: the scheduler does not track a generation at all —
+    // plan membership is the only staleness source. The caller keeps the
+    // `RetainPlan` generation for its own logs / pipeline events.
+    pub(crate) fn retain_plan(&mut self, current_zoom: u32, tile_ids: HashSet<TileId>) -> usize {
         self.current_zoom = Some(current_zoom);
         self.retained_tiles = tile_ids;
 
@@ -122,7 +128,11 @@ impl TileRequestScheduler {
                 continue;
             }
 
-            if !self.is_request_retained(request) || self.is_request_stale(request) {
+            // Staleness = membership in the retained plan; the generation filter
+            // was removed here — it guaranteed dropping results of in-flight
+            // fetches during motion (every plan bump made queued requests stale
+            // even though the tile was still wanted), the fling treadmill.
+            if !self.is_request_retained(request) {
                 self.queued_best.remove(&request.id);
                 self.stats.queued_stale_skipped += 1;
                 continue;
@@ -138,7 +148,24 @@ impl TileRequestScheduler {
         }
     }
 
-    pub(crate) fn requeue_best_for_tile(&mut self, id: TileId) -> bool {
+    /// Resolve the deferred duplicate request of a tile whose fetch just finished.
+    ///
+    /// A `Load` that arrived while the tile's fetch was active stays in
+    /// `queued_best` — `pop_next` defers it instead of starting a second fetch.
+    /// Once the fetch resolves, that entry goes back onto the heap ONLY when the
+    /// tile was **not** delivered: a delivered tile is already in the renderer's
+    /// `loaded_tiles`, so replaying it means a second network fetch plus a decode
+    /// slot spent on a tile nobody is waiting for. On an error / empty result a
+    /// retry is meaningful, so the entry is replayed.
+    ///
+    /// Returns whether the deferred request was replayed.
+    pub(crate) fn settle_completed_fetch(&mut self, id: TileId, delivered: bool) -> bool {
+        if delivered {
+            // Drop the duplicate. Any stale heap entry for it is skipped by
+            // `pop_next` (its `queued_best` lookup now misses).
+            self.queued_best.remove(&id);
+            return false;
+        }
         let Some(request) = self.queued_best.get(&id).copied() else {
             return false;
         };
@@ -179,10 +206,6 @@ impl TileRequestScheduler {
                         .abs_diff(self.current_zoom.unwrap_or(request.id.z))
                         <= MAX_NON_FALLBACK_ZOOM_DISTANCE))
     }
-
-    fn is_request_stale(&self, request: TileLoadRequest) -> bool {
-        request.metadata.generation < self.current_generation
-    }
 }
 
 pub(crate) fn queue_tile_request(
@@ -213,17 +236,6 @@ pub(crate) fn rebuild_queued_requests(
 ) {
     queued.clear();
     queued.extend(queued_best.values().copied().map(PrioritizedTileRequest));
-}
-
-pub(crate) fn pending_metadata_matches(
-    pending_metadata: &HashMap<TileId, TileRequestMetadata>,
-    id: TileId,
-    metadata: TileRequestMetadata,
-) -> bool {
-    pending_metadata
-        .get(&id)
-        .map(|pending| *pending == metadata)
-        .unwrap_or(false)
 }
 
 pub(crate) fn same_tile_request(left: TileLoadRequest, right: TileLoadRequest) -> bool {
@@ -342,29 +354,11 @@ mod tests {
     }
 
     #[test]
-    fn old_result_does_not_match_newer_pending_metadata() {
-        let id = tile(4, 8, 8);
-        let mut pending_metadata = HashMap::new();
-        pending_metadata.insert(id, TileRequestMetadata { generation: 2 });
-
-        assert!(!pending_metadata_matches(
-            &pending_metadata,
-            id,
-            TileRequestMetadata { generation: 1 }
-        ));
-        assert!(pending_metadata_matches(
-            &pending_metadata,
-            id,
-            TileRequestMetadata { generation: 2 }
-        ));
-    }
-
-    #[test]
     fn scheduler_prefers_visible_current_zoom_over_child_prefetch() {
         let visible = tile(4, 8, 8);
         let child = tile(5, 16, 16);
         let mut scheduler = TileRequestScheduler::new();
-        scheduler.retain_plan(1, 4, HashSet::from([visible, child]));
+        scheduler.retain_plan(4, HashSet::from([visible, child]));
 
         scheduler.queue(lane_request(
             child,
@@ -389,7 +383,7 @@ mod tests {
         let fallback = tile(2, 2, 2);
         let periphery = tile(4, 9, 8);
         let mut scheduler = TileRequestScheduler::new();
-        scheduler.retain_plan(1, 4, HashSet::from([fallback, periphery]));
+        scheduler.retain_plan(4, HashSet::from([fallback, periphery]));
 
         scheduler.queue(lane_request(
             periphery,
@@ -413,7 +407,7 @@ mod tests {
     fn scheduler_rebuilds_fragmented_queue_and_reports_empty() {
         let id = tile(4, 8, 8);
         let mut scheduler = TileRequestScheduler::new();
-        scheduler.retain_plan(40, 4, HashSet::from([id]));
+        scheduler.retain_plan(4, HashSet::from([id]));
 
         for priority in 1..=40 {
             scheduler.queue(lane_request(
@@ -447,43 +441,90 @@ mod tests {
         scheduler.queue(request(retained, 1, 5_000.0));
         scheduler.queue(request(stale, 1, 5_000.0));
 
-        let pruned = scheduler.retain_plan(1, 4, HashSet::from([retained]));
+        let pruned = scheduler.retain_plan(4, HashSet::from([retained]));
 
         assert_eq!(pruned, 1);
         assert_eq!(scheduler.pop_next(&HashSet::new()).unwrap().id, retained);
         assert!(scheduler.pop_next(&HashSet::new()).is_none());
     }
 
+    // A retained tile's queued request must survive generation bumps: during a
+    // fling the plan generation moves several times per second while the tile
+    // stays wanted, and dropping the request here was the request treadmill.
     #[test]
-    fn scheduler_skips_stale_generation_after_retain_plan() {
+    fn scheduler_keeps_retained_request_across_generation_bumps() {
         let id = tile(4, 8, 8);
         let mut scheduler = TileRequestScheduler::new();
         scheduler.queue(request(id, 1, 5_000.0));
-        scheduler.retain_plan(2, 4, HashSet::from([id]));
+        scheduler.retain_plan(4, HashSet::from([id]));
 
-        assert!(scheduler.pop_next(&HashSet::new()).is_none());
-        assert_eq!(scheduler.drain_stats().queued_stale_skipped, 1);
+        let popped = scheduler.pop_next(&HashSet::new()).unwrap();
+        assert_eq!(popped.id, id);
+        assert_eq!(popped.metadata.generation, 1);
+        assert_eq!(scheduler.drain_stats().queued_stale_skipped, 0);
+    }
+
+    #[test]
+    fn scheduler_queue_accepts_older_generation_for_retained_tile() {
+        let id = tile(4, 8, 8);
+        let mut scheduler = TileRequestScheduler::new();
+        scheduler.retain_plan(4, HashSet::from([id]));
+
+        scheduler.queue(request(id, 3, 5_000.0));
+
+        assert_eq!(
+            scheduler
+                .pop_next(&HashSet::new())
+                .unwrap()
+                .metadata
+                .generation,
+            3
+        );
     }
 
     #[test]
     fn scheduler_keeps_newer_active_tile_request_for_later() {
         let id = tile(4, 8, 8);
         let mut scheduler = TileRequestScheduler::new();
-        scheduler.retain_plan(1, 4, HashSet::from([id]));
+        scheduler.retain_plan(4, HashSet::from([id]));
         scheduler.queue(request(id, 1, 4_000.0));
         let first = scheduler.pop_next(&HashSet::new()).unwrap();
         assert_eq!(first.id, id);
 
-        scheduler.retain_plan(2, 4, HashSet::from([id]));
+        scheduler.retain_plan(4, HashSet::from([id]));
         scheduler.queue(request(id, 2, 5_000.0));
         assert!(scheduler.pop_next(&HashSet::from([id])).is_none());
         assert_eq!(scheduler.drain_stats().queued_active_deferred, 1);
 
-        scheduler.requeue_best_for_tile(id);
+        // Nothing was delivered (fetch failed) → the deferred duplicate is a
+        // meaningful retry and goes back onto the heap.
+        assert!(scheduler.settle_completed_fetch(id, false));
         assert!(same_tile_request(
             scheduler.pop_next(&HashSet::new()).unwrap(),
             request(id, 2, 5_000.0)
         ));
+    }
+
+    // Review regression (duplicate fetch): the request deferred while a fetch was
+    // active must be DROPPED once that fetch delivered the tile — replaying it
+    // would start a second network fetch for a tile already in `loaded_tiles`,
+    // burning a fetch slot and a decode slot.
+    #[test]
+    fn scheduler_drops_deferred_request_after_successful_delivery() {
+        let id = tile(4, 8, 8);
+        let mut scheduler = TileRequestScheduler::new();
+        scheduler.retain_plan(4, HashSet::from([id]));
+        scheduler.queue(request(id, 1, 4_000.0));
+        assert_eq!(scheduler.pop_next(&HashSet::new()).unwrap().id, id);
+
+        // A duplicate Load arrives while the fetch is active → deferred.
+        scheduler.queue(request(id, 2, 5_000.0));
+        assert!(scheduler.pop_next(&HashSet::from([id])).is_none());
+        assert_eq!(scheduler.drain_stats().queued_active_deferred, 1);
+
+        assert!(!scheduler.settle_completed_fetch(id, true));
+        assert!(scheduler.pop_next(&HashSet::new()).is_none());
+        assert_eq!(scheduler.queued_len(), 0);
     }
 
     #[test]
@@ -491,7 +532,7 @@ mod tests {
         let older = tile(4, 8, 8);
         let newer = tile(4, 9, 8);
         let mut scheduler = TileRequestScheduler::new();
-        scheduler.retain_plan(2, 4, HashSet::from([older, newer]));
+        scheduler.retain_plan(4, HashSet::from([older, newer]));
         scheduler.queue(request(older, 1, 5_000.0));
         scheduler.queue(request(newer, 2, 5_000.0));
 

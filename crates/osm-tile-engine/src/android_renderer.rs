@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 use crate::mobile::OsmTileEngine;
 use crate::tile_request_queue::{
     TileLoadRequest, TileRequestLane, TileRequestMetadata, TileRequestScheduler,
-    pending_metadata_matches,
 };
 use crate::tile_retention::{ancestors_down_to_root, should_evict_for_zoom};
 // JNI bindings are Android-only; the GPU core compiles without them off-Android.
@@ -251,14 +250,83 @@ const DEFAULT_MAX_ZOOM_DISTANCE_TO_KEEP: u8 = 2;
 const TARGET_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const CAMERA_IDLE_PREFETCH_DELAY: Duration = Duration::from_millis(250);
 const TELEMETRY_LOG_INTERVAL: Duration = Duration::from_secs(1);
+// Safety cap for the worker's per-frame command drain — invariant spelled out at
+// the `.take(MAX_COMMANDS_PER_FRAME)` in `RendererWorker::run`.
+const MAX_COMMANDS_PER_FRAME: usize = 128;
 // 4/frame during motion matches the rate the urgent path (URGENT_UPLOADS_PER_FRAME)
 // already sustains for priority <= Fallback tiles, so the pipeline is known to
 // handle it: at avg_upload ~0.9ms that is ~3.6ms/frame (~22% of the 16ms budget).
 // Raised from 1 to cut the tile-arrival tail after motion.
 const MOVING_UPLOADS_PER_FRAME: usize = 4;
 const IDLE_UPLOADS_PER_FRAME: usize = 2;
+// Floor for the per-frame upload ceiling, so the tiers that actually cover the
+// screen (Visible + Fallback) drain at the same 4/frame at rest as in motion —
+// the moment right after a fling stops is exactly when the Visible backlog has
+// to be flushed. It is a floor on the TOTAL frame cost, not an extra lane.
 const URGENT_UPLOADS_PER_FRAME: usize = 4;
+// Fetch slots reserved for Fallback parents while the camera moves. Without a
+// reserve the Visible treadmill eats 100% of the prefetch-budget slots and
+// parents are never requested at all (1-7 Fallback requests per 20s fling vs
+// 43-45k slot skips) — see swarm-report/upload-freeze-fling-debug.md. Parents
+// are cheap: one z-2 tile covers 16 visible tiles.
+// A stop-gap quota on top of the strict priority sort, not the end state: the
+// designed fix is a fair-share pop across TileRequestLane tiers (follow-up).
+const FALLBACK_SLOT_RESERVE: usize = 3;
+// Per-frame GPU-upload lane for Fallback parents so the Visible stream can't
+// starve parents out of the atlas during a fling. Carved OUT of the frame
+// ceiling (see `total_cap` in `ensure_planned_tiles`), not added to it: a frame
+// still costs at most 4 uploads (~1 MB), of which parents may take 2 — and only
+// while parents are actually waiting.
+const FALLBACK_UPLOADS_PER_FRAME: usize = 2;
 const RECENT_TILE_HISTORY_LIMIT: usize = 32;
+
+/// Split `total` into `(general, reserved)`, sizing the reserve by actual
+/// `demand`, capping it at `reserve_cap`, and never letting it exceed HALF of
+/// `total`.
+///
+/// One policy, two call sites (fetch slots in `ensure_planned_tiles`, GPU-upload
+/// lanes in `upload_lanes`) — they drifted apart when each expressed it itself.
+/// The half-cap is the invariant both depend on: it keeps `general >= 1` whenever
+/// `total >= 1`, so the reserve can never starve the general lane
+/// (1 -> 0 reserved, 2 -> 1, `2 * reserve_cap`+ -> `reserve_cap`). Without it a
+/// saturated pipeline handed every free slot to Fallback and requested no Visible
+/// tile at all — permanently, if a parent zoom 404s and so never leaves demand.
+fn split_budget(total: usize, reserve_cap: usize, demand: usize) -> (usize, usize) {
+    let reserved = reserve_cap.min(demand).min(total / 2);
+    (total - reserved, reserved)
+}
+
+/// Split one frame's GPU-upload ceiling into `(general_cap, fallback_lane)`.
+///
+/// There is exactly ONE ceiling per frame — `max(upload_budget,
+/// URGENT_UPLOADS_PER_FRAME)`, i.e. 4 both in motion and at rest, the same value
+/// the pre-lane code reached via the urgent branch for priority <= Fallback. The
+/// parent lane is carved OUT of it, never added on top (an additive lane pushed
+/// the frame cost to 6 uploads ≈ 5.4ms at avg_upload 0.9ms, ~50% over the
+/// MOVING_UPLOADS_PER_FRAME calibration), and it is claimed only while parents
+/// are actually waiting — otherwise the general lane keeps the full ceiling, so
+/// the Visible backlog right after a fling stops still drains at 4/frame.
+/// Capped at half the ceiling by `split_budget`, the same policy the fetch-slot
+/// reserve uses.
+///
+/// | mode | parents waiting | general | fallback | total |
+/// |---|---|---|---|---|
+/// | moving (budget 4) | no | 4 | 0 | 4 |
+/// | moving (budget 4) | yes | 2 | 2 | 4 |
+/// | idle (budget 2) | no | 4 | 0 | 4 |
+/// | idle (budget 2) | yes | 2 | 2 | 4 |
+fn upload_lanes(upload_budget: usize, fallback_demand: bool) -> (usize, usize) {
+    let total_cap = upload_budget.max(URGENT_UPLOADS_PER_FRAME);
+    // Upload demand is yes/no: one waiting parent claims the whole lane. The fetch
+    // reserve instead sizes itself by the candidate count, because there a slot is
+    // held for the entire fetch round-trip, not for one frame.
+    let demand = if fallback_demand {
+        FALLBACK_UPLOADS_PER_FRAME
+    } else {
+        0
+    };
+    split_budget(total_cap, FALLBACK_UPLOADS_PER_FRAME, demand)
+}
 
 #[derive(Debug, Clone, Copy)]
 struct TileCacheLimits {
@@ -1248,9 +1316,12 @@ enum RenderCommand {
         id: String,
         opacity: f32,
     },
+    // No generation/metadata field: accepting a result no longer depends on the
+    // generation it was fetched under (see `handle_tile_loaded`). The loader's
+    // `DecodedTileResult.metadata` is consumed for the pipeline event before the
+    // command is built.
     TileLoaded {
         id: TileId,
-        metadata: TileRequestMetadata,
         tile: Option<CpuTile>,
         error: Option<String>,
         fetch_elapsed: Duration,
@@ -1371,7 +1442,6 @@ impl std::fmt::Debug for RenderCommand {
                 .finish(),
             RenderCommand::TileLoaded {
                 id,
-                metadata,
                 tile,
                 error,
                 fetch_elapsed,
@@ -1379,7 +1449,6 @@ impl std::fmt::Debug for RenderCommand {
             } => f
                 .debug_struct("TileLoaded")
                 .field("id", id)
-                .field("metadata", metadata)
                 .field("tile", tile)
                 .field("error", error)
                 .field("fetch_elapsed", fetch_elapsed)
@@ -1857,7 +1926,9 @@ struct RendererWorker {
     loaded_tiles: SizedLruCache<CpuTile>,
     format: TileFormat,
     pending_tile_loads: HashSet<TileId>,
-    pending_metadata: HashMap<TileId, TileRequestMetadata>,
+    /// Monotonic sequence tag for correlation and heap tie-breaking only — see
+    /// `TileRequestMetadata::generation`. It is NOT a validity token: nothing may
+    /// accept or reject a tile by comparing generations.
     request_generation: u64,
     last_camera_center: Option<(f64, f64)>,
     camera_velocity_hint: (f32, f32),
@@ -2373,7 +2444,6 @@ impl RendererWorker {
             loaded_tiles: SizedLruCache::new(TileCacheLimits::default().ram_bytes),
             format,
             pending_tile_loads: HashSet::new(),
-            pending_metadata: HashMap::new(),
             request_generation: 0,
             last_camera_center: None,
             camera_velocity_hint: (0.0, 0.0),
@@ -2481,7 +2551,7 @@ impl RendererWorker {
             }
         };
 
-        loop {
+        'run: loop {
             let timeout = self.time_until_next_frame();
             if timeout.is_none() {
                 // Nothing to render: the worker is about to block in recv() waiting for the
@@ -2496,6 +2566,29 @@ impl RendererWorker {
 
             match recv_result {
                 Ok(command) => {
+                    // Greedily drain the channel before the single render_if_due()
+                    // below. Invariant: without draining, every SetCamera costs a
+                    // full vsync-locked frame (~16.3ms), capping the consumer at
+                    // ~60 commands/s — below the 60-120/s MotionEvent rate — so the
+                    // unbounded channel backlog grows monotonically under a gesture;
+                    // the pending_camera.replace() coalescing only fires when
+                    // commands are received in a batch between renders.
+                    //
+                    // Pairs with the camera_driven bypass in `render_if_due`: this
+                    // loop coalesces a command burst into ONE frame, that bypass
+                    // makes the resulting frame render without waiting out the
+                    // self-pacing interval. Reason about the two together — either
+                    // one alone re-introduces camera lag under a gesture.
+                    //
+                    // `.take(MAX_COMMANDS_PER_FRAME)` is a safety cap: a pathological
+                    // flood must not defer the frame forever. `Take` stops before
+                    // pulling item N+1, so nothing is consumed and dropped — the
+                    // channel remainder is picked up by the next 'run iteration
+                    // before its render.
+                    for command in std::iter::once(command)
+                        .chain(receiver.try_iter())
+                        .take(MAX_COMMANDS_PER_FRAME)
+                    {
                     // Time the processing of this single command to catch a handler
                     // that dominates the inter-frame gap (e.g. a TileLoaded burst).
                     // Only taken when a command is actually processed, not per-vsync;
@@ -2606,39 +2699,12 @@ impl RendererWorker {
                     }
                     RenderCommand::TileLoaded {
                         id,
-                        metadata,
                         tile,
                         error,
                         fetch_elapsed,
                         decode_elapsed,
                     } => {
-                        let matches_pending =
-                            pending_metadata_matches(&self.pending_metadata, id, metadata);
-                        let still_relevant = matches_pending || self.should_keep_late_tile(id);
-                        if matches_pending {
-                            self.pending_metadata.remove(&id);
-                            self.pending_tile_loads.remove(&id);
-                            self.pending_tile_priorities.remove(&id);
-                        }
-                        if still_relevant {
-                            self.telemetry.record_fetch(fetch_elapsed);
-                            self.telemetry.record_decode(decode_elapsed);
-                            if error.is_some() {
-                                // Count failures instead of logging per tile: a
-                                // burst of format!+CString+FFI log calls drained
-                                // inline here inflates the inter-frame gap. The
-                                // count surfaces in the ~1s telemetry line.
-                                self.telemetry.tile_load_failures += 1;
-                            }
-                            if let Some(tile) = tile {
-                                let size_bytes = tile.size_bytes();
-                                self.loaded_tiles.insert(id, tile, size_bytes);
-                                self.telemetry.decoded_hit += 1;
-                            } else {
-                                self.telemetry.decoded_miss += 1;
-                            }
-                            self.mark_needs_render();
-                        }
+                        self.handle_tile_loaded(id, tile, error, fetch_elapsed, decode_elapsed);
                     }
                     RenderCommand::TileQueueStats {
                         queued_pruned,
@@ -2670,7 +2736,6 @@ impl RendererWorker {
                             gpu.uploaded_vector_tiles.clear();
                         }
                         self.pending_tile_loads.clear();
-                        self.pending_metadata.clear();
                         self.pending_tile_priorities.clear();
                         if self
                             .tile_requests
@@ -2732,7 +2797,8 @@ impl RendererWorker {
                     }
                     RenderCommand::Shutdown => {
                         log_info("renderer worker shutting down");
-                        break;
+                        // Exits the worker immediately, even mid-drain-batch.
+                        break 'run;
                     }
                     }
                     let cmd_ms = cmd_started.elapsed().as_secs_f32() * 1_000.0;
@@ -2740,11 +2806,12 @@ impl RendererWorker {
                         self.telemetry.worst_cmd_ms = cmd_ms;
                         self.telemetry.worst_cmd_kind = cmd_kind;
                     }
+                    }
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     self.render_if_due();
                 }
-                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Disconnected) => break 'run,
             }
 
             self.render_if_due();
@@ -3799,6 +3866,9 @@ impl RendererWorker {
         // and GPU present is vsync-locked (default Fifo present mode), so render
         // frequency stays bounded by the SetCamera arrival rate and the swapchain
         // present — bypassing the CPU gate does not cause a render-storm.
+        // Counterpart of the greedy command drain in `run`: that loop bounds HOW
+        // MANY frames a command burst can cost, this bypass bounds HOW LATE the
+        // resulting frame lands. Change either one only while reasoning about both.
         let camera_driven = self.pending_camera.is_some();
         if !camera_driven
             && let Some(last_frame) = self.frame_timing.last_frame
@@ -4207,6 +4277,24 @@ impl RendererWorker {
         }
     }
 
+    /// Whether `tile_id` is decoded in RAM but not yet on the GPU — i.e. it is
+    /// waiting for an upload slot this frame. `visible_only` is the prefetch-
+    /// disabled gate (`None` = no restriction).
+    ///
+    /// Single source for the predicate: the Fallback-lane pre-scan and the upload
+    /// loop must agree, and when each spelled it out itself a change to one could
+    /// silently disarm the lane without failing a test (the tests drive
+    /// `upload_lanes` directly).
+    fn tile_awaiting_upload(&self, tile_id: TileId, visible_only: Option<&HashSet<TileId>>) -> bool {
+        visible_only.map(|ids| ids.contains(&tile_id)).unwrap_or(true)
+            && self.loaded_tiles.contains_key(&tile_id)
+            && self
+                .gpu
+                .as_ref()
+                .map(|gpu| !gpu.tile_uploaded(&tile_id, self.format))
+                .unwrap_or(false)
+    }
+
     fn ensure_planned_tiles(
         &mut self,
         visible_tiles: &[osm_renderer::VisibleTile],
@@ -4214,8 +4302,6 @@ impl RendererWorker {
     ) {
         self.pending_tile_loads
             .retain(|tile_id| request_plan.contains(*tile_id));
-        self.pending_metadata
-            .retain(|tile_id, _| request_plan.contains(*tile_id));
         self.pending_tile_priorities
             .retain(|tile_id, _| request_plan.contains(*tile_id));
 
@@ -4268,11 +4354,36 @@ impl RendererWorker {
 
         let max_inflight = self.prefetch_budget();
         let available_slots = max_inflight.saturating_sub(self.pending_tile_loads.len());
+        // Slot reserve for Fallback parents, sized by actual demand and applied
+        // only while the camera moves: at rest the Visible-first ordering is
+        // untouched, and with zero Fallback demand the reserve is zero (the
+        // general path then behaves bit-for-bit like the unreserved one).
+        let fallback_demand = if self.camera_is_moving() {
+            // Only the first FALLBACK_SLOT_RESERVE candidates can matter — the rest
+            // are clamped away by `split_budget` anyway.
+            ordered_requests
+                .iter()
+                .filter(|(tile_id, priority)| {
+                    *priority == TilePlanPriority::Fallback
+                        && !self.pending_tile_loads.contains(tile_id)
+                })
+                .take(FALLBACK_SLOT_RESERVE)
+                .count()
+        } else {
+            0
+        };
+        let (general_slots, fallback_reserve) =
+            split_budget(available_slots, FALLBACK_SLOT_RESERVE, fallback_demand);
         let mut enqueued = 0_usize;
-        let mut new_requests = 0_usize;
+        let mut new_general_requests = 0_usize;
+        let mut new_fallback_requests = 0_usize;
         for (tile_id, priority) in ordered_requests {
             let already_pending = self.pending_tile_loads.contains(&tile_id);
-            if !already_pending && new_requests >= available_slots {
+            // A Fallback candidate draws from its reserve first, then competes
+            // for the general remainder; every other tier is general-only.
+            let use_fallback_reserve = priority == TilePlanPriority::Fallback
+                && new_fallback_requests < fallback_reserve;
+            if !already_pending && !use_fallback_reserve && new_general_requests >= general_slots {
                 continue;
             }
 
@@ -4281,7 +4392,6 @@ impl RendererWorker {
             };
             self.pending_tile_loads.insert(tile_id);
             self.pending_tile_priorities.insert(tile_id, priority);
-            self.pending_metadata.insert(tile_id, metadata);
             match self
                 .tile_requests
                 .send(TileLoaderRequest::Load(TileLoadRequest {
@@ -4298,7 +4408,11 @@ impl RendererWorker {
                 )),
             }
             if !already_pending {
-                new_requests += 1;
+                if use_fallback_reserve {
+                    new_fallback_requests += 1;
+                } else {
+                    new_general_requests += 1;
+                }
             }
         }
         self.telemetry.tile_requests_enqueued += enqueued as u64;
@@ -4312,7 +4426,23 @@ impl RendererWorker {
             .chain(self.protected_tile_ids.iter().copied())
             .collect();
         let upload_budget = self.upload_budget_per_frame();
-        let mut uploads_this_frame = 0_usize;
+        // Is any parent actually waiting for the GPU this frame? Only then is a
+        // slice of the frame ceiling carved out for parents (see `upload_lanes`).
+        // Read-only pre-scan — the telemetry counters are the main loop's business.
+        // Unlike the fetch reserve above, this lane is NOT gated on
+        // `camera_is_moving`: at rest a parent still has to reach the atlas (that is
+        // the moment the post-fling backlog is flushed), while a fetch reserve at
+        // rest is pointless because the Visible set is no longer a treadmill.
+        let fallback_upload_demand = request_plan.tiles().iter().any(|planned| {
+            planned.priority == TilePlanPriority::Fallback
+                && self.tile_awaiting_upload(planned.id, visible_only.as_ref())
+        });
+        let (general_cap, fallback_lane) = upload_lanes(upload_budget, fallback_upload_demand);
+        // Ceiling for tiers below Fallback (loop invariant — see the lane comment
+        // inside the loop).
+        let prefetch_tier_cap = general_cap.min(upload_budget);
+        let mut general_uploads_this_frame = 0_usize;
+        let mut fallback_uploads_this_frame = 0_usize;
         let mut deferred_uploads = 0_usize;
         for planned in request_plan.tiles() {
             let tile_id = planned.id;
@@ -4322,17 +4452,16 @@ impl RendererWorker {
             {
                 continue;
             }
+            // Kept as a local only to drive the decoded_hit/gpu_hit counters below;
+            // the upload decision itself goes through `tile_awaiting_upload`.
             let loaded = self.loaded_tiles.contains_key(&tile_id);
             if loaded {
                 self.telemetry.decoded_hit += 1;
             }
 
-            let needs_upload = loaded
-                && self
-                    .gpu
-                    .as_ref()
-                    .map(|gpu| !gpu.tile_uploaded(&tile_id, self.format))
-                    .unwrap_or(false);
+            // `visible_only` is passed as `None`: the gate was already applied by
+            // the `continue` above, so re-checking it here would only cost a lookup.
+            let needs_upload = self.tile_awaiting_upload(tile_id, None);
             if !needs_upload {
                 if loaded && self.gpu.is_some() {
                     self.telemetry.gpu_hit += 1;
@@ -4341,12 +4470,22 @@ impl RendererWorker {
             }
 
             self.telemetry.gpu_miss += 1;
-            let max_uploads = if planned.priority <= TilePlanPriority::Fallback {
-                upload_budget.max(URGENT_UPLOADS_PER_FRAME)
+            // Lane selection inside the single frame ceiling `total_cap`:
+            //   Fallback   -> its carve-out first, then the general remainder;
+            //   Visible    -> the general lane (`general_cap`);
+            //   LookAhead+ -> the general lane, additionally capped at
+            //                 `upload_budget` so a low-priority tier keeps its old
+            //                 idle ceiling of 2 (the urgent branch never covered it).
+            // `general_uploads + fallback_uploads <= total_cap` holds by
+            // construction, so the frame cost cannot exceed the calibrated 4.
+            let use_fallback_lane = planned.priority == TilePlanPriority::Fallback
+                && fallback_uploads_this_frame < fallback_lane;
+            let tier_cap = if planned.priority <= TilePlanPriority::Fallback {
+                general_cap
             } else {
-                upload_budget
+                prefetch_tier_cap
             };
-            if uploads_this_frame >= max_uploads {
+            if !use_fallback_lane && general_uploads_this_frame >= tier_cap {
                 deferred_uploads += 1;
                 continue;
             }
@@ -4374,7 +4513,11 @@ impl RendererWorker {
                 })
                 .unwrap_or(false);
             if uploaded {
-                uploads_this_frame += 1;
+                if use_fallback_lane {
+                    fallback_uploads_this_frame += 1;
+                } else {
+                    general_uploads_this_frame += 1;
+                }
             }
         }
 
@@ -4458,21 +4601,18 @@ impl RendererWorker {
     }
 
     fn should_refresh_pending_tile(&self, tile_id: TileId, priority: TilePlanPriority) -> bool {
+        // Refresh only when the tile's plan priority genuinely improved. The old
+        // generation-staleness branch re-emitted every pending tile on each plan
+        // bump (4-8/s during a fling), which both thrashed the scheduler and
+        // spawned duplicate fetches once the first fetch completed
+        // (requeue_best_for_tile replayed the refreshed queue entry).
         if priority > TilePlanPriority::LookAhead {
             return false;
         }
-        let priority_improved = self
-            .pending_tile_priorities
+        self.pending_tile_priorities
             .get(&tile_id)
             .map(|pending| priority < *pending)
-            .unwrap_or(true);
-        let generation_stale = self
-            .pending_metadata
-            .get(&tile_id)
-            .map(|metadata| metadata.generation < self.request_generation)
-            .unwrap_or(true);
-
-        priority_improved || generation_stale
+            .unwrap_or(true)
     }
 
     fn prefetch_budget(&self) -> usize {
@@ -4825,6 +4965,60 @@ impl RendererWorker {
         self.last_stable_tile_ids = next;
     }
 
+    /// Accept one decoded tile result from the loader (body of the `TileLoaded`
+    /// command arm, extracted so it can be exercised without a GPU).
+    fn handle_tile_loaded(
+        &mut self,
+        id: TileId,
+        tile: Option<CpuTile>,
+        error: Option<String>,
+        fetch_elapsed: Duration,
+        decode_elapsed: Duration,
+    ) {
+        // Acceptance by presence: a result is wanted iff its tile is still in the
+        // pending set (`ensure_planned_tiles` prunes that set to the current plan
+        // every frame, so presence == plan membership). The generation the fetch was
+        // started under is deliberately not consulted — the old generation-equality
+        // check rejected every in-flight result after a plan bump (the fling
+        // treadmill).
+        let was_pending = self.pending_tile_loads.contains(&id);
+        let still_relevant = was_pending || self.should_keep_late_tile(id);
+        // Clear pending unconditionally — including for a result the plan no longer
+        // wants and for an error result. The loader keeps at most one fetch per
+        // tile id (`pop_next` defers a queued duplicate while the tile is in
+        // `active_fetches`, and `RetainPlan` only drops that guard for a fetch it
+        // actually cancelled), so this arrival means nothing is in flight for the
+        // tile. Keeping the entry on a mismatch left a phantom holding a
+        // `prefetch_budget` slot forever, which stalled tile loading during a fling.
+        self.forget_pending_tile(id);
+        if still_relevant {
+            self.telemetry.record_fetch(fetch_elapsed);
+            self.telemetry.record_decode(decode_elapsed);
+            if error.is_some() {
+                // Count failures instead of logging per tile: a burst of
+                // format!+CString+FFI log calls drained inline here inflates the
+                // inter-frame gap. The count surfaces in the ~1s telemetry line.
+                self.telemetry.tile_load_failures += 1;
+            }
+            if let Some(tile) = tile {
+                let size_bytes = tile.size_bytes();
+                self.loaded_tiles.insert(id, tile, size_bytes);
+                self.telemetry.decoded_hit += 1;
+            } else {
+                self.telemetry.decoded_miss += 1;
+            }
+            self.mark_needs_render();
+        }
+    }
+
+    /// Drop every piece of per-tile pending bookkeeping in one place, so a future
+    /// field added to that set cannot be forgotten on the removal path (the
+    /// `clear` and `retain` paths keep the same fields in step).
+    fn forget_pending_tile(&mut self, tile_id: TileId) {
+        self.pending_tile_loads.remove(&tile_id);
+        self.pending_tile_priorities.remove(&tile_id);
+    }
+
     fn should_keep_late_tile(&self, tile_id: TileId) -> bool {
         if self.protected_tile_ids.contains(&tile_id)
             || self.last_stable_tile_ids.contains(&tile_id)
@@ -4953,15 +5147,33 @@ fn apply_loader_request(
                 .copied()
                 .collect();
             for id in stale_in_flight {
-                if let Some(handle) = abort_handles.remove(&id) {
-                    handle.abort();
+                // Only a fetch that is genuinely still running may leave
+                // `active_fetches`. Aborting an already-finished task is a no-op —
+                // its `FetchedTile` is still travelling to the decode pool — so
+                // dropping the entry here would break the "at most one in-flight
+                // fetch per tile" invariant the worker's unconditional pending
+                // clear relies on: `pop_next` would stop deferring the queued
+                // duplicate, a second fetch would start, and the first result would
+                // clear the pending entry belonging to that second fetch. For a
+                // finished (or already reaped — no abort handle) task the entry is
+                // cleared by `apply_decoded_result` on delivery instead.
+                // Residual: a task finishing between the check and `abort()` is
+                // still mis-cleared, but that window is nanoseconds wide instead of
+                // the full fetch-to-decode span.
+                let std::collections::hash_map::Entry::Occupied(entry) = abort_handles.entry(id)
+                else {
+                    continue;
+                };
+                if entry.get().is_finished() {
+                    continue;
                 }
+                entry.remove().abort();
                 active_fetches.remove(&id);
                 // B1: `generation` is the plan generation that superseded this
                 // fetch (the original request's generation is not retained here).
                 pipeline.push_event(id, TilePipelineStage::Cancelled, 0, generation);
             }
-            let pruned = scheduler.retain_plan(generation, current_zoom, tile_ids);
+            let pruned = scheduler.retain_plan(current_zoom, tile_ids);
             *queued_pruned += pruned as u64;
             // Runs every render_frame (~60Hz); only log when something was actually
             // pruned. The count is aggregated into `queued_pruned` telemetry above.
@@ -5004,7 +5216,10 @@ fn apply_decoded_result(
     // successful `try_send` in `route_fetch_result`.
     *decodes_in_flight = decodes_in_flight.saturating_sub(1);
     active_fetches.remove(&result.id);
-    scheduler.requeue_best_for_tile(result.id);
+    // The duplicate Load deferred while this fetch was active is replayed only if
+    // nothing was delivered; otherwise it would start a second fetch for a tile
+    // that is already on its way into `loaded_tiles`.
+    scheduler.settle_completed_fetch(result.id, result.tile.is_some());
     // B1: decode finished — Loaded on success, Failed on decode error.
     pipeline.push_event(
         result.id,
@@ -5028,7 +5243,6 @@ fn apply_decoded_result(
     if commands
         .send(RenderCommand::TileLoaded {
             id: result.id,
-            metadata: result.metadata,
             tile: result.tile,
             error: result.error,
             fetch_elapsed: result.fetch_elapsed,
@@ -7059,17 +7273,18 @@ mod tests {
         let mut scheduler = TileRequestScheduler::new();
         let mut active_fetches = HashSet::new();
 
-        scheduler.retain_plan(1, 4, HashSet::from([id]));
+        scheduler.retain_plan(4, HashSet::from([id]));
         scheduler.queue(request(id, 1, 4_000.0));
         let first = scheduler.pop_next(&active_fetches).unwrap();
         active_fetches.insert(first.id);
 
-        scheduler.retain_plan(2, 4, HashSet::from([id]));
+        scheduler.retain_plan(4, HashSet::from([id]));
         scheduler.queue(request(id, 2, 5_000.0));
         assert!(scheduler.pop_next(&active_fetches).is_none());
 
         active_fetches.remove(&id);
-        scheduler.requeue_best_for_tile(id);
+        // The fetch produced no tile, so the deferred duplicate is a real retry.
+        scheduler.settle_completed_fetch(id, false);
 
         assert_eq!(
             scheduler
@@ -7102,6 +7317,111 @@ mod tests {
 
         assert!(worker.should_keep_late_tile(tile(3, 4, 4)));
         assert!(!worker.should_keep_late_tile(tile(8, 0, 0)));
+    }
+
+    // Review gap (headline fix of round 1 had no regression test): the pending
+    // bookkeeping must be cleared by EVERY arriving result — including one whose
+    // fetch was started under an older generation, and an error result. Pre-fix
+    // the three removes were gated on the generation matching, so a result that
+    // raced a plan bump left a phantom pending entry holding a prefetch_budget
+    // slot forever (the fling upload freeze).
+    #[test]
+    fn arriving_result_always_clears_pending_bookkeeping() {
+        let make_worker = || {
+            let (tx, _rx) = mpsc::channel();
+            let mut state = RenderState::new();
+            state
+                .set_viewport(RenderViewport::new(512, 512, 1.0).unwrap())
+                .unwrap();
+            state
+                .set_camera(MapCamera::new(0.0, 0.0, 4.0).unwrap())
+                .unwrap();
+            let mut worker = RendererWorker::new(
+                state,
+                tx,
+                TileFormat::Raster,
+                Arc::new(Mutex::new(TelemetrySnapshot::default())),
+                PipelineTelemetry::new(),
+                None,
+            );
+            // The tile is pending; the generation has moved on since dispatch.
+            worker.pending_tile_loads.insert(tile(4, 8, 8));
+            worker
+                .pending_tile_priorities
+                .insert(tile(4, 8, 8), TilePlanPriority::Visible);
+            worker.request_generation = 7;
+            worker
+        };
+
+        // Successful late result: pending cleared AND the tile kept.
+        let id = tile(4, 8, 8);
+        let mut ok_worker = make_worker();
+        let raster = RasterTile {
+            width: 1,
+            height: 1,
+            rgba: vec![0, 0, 0, 255],
+        };
+        ok_worker.handle_tile_loaded(
+            id,
+            Some(CpuTile::Raster(raster)),
+            None,
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+        );
+        assert!(
+            !ok_worker.pending_tile_loads.contains(&id),
+            "pending must be cleared regardless of the generation the fetch used"
+        );
+        assert!(!ok_worker.pending_tile_priorities.contains_key(&id));
+        assert!(ok_worker.loaded_tiles.contains_key(&id));
+
+        // Error result: pending cleared, nothing cached.
+        let mut err_worker = make_worker();
+        err_worker.handle_tile_loaded(
+            id,
+            None,
+            Some("boom".to_string()),
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+        );
+        assert!(
+            !err_worker.pending_tile_loads.contains(&id),
+            "an error result must free the slot too"
+        );
+        assert!(!err_worker.pending_tile_priorities.contains_key(&id));
+        assert!(!err_worker.loaded_tiles.contains_key(&id));
+        assert_eq!(err_worker.telemetry.tile_load_failures, 1);
+    }
+
+    // Fix 2 regression (treadmill): a generation bump alone must NOT refresh a
+    // pending tile (the old generation-stale branch re-emitted every pending
+    // tile on each bump); a genuine plan-priority improvement still does.
+    #[test]
+    fn refresh_ignores_generation_bump() {
+        let (tx, _rx) = mpsc::channel();
+        let mut worker = RendererWorker::new(
+            RenderState::new(),
+            tx,
+            TileFormat::Raster,
+            Arc::new(Mutex::new(TelemetrySnapshot::default())),
+            PipelineTelemetry::new(),
+            None,
+        );
+        let id = tile(4, 8, 8);
+        worker.pending_tile_loads.insert(id);
+        worker.pending_tile_priorities
+            .insert(id, TilePlanPriority::Fallback);
+        // Bump the generation past the one the pending request was sent with.
+        worker.request_generation = 3;
+
+        assert!(
+            !worker.should_refresh_pending_tile(id, TilePlanPriority::Fallback),
+            "a generation bump alone must not trigger a refresh"
+        );
+        assert!(
+            worker.should_refresh_pending_tile(id, TilePlanPriority::Visible),
+            "an improved plan priority must still trigger a refresh"
+        );
     }
 
     // Fix 1 regression: the request generation must bump only when the integer
@@ -7173,6 +7493,159 @@ mod tests {
             gen_after_first + 1,
             "a real visible-set change must bump the generation exactly once"
         );
+    }
+
+    /// A moving worker whose visible set alone (6x6 z6 tiles) far exceeds the
+    /// moving prefetch budget (12), so the general fetch slots are always
+    /// oversubscribed and would never reach a Fallback candidate on their own.
+    /// The just-applied camera marks the worker as moving (camera_motion
+    /// freshness), which both plans Fallback parents and arms the slot reserve.
+    fn oversubscribed_moving_worker() -> (RendererWorker, mpsc::Receiver<TileLoaderRequest>) {
+        let (tx, rx) = mpsc::channel();
+        let mut state = RenderState::new();
+        state
+            .layers_mut()
+            .add_or_replace(MapLayer::Tile(TileLayer::new(
+                LayerId::new(DEFAULT_TILE_LAYER_ID).unwrap(),
+                "http://example.invalid/{z}/{x}/{y}.png",
+                0,
+            )))
+            .unwrap();
+        state
+            .set_viewport(RenderViewport::new(1280, 1280, 1.0).unwrap())
+            .unwrap();
+        state
+            .set_camera(MapCamera::new(40.0, 5.0, 6.0).unwrap())
+            .unwrap();
+        let mut worker = RendererWorker::new(
+            state,
+            tx,
+            TileFormat::Raster,
+            Arc::new(Mutex::new(TelemetrySnapshot::default())),
+            PipelineTelemetry::new(),
+            None,
+        );
+        worker.pending_camera = Some(MapCamera::new(40.2, 5.2, 6.0).unwrap());
+        worker.apply_pending_camera();
+        assert!(worker.camera_is_moving());
+        (worker, rx)
+    }
+
+    // Fix 2 regression (Fallback slot starvation): during motion, with more
+    // undersupplied Visible tiles than general fetch slots, the reserved
+    // Fallback quota must still dispatch parent requests — pre-fix the
+    // Visible-first ordering consumed every slot and parents were never
+    // requested (1-7 Fallback loads per 20s fling).
+    #[test]
+    fn moving_frame_dispatches_fallback_requests() {
+        let (mut worker, rx) = oversubscribed_moving_worker();
+        worker.render_frame();
+
+        let mut fallback_loads = 0_usize;
+        let mut visible_loads = 0_usize;
+        while let Ok(request) = rx.try_recv() {
+            if let TileLoaderRequest::Load(load) = request {
+                match load.plan_priority {
+                    TilePlanPriority::Fallback => fallback_loads += 1,
+                    TilePlanPriority::Visible => visible_loads += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            fallback_loads >= 1,
+            "a moving frame must dispatch Fallback parent requests via the reserve, got {fallback_loads}"
+        );
+        assert!(
+            visible_loads >= 1,
+            "the general slots must still serve Visible tiles, got {visible_loads}"
+        );
+    }
+
+    // Review regression (saturated pipeline): with the pipeline nearly full the
+    // Fallback reserve must not swallow the last free slot. Pre-fix the reserve
+    // was clamped by `min(available_slots)`, so at available_slots <= 3 (the
+    // steady state during a fling) `general_slots` fell to 0 and NO Visible tile
+    // was requested — the case `moving_frame_dispatches_fallback_requests` misses
+    // because it starts from an empty pending set (12 free slots).
+    #[test]
+    fn saturated_slots_still_serve_visible_tiles() {
+        let (mut worker, rx) = oversubscribed_moving_worker();
+        // First frame fills the in-flight budget; the visible set (>=36 z6 tiles)
+        // far exceeds it, so plenty of Visible candidates stay unrequested.
+        worker.render_frame();
+        let budget = worker.prefetch_budget();
+        assert_eq!(worker.pending_tile_loads.len(), budget);
+
+        // Free exactly one slot: available_slots = 1, the case where the old
+        // reserve took everything.
+        let pending_before: HashSet<TileId> = worker
+            .pending_tile_loads
+            .iter()
+            .copied()
+            .take(budget - 1)
+            .collect();
+        worker.pending_tile_loads = pending_before.clone();
+        worker
+            .pending_tile_priorities
+            .retain(|tile_id, _| pending_before.contains(tile_id));
+        while rx.try_recv().is_ok() {}
+
+        worker.render_frame();
+
+        // Only genuinely new dispatches count; a re-emit for an already-pending
+        // tile consumes no slot.
+        let mut new_visible = 0_usize;
+        let mut new_total = 0_usize;
+        while let Ok(request) = rx.try_recv() {
+            if let TileLoaderRequest::Load(load) = request
+                && !pending_before.contains(&load.id)
+            {
+                new_total += 1;
+                if load.plan_priority == TilePlanPriority::Visible {
+                    new_visible += 1;
+                }
+            }
+        }
+        assert_eq!(
+            new_total, 1,
+            "the single free slot must dispatch exactly one new request"
+        );
+        assert_eq!(
+            new_visible, 1,
+            "the last free slot belongs to the general (Visible) lane, not the Fallback reserve"
+        );
+    }
+
+    // Review regression (upload ceiling): the Fallback lane is a carve-out, not
+    // an addition. Pre-fix the frame could upload 4 general + 2 Fallback = 6
+    // tiles (~5.4ms), and the general lane at rest silently fell from 4 to 2
+    // because the urgent floor no longer covered Visible.
+    #[test]
+    fn upload_lanes_keep_one_frame_ceiling() {
+        for budget in [MOVING_UPLOADS_PER_FRAME, IDLE_UPLOADS_PER_FRAME] {
+            let (general, fallback) = upload_lanes(budget, false);
+            assert_eq!(
+                (general, fallback),
+                (URGENT_UPLOADS_PER_FRAME, 0),
+                "with no parent waiting the general lane keeps the whole ceiling"
+            );
+
+            let (general, fallback) = upload_lanes(budget, true);
+            assert_eq!(
+                fallback, FALLBACK_UPLOADS_PER_FRAME,
+                "a waiting parent must get its guaranteed lane"
+            );
+            assert!(
+                general >= URGENT_UPLOADS_PER_FRAME / 2,
+                "the carve-out must never take more than half the ceiling"
+            );
+            assert_eq!(
+                general + fallback,
+                URGENT_UPLOADS_PER_FRAME,
+                "the frame ceiling must not grow when the lane is armed"
+            );
+        }
     }
 
     // --- Marker commands + `markers_dirty` gate (AC-25) --------------------
